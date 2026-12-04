@@ -38,6 +38,20 @@ func TestMessageInbound(t *testing.T) {
 		t.Fatal("accepted a guild message")
 	}
 
+	guildIn, ok := messageInboundWithOptions(&discordgo.MessageCreate{Message: &discordgo.Message{
+		GuildID:     "g1",
+		ChannelID:   "chan-1",
+		ID:          "m-1",
+		Content:     "<@999> what do you think?",
+		Author:      &discordgo.User{ID: "42", Username: "alice"},
+		Mentions:    []*discordgo.User{{ID: "999", Username: "grok_bot", Bot: true}},
+		Flags:       discordgo.MessageFlagsIsVoiceMessage,
+		Attachments: []*discordgo.MessageAttachment{{ID: "v1", Filename: "voice-message.ogg", ContentType: "audio/ogg"}},
+	}}, "bot", true)
+	if !ok || !guildIn.IsGroup || !guildIn.TextMessage || len(guildIn.Voices) != 1 || len(guildIn.Mentions) == 0 {
+		t.Fatalf("expected guild voice message with mentions, got ok=%v in=%#v", ok, guildIn)
+	}
+
 	in, ok = messageInbound(&discordgo.MessageCreate{Message: &discordgo.Message{
 		ChannelID:         "c1",
 		Content:           "caption",

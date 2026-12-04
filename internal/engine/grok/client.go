@@ -715,8 +715,19 @@ var botEnvKeys = map[string]bool{
 	"QUEUE_LIMIT":              true,
 	"TASK_LIMIT":               true,
 	"TASK_MIN_INTERVAL":        true,
-	"SCRIPT_DIRS":              true,
-	"SCRIPT_TIMEOUT":           true,
+	"SCRIPT_DIRS":               true,
+	"SCRIPT_TIMEOUT":            true,
+	"STT_API_KEY":               true,
+	"STT_BASE_URL":              true,
+	"STT_MODEL":                 true,
+	"STT_LANG":                  true,
+	"GROQ_API_KEY":              true,
+	"GROUP_BUS_DIR":             true,
+	"ALLOWED_GROUP_IDS":         true,
+	"DISCORD_ALLOWED_GROUP_IDS": true,
+	"DISCORD_ENABLE_GROUPS":     true,
+	"GROUP_MAX_TURNS":           true,
+	"GROUP_MODE":                true,
 }
 
 func envWithoutUpdate() []string {

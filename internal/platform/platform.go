@@ -31,6 +31,17 @@ type Inbound struct {
 	Images []Image
 	// Files are non-image document attachments of the message, at most MaxFiles.
 	Files []Attachment
+	// Voices are voice notes or audio clips attached to the message, at most MaxVoices.
+	Voices []Attachment
+	// IsGroup is true when the message comes from a Telegram group/supergroup or Discord guild channel.
+	IsGroup bool
+	// SenderName is the display name or username of the human sender.
+	SenderName string
+	// Mentions lists @handles or user IDs mentioned (or replied-to bot handles) in the message.
+	Mentions []string
+	// DirectBotCallback is true when this inbound came from an inline button or slash interaction
+	// owned specifically by this bot instance.
+	DirectBotCallback bool
 	// Skipped is true when the message also carried unsupported media, or more attachments than
 	// MaxImages / MaxFiles.
 	Skipped bool
@@ -43,6 +54,8 @@ const (
 	MaxImageBytes = 10 << 20
 	// MaxFiles is the most document attachments taken from one message; the rest count as skipped.
 	MaxFiles = 5
+	// MaxVoices is the most voice/audio attachments taken from one message.
+	MaxVoices = 2
 	// MaxFileBytes is the largest single uploaded document the bot accepts (20MB matches Telegram Bot API).
 	MaxFileBytes = 20 << 20
 )
@@ -123,6 +136,24 @@ func ImageMIMEByName(name string) string {
 		return "image/webp"
 	}
 	return ""
+}
+
+// IsVoiceMIME reports whether a stated MIME type or file extension is a supported voice/audio clip.
+func IsVoiceMIME(contentType, name string) bool {
+	mime := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	switch mime {
+	case "audio/ogg", "application/ogg", "audio/opus",
+		"audio/mpeg", "audio/mp3",
+		"audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac",
+		"audio/wav", "audio/x-wav", "audio/wave",
+		"audio/webm", "audio/flac":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".aac":
+		return true
+	}
+	return false
 }
 
 // Replier sends a message back to the chat that produced an inbound message.

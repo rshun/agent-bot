@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -32,7 +33,17 @@ func New(token string) (*Bot, error) {
 }
 
 func (b *Bot) Username() string {
+	if b == nil || b.api == nil {
+		return ""
+	}
 	return b.api.Self.UserName
+}
+
+func (b *Bot) UserID() string {
+	if b == nil || b.api == nil || b.api.Self.ID == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d", b.api.Self.ID)
 }
 
 // Run polls until ctx is cancelled. handler should return quickly.
@@ -56,10 +67,10 @@ func (b *Bot) Run(ctx context.Context, handler func(context.Context, platform.In
 			continue
 		}
 		msg := update.Message
-		if msg == nil || msg.From == nil {
+		if msg == nil || msg.From == nil || msg.From.IsBot || msg.Chat == nil {
 			continue
 		}
-		if msg.Chat.Type != "private" {
+		if !isSupportedChatType(msg.Chat.Type) {
 			continue
 		}
 		in := b.inbound(msg)
@@ -124,6 +135,10 @@ func (b *Bot) registerCommands() error {
 		tgbotapi.BotCommand{Command: "sessions", Description: "查看或切换历史会话"},
 		tgbotapi.BotCommand{Command: "mcp", Description: "查看、诊断或增删改 MCP 服务"},
 		tgbotapi.BotCommand{Command: "memory", Description: "查看或管理永久长期记忆"},
+		tgbotapi.BotCommand{Command: "voice", Description: "切换语音对讲与口语外教模式"},
+		tgbotapi.BotCommand{Command: "tutor", Description: "开关随身英语口语外教模式"},
+		tgbotapi.BotCommand{Command: "group", Description: "管理多 Agent 群聊与接力轮数"},
+		tgbotapi.BotCommand{Command: "discuss", Description: "发起多 Agent 圆桌讨论"},
 		tgbotapi.BotCommand{Command: "task", Description: "查看或管理定时任务"},
 		tgbotapi.BotCommand{Command: "model", Description: "查看或切换模型"},
 		tgbotapi.BotCommand{Command: "usage", Description: "查看订阅额度与最近一轮 Token 消耗"},
@@ -136,4 +151,13 @@ func (b *Bot) registerCommands() error {
 	)
 	_, err := b.api.Request(cfg)
 	return err
+}
+
+func isSupportedChatType(chatType string) bool {
+	switch chatType {
+	case "private", "group", "supergroup":
+		return true
+	default:
+		return false
+	}
 }

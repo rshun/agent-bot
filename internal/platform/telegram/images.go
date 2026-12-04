@@ -14,26 +14,85 @@ import (
 	"github.com/rshun/agent-bot/internal/platform"
 )
 
-// inbound turns a private message into the core's Inbound. Photos, image documents and general
-// file documents make the message usable even without text; voice/video/stickers are noted through Skipped.
+// inbound turns a private or group message into the core's Inbound. Photos, image documents,
+// general file documents, and voice/audio clips make the message usable even without text;
+// video/stickers/video-notes are noted through Skipped.
 func (b *Bot) inbound(msg *tgbotapi.Message) platform.Inbound {
 	text := strings.TrimSpace(msg.Text)
-	images, files, skipped := b.media(msg)
-	if len(images) > 0 || len(files) > 0 {
+	images, files, voices, skipped := b.media(msg)
+	if len(images) > 0 || len(files) > 0 || len(voices) > 0 {
 		text = strings.TrimSpace(msg.Caption)
 	}
+	isGroup := msg.Chat != nil && (msg.Chat.Type == "group" || msg.Chat.Type == "supergroup")
 	return platform.Inbound{
 		Platform:    platform.Telegram,
 		ChatID:      strconv.FormatInt(msg.Chat.ID, 10),
 		MessageID:   strconv.Itoa(msg.MessageID),
 		UserID:      strconv.FormatInt(msg.From.ID, 10),
+		SenderName:  senderDisplayName(msg.From),
+		IsGroup:     isGroup,
+		Mentions:    extractMessageMentions(msg),
 		Text:        text,
 		ReplyToText: replyToText(msg.ReplyToMessage),
-		TextMessage: len(images) > 0 || len(files) > 0 || (text != "" && !hasMedia(msg)),
+		TextMessage: len(images) > 0 || len(files) > 0 || len(voices) > 0 || (text != "" && !hasMedia(msg)),
 		Images:      images,
 		Files:       files,
+		Voices:      voices,
 		Skipped:     skipped,
 	}
+}
+
+func senderDisplayName(u *tgbotapi.User) string {
+	if u == nil {
+		return ""
+	}
+	full := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+	if full != "" {
+		return full
+	}
+	return strings.TrimSpace(u.UserName)
+}
+
+func extractMessageMentions(msg *tgbotapi.Message) []string {
+	if msg == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "@")
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	extractFromEntities := func(raw string, entities []tgbotapi.MessageEntity) {
+		runes := []rune(raw)
+		for _, e := range entities {
+			if e.Type == "mention" && e.Offset >= 0 && e.Length > 0 {
+				// Telegram offsets are UTF-16 code units; for ASCII @usernames rune slicing matches,
+				// and fallback scanning in group.ExtractMentions also covers complex prefixes.
+				if e.Offset+e.Length <= len(runes) {
+					add(string(runes[e.Offset : e.Offset+e.Length]))
+				}
+			} else if e.Type == "text_mention" && e.User != nil {
+				add(e.User.UserName)
+				if e.User.ID != 0 {
+					add(strconv.FormatInt(e.User.ID, 10))
+				}
+			}
+		}
+	}
+	extractFromEntities(msg.Text, msg.Entities)
+	extractFromEntities(msg.Caption, msg.CaptionEntities)
+	// Replying directly to a bot's message in a group implicitly addresses that bot.
+	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.From.IsBot {
+		add(msg.ReplyToMessage.From.UserName)
+		if msg.ReplyToMessage.From.ID != 0 {
+			add(strconv.FormatInt(msg.ReplyToMessage.From.ID, 10))
+		}
+	}
+	return out
 }
 
 func replyToText(reply *tgbotapi.Message) string {
@@ -46,8 +105,8 @@ func replyToText(reply *tgbotapi.Message) string {
 	return strings.TrimSpace(reply.Caption)
 }
 
-// media returns the pictures and document files of one message and whether anything else was left out.
-func (b *Bot) media(msg *tgbotapi.Message) (images []platform.Image, files []platform.Attachment, skipped bool) {
+// media returns the pictures, document files, and voice/audio clips of one message and whether anything else was left out.
+func (b *Bot) media(msg *tgbotapi.Message) (images []platform.Image, files []platform.Attachment, voices []platform.Attachment, skipped bool) {
 	if len(msg.Photo) > 0 {
 		// Telegram lists the same photo in several sizes; only the largest is used.
 		best := msg.Photo[0]
@@ -57,6 +116,24 @@ func (b *Bot) media(msg *tgbotapi.Message) (images []platform.Image, files []pla
 			}
 		}
 		images = append(images, b.image(best.FileID, "image/jpeg", "", int64(best.FileSize)))
+	}
+	if v := msg.Voice; v != nil {
+		mime := strings.TrimSpace(v.MimeType)
+		if mime == "" {
+			mime = "audio/ogg"
+		}
+		voices = append(voices, b.attachment(v.FileID, mime, "voice.ogg", int64(v.FileSize)))
+	}
+	if a := msg.Audio; a != nil {
+		mime := strings.TrimSpace(a.MimeType)
+		if mime == "" {
+			mime = "audio/mpeg"
+		}
+		name := strings.TrimSpace(a.FileName)
+		if name == "" {
+			name = "audio.mp3"
+		}
+		voices = append(voices, b.attachment(a.FileID, mime, name, int64(a.FileSize)))
 	}
 	if doc := msg.Document; doc != nil {
 		var mime string
@@ -76,7 +153,7 @@ func (b *Bot) media(msg *tgbotapi.Message) (images []platform.Image, files []pla
 			files = append(files, b.attachment(doc.FileID, strings.TrimSpace(doc.MimeType), name, int64(doc.FileSize)))
 		}
 	}
-	if msg.Voice != nil || msg.Audio != nil || msg.Video != nil || msg.Sticker != nil || msg.VideoNote != nil {
+	if msg.Video != nil || msg.Sticker != nil || msg.VideoNote != nil {
 		skipped = true
 	}
 	if len(images) > platform.MaxImages {
@@ -85,7 +162,10 @@ func (b *Bot) media(msg *tgbotapi.Message) (images []platform.Image, files []pla
 	if len(files) > platform.MaxFiles {
 		files, skipped = files[:platform.MaxFiles], true
 	}
-	return images, files, skipped
+	if len(voices) > platform.MaxVoices {
+		voices, skipped = voices[:platform.MaxVoices], true
+	}
+	return images, files, voices, skipped
 }
 
 func hasMedia(msg *tgbotapi.Message) bool {

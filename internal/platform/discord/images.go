@@ -28,6 +28,13 @@ func imageMIME(a *discordgo.MessageAttachment) string {
 
 // splitAttachments splits attachments into vision images, general document files, and whether anything exceeded caps.
 func splitAttachments(atts []*discordgo.MessageAttachment) (images []platform.Image, files []platform.Attachment, skipped bool) {
+	imgs, fls, vcs, sk := splitAttachmentsWithVoice(atts, false)
+	fls = append(fls, vcs...)
+	return imgs, fls, sk
+}
+
+// splitAttachmentsWithVoice separates vision images, voice/audio clips, and general document attachments.
+func splitAttachmentsWithVoice(atts []*discordgo.MessageAttachment, forceVoice bool) (images []platform.Image, files []platform.Attachment, voices []platform.Attachment, skipped bool) {
 	for _, a := range atts {
 		if a == nil {
 			continue
@@ -46,13 +53,26 @@ func splitAttachments(atts []*discordgo.MessageAttachment) (images []platform.Im
 			})
 			continue
 		}
-		if len(files) >= platform.MaxFiles {
-			skipped = true
-			continue
-		}
 		name := strings.TrimSpace(a.Filename)
 		if name == "" {
 			name = "attachment"
+		}
+		if forceVoice || platform.IsVoiceMIME(a.ContentType, name) {
+			if len(voices) >= platform.MaxVoices {
+				skipped = true
+				continue
+			}
+			voices = append(voices, platform.Attachment{
+				MIME: strings.TrimSpace(a.ContentType),
+				Name: name,
+				Size: int64(a.Size),
+				Load: func(ctx context.Context) ([]byte, error) { return download(ctx, url, platform.ReadAttachment) },
+			})
+			continue
+		}
+		if len(files) >= platform.MaxFiles {
+			skipped = true
+			continue
 		}
 		files = append(files, platform.Attachment{
 			MIME: strings.TrimSpace(a.ContentType),
@@ -61,7 +81,7 @@ func splitAttachments(atts []*discordgo.MessageAttachment) (images []platform.Im
 			Load: func(ctx context.Context) ([]byte, error) { return download(ctx, url, platform.ReadAttachment) },
 		})
 	}
-	return images, files, skipped
+	return images, files, voices, skipped
 }
 
 // download fetches one attachment. The CDN link carries a signature, so no returned error

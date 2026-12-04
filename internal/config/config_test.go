@@ -217,3 +217,29 @@ func TestLoadAutoUpgradeAndTaskSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadGroupAndSTTSettings(t *testing.T) {
+	clearEngineEnvs(t)
+	t.Setenv("TELEGRAM_BOT_TOKEN", "placeholder-tg")
+	t.Setenv("DISCORD_BOT_TOKEN", "placeholder-dc")
+	t.Setenv("ALLOWED_USER_IDS", "1")
+	t.Setenv("DISCORD_ALLOWED_USER_IDS", "2")
+	t.Setenv("ALLOWED_GROUP_IDS", "-100123456, -98765")
+	t.Setenv("DISCORD_ALLOWED_GROUP_IDS", "1122334455")
+	t.Setenv("GROUP_BUS_DIR", "/var/lib/agent-bot-group")
+	t.Setenv("GROUP_MAX_TURNS", "6")
+	t.Setenv("GROUP_MODE", "mention")
+	t.Setenv("STT_API_KEY", "placeholder-stt-key")
+	t.Setenv("STT_MODEL", "whisper-large-v3-turbo")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := cfg.TelegramGroups["-100123456"]; !ok {
+		t.Fatalf("missing negative Telegram group ID: %#v", cfg.TelegramGroups)
+	}
+	if !cfg.DiscordEnableGroups || cfg.GroupMaxTurns != 6 || cfg.GroupMode != "mention" || cfg.STTAPIKey != "placeholder-stt-key" {
+		t.Fatalf("unexpected group/STT config: %#v", cfg)
+	}
+}

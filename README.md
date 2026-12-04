@@ -12,7 +12,8 @@ A unified personal AI assistant gateway for **Telegram** and **Discord**, distri
 
 - **Tri-Engine Polymorphic Driver (`BOT_ENGINE=grok|codex|antigravity`)**: One compiled binary drives Grok CLI (`grok`), OpenAI Codex CLI (`codex`), or Google Antigravity CLI (`agy`), with backward-compatible support for legacy `GROK_*` / `CODEX_*` / `AGY_*` environment variables.
 - **Telegram + Discord Unified Experience**: Cross-platform session handoff (`/sessions`), shared long-term memory (`/memory`), reply-quote context awareness, live streaming tool progress updates, and interactive inline buttons.
-- **Multimodal & Voice Pronunciation**: Understands uploaded images and documents, generates US/UK pronunciation voice bars (`agentbot__pronounce`), supports AI image generation, and fetches SSRF-safe web images (`agentbot__send_web_image`).
+- **Multimodal & Two-Way Voice Tutor**: Understands uploaded images, documents, and inbound voice notes (via OpenAI/Groq Whisper-compatible `STT_API_KEY` or native Antigravity audio reading), replies with both text and synthesized audio by default on voice turns (`/voice`, `/tutor`), and supports US/UK pronunciation bars (`agentbot__pronounce`), AI image generation, and SSRF-safe web images (`agentbot__send_web_image`).
+- **Multi-Agent Group Chat (`/group`)**: Built-in local SQLite WAL shared group bus (`GROUP_BUS_DIR`) bridges multiple isolated `agent-bot` instances (`grok`, `codex`, `antigravity`) inside the same Telegram group or Discord server channel—overcoming Telegram's bot-to-bot visibility restriction with smart roundtable relay, `@mention` routing, `[[NO_REPLY]]` silent passes, and loop-guard turn caps.
 - **OS-Native Scheduled Tasks & CLI Push**: Integrates with Linux `crontab`, macOS `launchd`, and Windows Task Scheduler, supporting multiple daily trigger times (e.g., `daily 09:30, 15:00`), targeted platform delivery (`-p tg` / `-p dc`), and `agent-bot send` piping.
 - **Zero-Privilege Self-Upgrade (`/upgrade`)**:
   - Each service user runs its own writable copy of the binary (e.g., `/home/grok/bin/agent-bot`, `/home/codex/bin/agent-bot`, `/home/antigravity/bin/agent-bot`) with zero `sudo` or `root` privileges required at runtime.
@@ -83,6 +84,17 @@ sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /e
 
 Edit `/etc/agent-bot/*.env` with your placeholder-replaced `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, and `ALLOWED_USER_IDS` (never commit real secrets or `.env` files).
 
+> **Optional: Multi-Agent Group Bus (`GROUP_BUS_DIR`) & Inbound Voice (`STT_API_KEY`)**
+> To let `grok`, `codex`, and `antigravity` converse with each other in the same Telegram group or Discord channel while keeping per-user isolation, create a shared group directory:
+> ```bash
+> sudo groupadd -f agentbot-group
+> sudo usermod -aG agentbot-group grok
+> sudo usermod -aG agentbot-group codex
+> sudo usermod -aG agentbot-group antigravity
+> sudo install -d -m 2770 -o root -g agentbot-group /var/lib/agent-bot-group
+> ```
+> Set `GROUP_BUS_DIR=/var/lib/agent-bot-group` (and optionally `STT_API_KEY=your_stt_api_key_here`) in all three `/etc/agent-bot/*.env` files, add the bots to your group (disable `/setprivacy` in `@BotFather` or promote them to group admins on Telegram; enable `Message Content Intent` in Discord Developer Portal), and send `/group on` in the group.
+
 ### 3. Enable and Start `systemd` Template Services
 
 ```bash
@@ -122,6 +134,8 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/model [name]` | Inspect or switch the active model via buttons or arguments |
 | `/new [title]` / `/sessions` | Archive the current session and start fresh / browse or hand off sessions across Telegram and Discord |
 | `/memory` | Manage cross-platform shared long-term memory (persists across `/reset`) |
+| `/voice [auto\|on\|tutor\|off]` | Switch two-way voice intercom and spoken-English tutor mode (or `/tutor` shortcut) |
+| `/group` / `/discuss <topic>` | Enable and manage multi-agent group chat, turn limits, and roundtable discussions |
 | `/task` | Create, test-run, pause, resume, or delete OS-native scheduled tasks via natural language or cron |
 | `/mcp` | List, diagnose (`doctor`), add, enable/disable, or remove MCP servers |
 | `/usage` / `/quota` | Check remaining subscription allowance windows and recent token usage |
