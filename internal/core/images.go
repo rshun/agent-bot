@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	unsupportedText   = "目前只处理文字、图片和文件。"
+	unsupportedText   = "目前只处理文字、语音、图片和文件。"
 	skippedNote       = "其余附件暂不支持。"
 	imageTooLargeText = "图片超过 10MB，暂不处理。"
 	// imageFailedText is fixed on purpose: a download error can hold a URL with the bot token.
@@ -29,7 +29,7 @@ const (
 // parseInboundCommand is parseCommand for a message. A message with images or files is never a
 // command, even when its caption starts with a slash.
 func parseInboundCommand(in platform.Inbound) (cmd, arg string, ok bool) {
-	if len(in.Images) > 0 || len(in.Files) > 0 {
+	if len(in.Images) > 0 || len(in.Files) > 0 || len(in.Voices) > 0 {
 		return "", "", false
 	}
 	return parseCommand(in.Text)
@@ -47,6 +47,10 @@ func limitImages(in *platform.Inbound) {
 func limitFiles(in *platform.Inbound) {
 	if len(in.Files) > platform.MaxFiles {
 		in.Files = in.Files[:platform.MaxFiles]
+		in.Skipped = true
+	}
+	if len(in.Voices) > platform.MaxVoices {
+		in.Voices = in.Voices[:platform.MaxVoices]
 		in.Skipped = true
 	}
 }

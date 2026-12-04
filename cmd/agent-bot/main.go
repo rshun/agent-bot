@@ -21,6 +21,7 @@ import (
 	"github.com/rshun/agent-bot/internal/engine/antigravity"
 	"github.com/rshun/agent-bot/internal/engine/codex"
 	"github.com/rshun/agent-bot/internal/engine/grok"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/platform/discord"
@@ -130,13 +131,14 @@ func main() {
 	}
 	mediaDir := filepath.Join(dataDir, "media")
 	policy := sandbox.Policy{
-		Home:       home,
-		EngineHome: engineHome,
-		DataDir:    dataDir,
-		MediaDir:   mediaDir,
-		EnvFile:    cfg.EnvFile,
-		AuthPath:   cfg.AuthPath,
-		BotBin:     exePaths.TargetPath,
+		Home:        home,
+		EngineHome:  engineHome,
+		DataDir:     dataDir,
+		MediaDir:    mediaDir,
+		GroupBusDir: cfg.GroupBusDir,
+		EnvFile:     cfg.EnvFile,
+		AuthPath:    cfg.AuthPath,
+		BotBin:      exePaths.TargetPath,
 	}
 	if inv.Mode == modePush {
 		var db *store.Store
@@ -286,12 +288,37 @@ func main() {
 		Paths:          exePaths,
 		Repo:           cfg.UpgradeRepo,
 	}
+	var transcriber *media.Transcriber
+	if cfg.STTAPIKey != "" || cfg.STTBaseURL != "" {
+		transcriber = &media.Transcriber{
+			BaseURL:  cfg.STTBaseURL,
+			APIKey:   cfg.STTAPIKey,
+			Model:    cfg.STTModel,
+			Language: cfg.STTLanguage,
+		}
+	}
+	var groupBus *group.Bus
+	if cfg.GroupBusDir != "" && !isTaskRun {
+		openedBus, busErr := group.Open(cfg.GroupBusDir)
+		if busErr != nil {
+			slog.Error("open group bus; multi-agent group relay is off", "dir", cfg.GroupBusDir, "err", busErr)
+		} else {
+			groupBus = openedBus
+			defer groupBus.Close()
+		}
+	}
 	svc := &core.Service{
 		Actions:             actionsForSvc,
 		Store:               db,
 		Engine:              eng,
 		AllowedUsers:        map[string]map[string]struct{}{},
 		AdminUsers:          map[string]map[string]struct{}{},
+		AllowedGroups:       map[string]map[string]struct{}{},
+		BotProfiles:         map[string]group.PeerInfo{},
+		GroupBus:            groupBus,
+		GroupMaxTurns:       cfg.GroupMaxTurns,
+		GroupMode:           cfg.GroupMode,
+		Transcriber:         transcriber,
 		QueueLimit:          cfg.QueueLimit,
 		Version:             cfg.Version,
 		WebSearch:           cfg.WebSearch,
@@ -337,6 +364,13 @@ func main() {
 		if len(cfg.TelegramAdmins) > 0 {
 			svc.AdminUsers[platform.Telegram] = cfg.TelegramAdmins
 		}
+		if len(cfg.TelegramGroups) > 0 {
+			svc.AllowedGroups[platform.Telegram] = cfg.TelegramGroups
+		}
+		svc.BotProfiles[platform.Telegram] = group.PeerInfo{
+			BotUsername: bot.Username(),
+			BotUserID:   bot.UserID(),
+		}
 		svc.Senders[platform.Telegram] = bot
 		logArgs = append(logArgs, "telegram", bot.Username())
 		runners = append(runners, runner{name: "telegram", run: func(ctx context.Context) error {
@@ -344,7 +378,7 @@ func main() {
 		}})
 	}
 	if cfg.DiscordToken != "" {
-		bot, err := discord.New(cfg.DiscordToken)
+		bot, err := discord.NewWithOptions(cfg.DiscordToken, cfg.DiscordEnableGroups)
 		if err != nil {
 			slog.Error("discord", "err", err)
 			os.Exit(1)
@@ -352,6 +386,13 @@ func main() {
 		svc.AllowedUsers[platform.Discord] = cfg.DiscordUsers
 		if len(cfg.DiscordAdmins) > 0 {
 			svc.AdminUsers[platform.Discord] = cfg.DiscordAdmins
+		}
+		if len(cfg.DiscordGroups) > 0 {
+			svc.AllowedGroups[platform.Discord] = cfg.DiscordGroups
+		}
+		svc.BotProfiles[platform.Discord] = group.PeerInfo{
+			BotUsername: bot.Username(),
+			BotUserID:   bot.UserID(),
 		}
 		svc.Senders[platform.Discord] = bot
 		logArgs = append(logArgs, "discord", bot.Username())
@@ -392,6 +433,7 @@ func main() {
 
 	svc.InitScheduler(ctx)
 	svc.StartAutoUpgrader(ctx)
+	svc.StartGroupCoordinator(ctx)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -425,6 +467,9 @@ func main() {
 	if restartTarget != "" {
 		if actionsForSvc != nil {
 			_ = actionsForSvc.Close()
+		}
+		if groupBus != nil {
+			_ = groupBus.Close()
 		}
 		_ = db.Close()
 		if taskLogFile != nil {

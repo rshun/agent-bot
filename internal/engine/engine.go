@@ -101,6 +101,7 @@ type ReplyOptions struct {
 	WebSearch     bool
 	Sandbox       string
 	FileTools     bool
+	ReadDirs      []string
 	WriteDirs     []string
 	ShellTools    bool
 	JSONSchema    string

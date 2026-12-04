@@ -87,7 +87,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 	if cb == nil || cb.From == nil || cb.Message == nil || cb.Message.Chat == nil {
 		return
 	}
-	if cb.Message.Chat.Type != "private" {
+	if !isSupportedChatType(cb.Message.Chat.Type) {
 		return
 	}
 	// Stop the client's loading spinner right away.
@@ -100,13 +100,17 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 	if data == "" || handler == nil {
 		return
 	}
+	isGroup := cb.Message.Chat.Type == "group" || cb.Message.Chat.Type == "supergroup"
 	in := platform.Inbound{
-		Platform:    platform.Telegram,
-		ChatID:      strconv.FormatInt(cb.Message.Chat.ID, 10),
-		MessageID:   strconv.Itoa(cb.Message.MessageID),
-		UserID:      strconv.FormatInt(cb.From.ID, 10),
-		Text:        data,
-		TextMessage: true,
+		Platform:          platform.Telegram,
+		ChatID:            strconv.FormatInt(cb.Message.Chat.ID, 10),
+		MessageID:         strconv.Itoa(cb.Message.MessageID),
+		UserID:            strconv.FormatInt(cb.From.ID, 10),
+		SenderName:        senderDisplayName(cb.From),
+		IsGroup:           isGroup,
+		DirectBotCallback: true,
+		Text:              data,
+		TextMessage:       true,
 	}
 	handler(ctx, in, &messageReply{Bot: b, messageID: cb.Message.MessageID})
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/rshun/agent-bot/internal/actions"
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/sandbox"
@@ -54,8 +55,20 @@ type Service struct {
 	MediaDir string
 	// Synthesizer overrides the default pronunciation synthesizer when non-nil (primarily for testing).
 	Synthesizer *media.Synthesizer
+	// Transcriber handles inbound voice-message speech-to-text when non-nil.
+	Transcriber *media.Transcriber
 	// MediaHTTP overrides the SSRF-safe HTTP client used for pronunciation and web image fetches when non-nil.
 	MediaHTTP *http.Client
+	// GroupBus coordinates multi-agent conversations across bot instances in Telegram groups and Discord channels.
+	GroupBus *group.Bus
+	// AllowedGroups maps platform name to pre-authorized group/channel IDs.
+	AllowedGroups map[string]map[string]struct{}
+	// GroupMaxTurns caps automatic agent relay turns per human message (defaults to 4).
+	GroupMaxTurns int
+	// GroupMode is the default group mode ("roundtable" or "mention").
+	GroupMode string
+	// BotProfiles stores this bot instance's own handle/ID per platform for group peer registration and @routing.
+	BotProfiles map[string]group.PeerInfo
 	// ImageAuditor is the post-generation / pre-send visual compliance review hook.
 	// Defaults to media.NoopImageAuditor{} placeholder when nil.
 	ImageAuditor media.ImageAuditor
@@ -108,6 +121,9 @@ type Service struct {
 	upgrading         atomic.Bool
 	lanes             map[string]*lane
 	dmChannels        map[string]string
+	groupWake         chan struct{}
+	groupCancels      map[string]context.CancelFunc
+	groupMedia        map[string]cachedGroupMedia
 	lastSchedErr      error
 	pendingRestartExe string
 }
@@ -136,6 +152,10 @@ func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.
 	if in.Platform == "" {
 		in.Platform = platform.Telegram
 	}
+	if in.IsGroup {
+		s.handleGroup(ctx, in, out)
+		return
+	}
 	if _, ok := s.AllowedUsers[in.Platform][in.UserID]; !ok {
 		s.send(ctx, out, in.ChatID, "没有权限。")
 		return
@@ -150,7 +170,7 @@ func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.
 		return
 	}
 	text := strings.TrimSpace(in.Text)
-	if text == "" && len(in.Images) == 0 && len(in.Files) == 0 {
+	if text == "" && len(in.Images) == 0 && len(in.Files) == 0 && len(in.Voices) == 0 {
 		return
 	}
 	in.Text = text
@@ -161,7 +181,7 @@ func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.
 		s.send(ctx, out, in.ChatID, imageTooLargeText)
 		return
 	}
-	if oversizeFiles(in.Files) {
+	if oversizeFiles(in.Files) || oversizeFiles(in.Voices) {
 		s.send(ctx, out, in.ChatID, fileTooLargeText)
 		return
 	}
@@ -375,7 +395,17 @@ func (s *Service) answerWithButtons(ctx context.Context, in platform.Inbound, ou
 		text, files, buttons, err = s.command(ctx, in, out, cmd, arg, onTool)
 		return text, false, files, buttons, err
 	}
-	if len(in.Images) == 0 && len(in.Files) == 0 {
+	hadInboundVoice := len(in.Voices) > 0
+	var extraReadDirs []string
+	if hadInboundVoice {
+		vp := s.prepareInboundVoices(ctx, in)
+		if vp.failure != "" {
+			return vp.failure, false, nil, nil, nil
+		}
+		in.Text = formatVoicePrompt(in.Text, vp)
+		extraReadDirs = vp.readDirs
+	}
+	if len(in.Images) == 0 && len(in.Files) == 0 && !hadInboundVoice {
 		if upgFocus, ok := parseNaturalUpgradeIntent(in.Text); ok {
 			text, buttons, restartExe, err := s.upgradeCommand(ctx, in, upgFocus)
 			if restartExe != "" {
@@ -394,7 +424,7 @@ func (s *Service) answerWithButtons(ctx context.Context, in platform.Inbound, ou
 		return fileFailure, false, nil, nil, nil
 	}
 	var memNote string
-	if len(in.Images) == 0 && len(uploaded) == 0 {
+	if !in.IsGroup && !hadInboundVoice && len(in.Images) == 0 && len(uploaded) == 0 {
 		reply, followup, note, memBtns, handled, err := s.tryNaturalMemory(ctx, in)
 		if handled || err != nil {
 			return reply, false, nil, memBtns, err
@@ -403,15 +433,17 @@ func (s *Service) answerWithButtons(ctx context.Context, in platform.Inbound, ou
 			in.Text = followup
 			memNote = note
 		}
-	} else if content, rest, ok := parseExplicitMemoryAdd(in.Text); ok {
-		r, err := s.memoryAdd(ctx, in, content)
-		if err != nil {
-			return "", false, nil, nil, err
+	} else if !in.IsGroup && !hadInboundVoice {
+		if content, rest, ok := parseExplicitMemoryAdd(in.Text); ok {
+			r, err := s.memoryAdd(ctx, in, content)
+			if err != nil {
+				return "", false, nil, nil, err
+			}
+			memNote = firstNoteLine(r)
+			in.Text = rest
 		}
-		memNote = firstNoteLine(r)
-		in.Text = rest
 	}
-	if len(in.Images) == 0 {
+	if !in.IsGroup && !hadInboundVoice && len(in.Images) == 0 {
 		taskIn := in
 		if len(uploaded) > 0 {
 			taskIn.Text = formatUploadedFilesPrompt(in.Text, uploaded, false)
@@ -427,7 +459,10 @@ func (s *Service) answerWithButtons(ctx context.Context, in platform.Inbound, ou
 	if failure != "" {
 		return failure, false, nil, nil, nil
 	}
-	text, quiet, files, err = s.chat(ctx, in, out, images, uploaded, memNote, onTool)
+	text, quiet, files, err = s.chatWithExtra(ctx, in, out, images, uploaded, extraReadDirs, memNote, onTool)
+	if err == nil {
+		files = s.maybeAppendVoiceReply(ctx, in, out, text, quiet, hadInboundVoice, files)
+	}
 	return text, quiet, files, nil, err
 }
 
@@ -496,6 +531,25 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 	case "/memory":
 		text, btns, err := s.memoryCommand(ctx, in, arg)
 		return text, nil, btns, err
+	case "/voice":
+		text, btns, err := s.voiceCommand(ctx, in, arg)
+		return text, nil, btns, err
+	case "/tutor":
+		text, btns, err := s.tutorCommand(ctx, in, arg)
+		return text, nil, btns, err
+	case "/group":
+		if !in.IsGroup {
+			if s.GroupBus != nil {
+				return fmt.Sprintf("多 Agent 群聊共享总线已就绪（目录：%s）。\n请将各个 Bot 拉入同一个 Telegram 群组或 Discord 服务器频道，并在群内发送 `/group on` 开启互聊。", s.GroupBus.Dir()), nil, nil, nil
+			}
+			return "请在 Telegram 群组或 Discord 服务器频道中使用 `/group`。\n如需多个独立 Bot 实例互相聊天，请在各实例配置中设置相同的共享目录 `GROUP_BUS_DIR`。", nil, nil, nil
+		}
+		return groupUsageText, nil, nil, nil
+	case "/discuss":
+		if !in.IsGroup {
+			return "请在已开启多 Agent 互通的 Telegram 群组或 Discord 频道中使用 `/discuss <议题>` 发起圆桌讨论。", nil, nil, nil
+		}
+		return "用法：/discuss <讨论议题>", nil, nil, nil
 	case "/task":
 		return s.taskCommand(ctx, in, out, arg, onTool)
 	case "/upgrade", "/update":
@@ -552,14 +606,21 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 // quiet is true when Codex reacted and had nothing to add: reply then holds only the
 // confirmations (a grant must always be confirmed), which may be empty.
 func (s *Service) chat(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, err error) {
-	notes := s.applyGrants(ctx, in.Text)
+	return s.chatWithExtra(ctx, in, out, images, uploaded, nil, memNote, onTool)
+}
+
+func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, err error) {
+	var notes []string
+	if !in.IsGroup {
+		notes = s.applyGrants(ctx, in.Text)
+	}
 	if memNote != "" {
 		notes = append([]string{memNote}, notes...)
 	}
 	if in.Skipped {
 		notes = append([]string{skippedNote}, notes...)
 	}
-	res, err := s.chatTurn(ctx, in, out, images, uploaded, onTool)
+	res, err := s.chatTurnWithExtra(ctx, in, out, images, uploaded, extraReadDirs, onTool, !in.IsGroup)
 	if err != nil {
 		return "", false, nil, err
 	}
@@ -613,20 +674,27 @@ type chatResult struct {
 }
 
 func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, onTool func(engine.ToolUse)) (chatResult, error) {
+	return s.chatTurnWithExtra(ctx, in, out, images, uploaded, nil, onTool, true)
+}
+
+func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, onTool func(engine.ToolUse), enrichPrivate bool) (chatResult, error) {
 	chat, err := s.Store.Chat(ctx, in.Platform, in.ChatID)
 	if err != nil {
 		return chatResult{}, err
 	}
 	prompt := in.Text
-	if len(images) > 0 {
+	if len(images) > 0 && enrichPrivate {
 		prompt = imagePrompt(prompt, len(images))
 	}
-	if len(uploaded) > 0 {
+	if len(uploaded) > 0 && enrichPrivate {
 		prompt = formatUploadedFilesPrompt(prompt, uploaded, true)
 	}
 	prompt = s.withLinkPrefetch(ctx, in.Text, prompt)
-	prompt = s.withChatTasksContext(ctx, in, prompt)
-	prompt = withReplyQuote(prompt, in.ReplyToText)
+	if enrichPrivate {
+		prompt = s.withChatTasksContext(ctx, in, prompt)
+		prompt = withReplyQuote(prompt, in.ReplyToText)
+		prompt = withTutorGuidance(prompt, s.voiceMode(ctx, in.Platform, in.ChatID))
+	}
 
 	// The images and long-term memories stay in base so new, resumed, and rebuilt sessions all receive them.
 	base := engine.ReplyOptions{
@@ -636,6 +704,7 @@ func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platfor
 		ImageGen:  s.canGenerateImages(out),
 		OnTool:    onTool,
 		Images:    images,
+		ReadDirs:  extraReadDirs,
 		Memories:  s.chatMemories(ctx, in.Platform, in.ChatID),
 	}
 	if chat.SessionID == "" {
@@ -814,7 +883,7 @@ func parseCommand(text string) (cmd, arg string, ok bool) {
 }
 
 func isStopInbound(in platform.Inbound, busy bool) bool {
-	if len(in.Images) > 0 || len(in.Files) > 0 {
+	if len(in.Images) > 0 || len(in.Files) > 0 || len(in.Voices) > 0 {
 		return false
 	}
 	if cmd, arg, ok := parseCommand(in.Text); ok && arg == "" && (cmd == "/stop" || cmd == "/cancel") {
@@ -845,12 +914,16 @@ func stopReplyText(running bool, queued int) string {
 }
 
 func helpText(version string) string {
-	text := `直接发文字、图片、文件或网页链接，我会接着当前平台的上下文回复；支持询问单词/句子标准发音（附可播放语音条），支持 AI 生成或联网查找移动端适配图片（严格拦截违规内容）；引用任意消息回复时会自动带上被引用内容，消息中的 GitHub / X / 网页链接会自动安全抓取摘要。
+	text := `直接发文字、语音条、图片、文件或网页链接，我会接着当前平台的上下文回复；支持双向语音对讲与随身口语外教（发语音默认「文字+语音」双回），支持多 Agent 群组圆桌互聊，支持 AI 生图与联网配图；引用任意消息回复时会自动带上被引用内容，消息中的 GitHub / X / 网页链接会自动安全抓取摘要。
 
 /status
     查看运行状态、权限开关与 MCP 列表概览（附快捷按钮）
+/voice [auto|on|tutor|off]
+    切换双向语音对讲与随身口语外教模式（或用 /tutor 快捷开关口语纠错外教）
+/group
+    在 TG 群组或 Discord 频道中开启/管理多 Agent 互聊与轮数上限（配合 /discuss 发起圆桌讨论）
 /stop
-    立即中断当前正在执行的对话或任务
+    立即中断当前正在执行的对话或群组讨论
 /new [备注]
     归档当前会话并开启新话题（长期记忆继续保留）
 /sessions

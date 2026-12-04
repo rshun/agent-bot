@@ -74,11 +74,29 @@ func TestInboundTextAndOtherMedia(t *testing.T) {
 	if !in.TextMessage || in.Text != "hi" || len(in.Images) != 0 {
 		t.Fatalf("%#v", in)
 	}
-	if in = b.inbound(privateMessage(tgbotapi.Message{Voice: &tgbotapi.Voice{FileID: "v"}})); in.TextMessage {
-		t.Fatalf("voice accepted: %#v", in)
+	if in = b.inbound(privateMessage(tgbotapi.Message{Voice: &tgbotapi.Voice{FileID: "v", MimeType: "audio/ogg", FileSize: 123}})); !in.TextMessage || len(in.Voices) != 1 || in.Voices[0].Name != "voice.ogg" || in.Skipped {
+		t.Fatalf("voice should be accepted into Voices: %#v", in)
+	}
+	if in = b.inbound(privateMessage(tgbotapi.Message{VideoNote: &tgbotapi.VideoNote{FileID: "vn"}})); in.TextMessage || !in.Skipped {
+		t.Fatalf("video note should be skipped: %#v", in)
 	}
 	if in = b.inbound(privateMessage(tgbotapi.Message{Text: "hi", Sticker: &tgbotapi.Sticker{FileID: "s"}})); in.TextMessage {
 		t.Fatalf("text with a sticker is not plain text: %#v", in)
+	}
+
+	groupMsg := &tgbotapi.Message{
+		MessageID: 18,
+		Chat:      &tgbotapi.Chat{ID: -1007788, Type: "supergroup"},
+		From:      &tgbotapi.User{ID: 5, FirstName: "Alice", LastName: "Chen"},
+		Text:      "继续说",
+		ReplyToMessage: &tgbotapi.Message{
+			Text: "前面的结论",
+			From: &tgbotapi.User{ID: 99, UserName: "CodexHelperBot", IsBot: true},
+		},
+	}
+	in = b.inbound(groupMsg)
+	if !in.IsGroup || in.SenderName != "Alice Chen" || len(in.Mentions) == 0 || in.Mentions[0] != "codexhelperbot" {
+		t.Fatalf("unexpected group inbound: %#v", in)
 	}
 }
 

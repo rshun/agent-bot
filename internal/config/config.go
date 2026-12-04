@@ -64,8 +64,20 @@ type Config struct {
 	// UpgradeRepo is the GitHub owner/repo for agent-bot releases (defaults to "rshun/agent-bot").
 	UpgradeRepo string
 	// NPMBin is the npm executable used to check and upgrade @openai/codex when Engine == "codex".
-	NPMBin  string
-	Version string
+	NPMBin string
+	// STT* configures optional OpenAI-compatible speech-to-text (e.g. Groq or OpenAI Whisper) for inbound voice messages.
+	STTAPIKey   string
+	STTBaseURL  string
+	STTModel    string
+	STTLanguage string
+	// Group* configures multi-agent group chats and the shared local SQLite WAL group bus.
+	GroupBusDir         string
+	TelegramGroups      map[string]struct{}
+	DiscordGroups       map[string]struct{}
+	DiscordEnableGroups bool
+	GroupMaxTurns       int
+	GroupMode           string
+	Version             string
 }
 
 func resolveEngine() (string, error) {
@@ -126,6 +138,8 @@ func Load() (Config, error) {
 	var discordUsers map[string]struct{}
 	var tgAdmins map[string]struct{}
 	var discordAdmins map[string]struct{}
+	var tgGroups map[string]struct{}
+	var discordGroups map[string]struct{}
 	if token != "" {
 		rawUsers := firstNonEmptyEnv("ALLOWED_USER_IDS", "ALLOWED_USER_ID")
 		allowed, err = parseUsers(rawUsers, "ALLOWED_USER_IDS", "Telegram")
@@ -133,6 +147,10 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		tgAdmins, err = parseOptionalUsers(os.Getenv("ADMIN_USER_IDS"), "ADMIN_USER_IDS", "Telegram")
+		if err != nil {
+			return Config{}, err
+		}
+		tgGroups, err = parseOptionalGroupIDs(os.Getenv("ALLOWED_GROUP_IDS"), "ALLOWED_GROUP_IDS", "Telegram")
 		if err != nil {
 			return Config{}, err
 		}
@@ -144,6 +162,10 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		discordAdmins, err = parseOptionalUsers(os.Getenv("DISCORD_ADMIN_USER_IDS"), "DISCORD_ADMIN_USER_IDS", "Discord")
+		if err != nil {
+			return Config{}, err
+		}
+		discordGroups, err = parseOptionalGroupIDs(os.Getenv("DISCORD_ALLOWED_GROUP_IDS"), "DISCORD_ALLOWED_GROUP_IDS", "Discord")
 		if err != nil {
 			return Config{}, err
 		}
@@ -350,39 +372,79 @@ func Load() (Config, error) {
 		npmBin = "npm"
 	}
 
+	sttAPIKey := firstNonEmptyEnv("STT_API_KEY", "GROQ_API_KEY")
+	sttBaseURL := strings.TrimSpace(os.Getenv("STT_BASE_URL"))
+	sttModel := strings.TrimSpace(os.Getenv("STT_MODEL"))
+	sttLang := strings.TrimSpace(os.Getenv("STT_LANG"))
+
+	groupBusDir := strings.TrimSpace(os.Getenv("GROUP_BUS_DIR"))
+	groupMaxTurns := 4
+	if raw := strings.TrimSpace(os.Getenv("GROUP_MAX_TURNS")); raw != "" {
+		groupMaxTurns, err = strconv.Atoi(raw)
+		if err != nil || groupMaxTurns < 1 || groupMaxTurns > 12 {
+			return Config{}, fmt.Errorf("GROUP_MAX_TURNS must be an integer between 1 and 12")
+		}
+	}
+	groupMode := strings.ToLower(strings.TrimSpace(os.Getenv("GROUP_MODE")))
+	switch groupMode {
+	case "", "roundtable":
+		groupMode = "roundtable"
+	case "mention", "at":
+		groupMode = "mention"
+	default:
+		return Config{}, fmt.Errorf("GROUP_MODE must be \"roundtable\" or \"mention\"")
+	}
+	discordEnableGroups := len(discordGroups) > 0 || groupBusDir != ""
+	if raw := strings.TrimSpace(os.Getenv("DISCORD_ENABLE_GROUPS")); raw != "" {
+		discordEnableGroups, err = strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("DISCORD_ENABLE_GROUPS must be true or false")
+		}
+	}
+
 	return Config{
-		Engine:          engineName,
-		TelegramToken:   token,
-		DiscordToken:    discordToken,
-		TelegramUsers:   allowed,
-		DiscordUsers:    discordUsers,
-		TelegramAdmins:  tgAdmins,
-		DiscordAdmins:   discordAdmins,
-		DataDir:         dataDir,
-		DefaultModel:    model,
-		CandidateModels: models,
-		EngineBin:       bin,
-		EngineHome:      engineHome,
-		AuthPath:        auth,
-		BillingURL:      billing,
-		UserURL:         userURL,
-		EngineTimeout:   timeout,
-		EngineMaxTurns:  maxTurns,
-		QueueLimit:      queueLimit,
-		WebSearch:       webSearch,
-		LinkPrefetch:    linkPrefetch,
-		AllowShell:      allowShell,
-		ShowProgress:    showProgress,
-		EnvFile:         envFile,
-		Location:        location,
-		TaskLimit:       taskLimit,
-		TaskMinInterval: minInterval,
-		ScriptDirs:      scriptDirs,
-		ScriptTimeout:   scriptTimeout,
-		AutoUpgrade:     autoUpgrade,
-		AutoUpgradeTime: autoUpgradeTime,
-		UpgradeRepo:     upgradeRepo,
-		NPMBin:          npmBin,
+		Engine:              engineName,
+		TelegramToken:       token,
+		DiscordToken:        discordToken,
+		TelegramUsers:       allowed,
+		DiscordUsers:        discordUsers,
+		TelegramAdmins:      tgAdmins,
+		DiscordAdmins:       discordAdmins,
+		DataDir:             dataDir,
+		DefaultModel:        model,
+		CandidateModels:     models,
+		EngineBin:           bin,
+		EngineHome:          engineHome,
+		AuthPath:            auth,
+		BillingURL:          billing,
+		UserURL:             userURL,
+		EngineTimeout:       timeout,
+		EngineMaxTurns:      maxTurns,
+		QueueLimit:          queueLimit,
+		WebSearch:           webSearch,
+		LinkPrefetch:        linkPrefetch,
+		AllowShell:          allowShell,
+		ShowProgress:        showProgress,
+		EnvFile:             envFile,
+		Location:            location,
+		TaskLimit:           taskLimit,
+		TaskMinInterval:     minInterval,
+		ScriptDirs:          scriptDirs,
+		ScriptTimeout:       scriptTimeout,
+		AutoUpgrade:         autoUpgrade,
+		AutoUpgradeTime:     autoUpgradeTime,
+		UpgradeRepo:         upgradeRepo,
+		NPMBin:              npmBin,
+		STTAPIKey:           sttAPIKey,
+		STTBaseURL:          sttBaseURL,
+		STTModel:            sttModel,
+		STTLanguage:         sttLang,
+		GroupBusDir:         groupBusDir,
+		TelegramGroups:      tgGroups,
+		DiscordGroups:       discordGroups,
+		DiscordEnableGroups: discordEnableGroups,
+		GroupMaxTurns:       groupMaxTurns,
+		GroupMode:           groupMode,
 	}, nil
 }
 
@@ -439,6 +501,25 @@ func parseOptionalUsers(raw, envName, platformName string) (map[string]struct{},
 		return nil, nil
 	}
 	return parseUsers(raw, envName, platformName)
+}
+
+func parseOptionalGroupIDs(raw, envName, platformName string) (map[string]struct{}, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		check := strings.TrimPrefix(id, "-")
+		if !digits(check) {
+			return nil, fmt.Errorf("%s contains %q, which is not a numeric %s chat/channel id", envName, id, platformName)
+		}
+		out[id] = struct{}{}
+	}
+	return out, nil
 }
 
 func parseUsers(raw, envName, platformName string) (map[string]struct{}, error) {

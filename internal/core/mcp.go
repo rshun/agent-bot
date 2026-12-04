@@ -79,6 +79,12 @@ func (s *Service) statusCommand(ctx context.Context, in platform.Inbound) (strin
 	fmt.Fprintf(&b, "- 联网搜索：%s\n", onOffText(s.WebSearch))
 	fmt.Fprintf(&b, "- 外链预处理：%s\n", onOffText(!s.DisableLinkPrefetch))
 	fmt.Fprintf(&b, "- 语音发音与多模态配图：%s\n", onOffText(s.Actions != nil && (s.MediaDir != "" || s.Sandbox != nil)))
+	fmt.Fprintf(&b, "- 双向语音与外教：%s（%s）\n", s.voiceMode(ctx, in.Platform, in.ChatID), s.sttStatusLine())
+	if s.GroupBus != nil {
+		fmt.Fprintf(&b, "- 多 Agent 群聊总线：已启用（单轮上限 %d 轮）\n", s.defaultGroupMaxTurns())
+	} else {
+		fmt.Fprintf(&b, "- 多 Agent 群聊总线：未配置（设置 GROUP_BUS_DIR 可开启多 Bot 互聊）\n")
+	}
 	fmt.Fprintf(&b, "- 命令执行：%s\n", onOffText(s.shellEnabled(ctx)))
 	fmt.Fprintf(&b, "- 可写目录：%d 个\n", len(rwDirs))
 	fmt.Fprintf(&b, "- 长期记忆：%d 条（TG / Discord 同步，/reset 后保留）\n", len(memories))

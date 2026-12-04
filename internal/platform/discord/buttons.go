@@ -134,9 +134,13 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		flags := discordgo.MessageFlagsSuppressEmbeds
+		if r.ephemeral {
+			flags |= discordgo.MessageFlagsEphemeral
+		}
 		params := &discordgo.WebhookParams{
 			Content:         chunks[i],
-			Flags:           discordgo.MessageFlagsEphemeral | discordgo.MessageFlagsSuppressEmbeds,
+			Flags:           flags,
 			AllowedMentions: nobody(),
 		}
 		if i == len(chunks)-1 {
@@ -150,7 +154,8 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 }
 
 func (b *Bot) onComponentInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if i.GuildID != "" {
+	isGroup := i.GuildID != ""
+	if isGroup && !b.allowGroups {
 		_ = s.InteractionRespond(i.Interaction, privateOnlyResponse())
 		return
 	}
@@ -177,12 +182,15 @@ func (b *Bot) onComponentInteraction(s *discordgo.Session, i *discordgo.Interact
 		msgID = i.Message.ID
 	}
 	in := platform.Inbound{
-		Platform:    platform.Discord,
-		ChatID:      i.ChannelID,
-		MessageID:   msgID,
-		UserID:      user.ID,
-		Text:        cmd,
-		TextMessage: true,
+		Platform:          platform.Discord,
+		ChatID:            i.ChannelID,
+		MessageID:         msgID,
+		UserID:            user.ID,
+		SenderName:        interactionSenderName(i, user),
+		IsGroup:           isGroup,
+		DirectBotCallback: true,
+		Text:              cmd,
+		TextMessage:       true,
 	}
 	b.handler(b.context(), in, &messageReply{Bot: b, messageID: msgID})
 }

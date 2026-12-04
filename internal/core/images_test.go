@@ -148,7 +148,7 @@ func TestUnsupportedOnly(t *testing.T) {
 		Platform: "telegram", ChatID: "9", UserID: "1", Skipped: true,
 	}, capture{rec})
 	got := rec.wait(t, 1)
-	if got[0] != "目前只处理文字、图片和文件。" || len(engine.calls) != 0 {
+	if got[0] != "目前只处理文字、语音、图片和文件。" || len(engine.calls) != 0 {
 		t.Fatalf("%#v", got)
 	}
 }

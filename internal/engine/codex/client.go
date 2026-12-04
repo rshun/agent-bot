@@ -693,12 +693,17 @@ func (c *Client) bin() string {
 // blockedEnvKeys lists secret environment variables that must never be inherited
 // by Codex CLI subprocesses (or any MCP servers / bash tools they spawn).
 var blockedEnvKeys = map[string]bool{
-	"TELEGRAM_BOT_TOKEN":       true,
-	"DISCORD_BOT_TOKEN":        true,
-	"ALLOWED_USER_IDS":         true,
-	"ALLOWED_USER_ID":          true,
-	"DISCORD_ALLOWED_USER_IDS": true,
-	"DISCORD_ALLOWED_USER_ID":  true,
+	"TELEGRAM_BOT_TOKEN":        true,
+	"DISCORD_BOT_TOKEN":         true,
+	"ALLOWED_USER_IDS":          true,
+	"ALLOWED_USER_ID":           true,
+	"DISCORD_ALLOWED_USER_IDS":  true,
+	"DISCORD_ALLOWED_USER_ID":   true,
+	"STT_API_KEY":               true,
+	"GROQ_API_KEY":              true,
+	"GROUP_BUS_DIR":             true,
+	"ALLOWED_GROUP_IDS":         true,
+	"DISCORD_ALLOWED_GROUP_IDS": true,
 }
 
 func envWithoutUpdate() []string {

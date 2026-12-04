@@ -58,13 +58,14 @@ var systemPaths = []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/root"}
 // MediaDir is an optional bot-managed subdirectory (e.g. <DATA_DIR>/media) whose regular
 // media files may be sent to chats while keeping the rest of DataDir (bot.db, inbox, workspace) sealed.
 type Policy struct {
-	Home       string
-	EngineHome string
-	DataDir    string
-	MediaDir   string
-	EnvFile    string
-	AuthPath   string
-	BotBin     string
+	Home        string
+	EngineHome  string
+	DataDir     string
+	MediaDir    string
+	GroupBusDir string
+	EnvFile     string
+	AuthPath    string
+	BotBin      string
 }
 
 // EngineDirs returns all CLI state directories guarded by the sandbox policy.
@@ -116,7 +117,7 @@ func (p Policy) CheckDir(raw string) (string, error) {
 	}
 	guarded := append([]string(nil), systemPaths...)
 	guarded = append(guarded, p.EngineDirs()...)
-	guarded = append(guarded, filepath.Join(p.Home, ".ssh"), p.DataDir)
+	guarded = append(guarded, filepath.Join(p.Home, ".ssh"), p.DataDir, p.GroupBusDir)
 	for _, item := range guarded {
 		if item == "" {
 			continue
@@ -149,6 +150,13 @@ func (p Policy) Deny() []string {
 		filepath.Join(p.DataDir, "bot.db-shm"),
 		"**/.env",
 		"**/*.pem",
+	}
+	if p.GroupBusDir != "" {
+		all = append(all,
+			filepath.Join(p.GroupBusDir, "group.db"),
+			filepath.Join(p.GroupBusDir, "group.db-wal"),
+			filepath.Join(p.GroupBusDir, "group.db-shm"),
+		)
 	}
 	deny := all[:0]
 	for _, item := range all {

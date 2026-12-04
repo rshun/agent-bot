@@ -15,15 +15,20 @@ const chunkLimit = 2000
 
 // Bot receives Discord direct messages and the same text commands as Telegram.
 type Bot struct {
-	session  *discordgo.Session
-	userID   string
-	username string
+	session     *discordgo.Session
+	userID      string
+	username    string
+	allowGroups bool
 
 	ctx     context.Context
 	handler func(context.Context, platform.Inbound, platform.Replier)
 }
 
 func New(token string) (*Bot, error) {
+	return NewWithOptions(token, false)
+}
+
+func NewWithOptions(token string, allowGroups bool) (*Bot, error) {
 	token = strings.TrimSpace(token)
 	token = strings.TrimPrefix(token, "Bot ")
 	session, err := discordgo.New("Bot " + token)
@@ -31,16 +36,25 @@ func New(token string) (*Bot, error) {
 		return nil, err
 	}
 	// Direct messages include their text without the privileged message-content intent.
-	session.Identify.Intents = discordgo.IntentDirectMessages
+	// Guild channels require IntentGuildMessages | IntentMessageContent when group mode is enabled.
+	intents := discordgo.IntentDirectMessages
+	if allowGroups {
+		intents |= discordgo.IntentGuildMessages | discordgo.IntentMessageContent
+	}
+	session.Identify.Intents = intents
 	user, err := session.User("@me")
 	if err != nil {
 		return nil, err
 	}
-	return &Bot{session: session, userID: user.ID, username: user.Username}, nil
+	return &Bot{session: session, userID: user.ID, username: user.Username, allowGroups: allowGroups}, nil
 }
 
 func (b *Bot) Username() string {
 	return b.username
+}
+
+func (b *Bot) UserID() string {
+	return b.userID
 }
 
 // Run opens the gateway until ctx is cancelled. handler should return quickly.
@@ -308,6 +322,64 @@ func (b *Bot) registerCommands() error {
 			},
 		},
 		{
+			Name:        "voice",
+			Description: "查看或切换双向语音对讲与口语外教模式",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "mode",
+					Description: "语音回复模式",
+					Required:    false,
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{Name: "自动（发语音双回，默认）", Value: "auto"},
+						{Name: "常开对讲（每轮附语音）", Value: "on"},
+						{Name: "口语外教（纠错+示范语音）", Value: "tutor"},
+						{Name: "关闭语音回复", Value: "off"},
+					},
+				},
+			},
+		},
+		{
+			Name:        "tutor",
+			Description: "开关随身英语口语外教模式",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "mode",
+					Description: "开启或关闭",
+					Required:    false,
+					Choices: []*discordgo.ApplicationCommandOptionChoice{
+						{Name: "开启口语外教", Value: "on"},
+						{Name: "恢复默认", Value: "off"},
+					},
+				},
+			},
+		},
+		{
+			Name:        "group",
+			Description: "查看或管理多 Agent 群聊与接力轮数",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "args",
+					Description: "例如：on / off / mode roundtable / mode mention / max 6 / continue 3",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "discuss",
+			Description: "在群组中发起多 Agent 圆桌讨论",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "topic",
+					Description: "讨论议题",
+					Required:    true,
+				},
+			},
+		},
+		{
 			Name:        "upgrade",
 			Description: "检查或升级 agent-bot 与底层 CLI",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -354,7 +426,7 @@ func (b *Bot) registerCommands() error {
 }
 
 func (b *Bot) onMessage(_ *discordgo.Session, m *discordgo.MessageCreate) {
-	in, ok := messageInbound(m, b.userID)
+	in, ok := messageInboundWithOptions(m, b.userID, b.allowGroups)
 	if !ok || b.handler == nil {
 		return
 	}
@@ -372,7 +444,8 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 	if i.Type != discordgo.InteractionApplicationCommand {
 		return
 	}
-	if i.GuildID != "" {
+	isGroup := i.GuildID != ""
+	if isGroup && !b.allowGroups {
 		_ = s.InteractionRespond(i.Interaction, privateOnlyResponse())
 		return
 	}
@@ -381,21 +454,28 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 		return
 	}
 	in := platform.Inbound{
-		Platform:    platform.Discord,
-		ChatID:      i.ChannelID,
-		UserID:      user.ID,
-		Text:        commandText(i.ApplicationCommandData()),
-		TextMessage: true,
+		Platform:          platform.Discord,
+		ChatID:            i.ChannelID,
+		UserID:            user.ID,
+		SenderName:        interactionSenderName(i, user),
+		IsGroup:           isGroup,
+		DirectBotCallback: true,
+		Text:              commandText(i.ApplicationCommandData()),
+		TextMessage:       true,
+	}
+	var flags discordgo.MessageFlags
+	if !isGroup {
+		flags = discordgo.MessageFlagsEphemeral
 	}
 	// Discord requires acknowledgement before queued commands start running.
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+		Data: &discordgo.InteractionResponseData{Flags: flags},
 	}); err != nil {
 		slog.Warn("discord interaction acknowledgement failed")
 		return
 	}
-	b.handler(b.context(), in, &interactionReply{session: s, interaction: i.Interaction})
+	b.handler(b.context(), in, &interactionReply{session: s, interaction: i.Interaction, ephemeral: !isGroup})
 }
 
 func (b *Bot) context() context.Context {
@@ -453,6 +533,7 @@ type interactionReply struct {
 	session     *discordgo.Session
 	interaction *discordgo.Interaction
 	responded   bool
+	ephemeral   bool
 }
 
 func (r *interactionReply) Send(ctx context.Context, _, text string) error {
@@ -475,9 +556,13 @@ func (r *interactionReply) Send(ctx context.Context, _, text string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		flags := discordgo.MessageFlagsSuppressEmbeds
+		if r.ephemeral {
+			flags |= discordgo.MessageFlagsEphemeral
+		}
 		_, err := r.session.FollowupMessageCreate(r.interaction, true, &discordgo.WebhookParams{
 			Content:         chunk,
-			Flags:           discordgo.MessageFlagsEphemeral | discordgo.MessageFlagsSuppressEmbeds,
+			Flags:           flags,
 			AllowedMentions: nobody(),
 		})
 		if err != nil {
@@ -511,6 +596,23 @@ func interactionUser(i *discordgo.InteractionCreate) *discordgo.User {
 	return nil
 }
 
+func interactionSenderName(i *discordgo.InteractionCreate, u *discordgo.User) string {
+	if i != nil && i.Member != nil && strings.TrimSpace(i.Member.Nick) != "" {
+		return strings.TrimSpace(i.Member.Nick)
+	}
+	return discordUserDisplayName(u)
+}
+
+func discordUserDisplayName(u *discordgo.User) string {
+	if u == nil {
+		return ""
+	}
+	if strings.TrimSpace(u.GlobalName) != "" {
+		return strings.TrimSpace(u.GlobalName)
+	}
+	return strings.TrimSpace(u.Username)
+}
+
 func commandText(data discordgo.ApplicationCommandInteractionData) string {
 	switch data.Name {
 	case "model":
@@ -524,15 +626,33 @@ func commandText(data discordgo.ApplicationCommandInteractionData) string {
 			}
 		}
 		return "/model"
-	case "shell":
+	case "shell", "voice", "tutor":
 		for _, opt := range data.Options {
 			if opt.Name == "mode" {
 				if mode := strings.TrimSpace(opt.StringValue()); mode != "" {
-					return "/shell " + mode
+					return "/" + data.Name + " " + mode
 				}
 			}
 		}
-		return "/shell"
+		return "/" + data.Name
+	case "group":
+		for _, opt := range data.Options {
+			if opt.Name == "args" {
+				if args := strings.TrimSpace(opt.StringValue()); args != "" {
+					return "/group " + args
+				}
+			}
+		}
+		return "/group"
+	case "discuss":
+		for _, opt := range data.Options {
+			if opt.Name == "topic" {
+				if topic := strings.TrimSpace(opt.StringValue()); topic != "" {
+					return "/discuss " + topic
+				}
+			}
+		}
+		return "/discuss"
 	case "new":
 		for _, opt := range data.Options {
 			if opt.Name == "title" {
@@ -621,13 +741,18 @@ func subcommandText(data discordgo.ApplicationCommandInteractionData) string {
 }
 
 func messageInbound(m *discordgo.MessageCreate, selfID string) (platform.Inbound, bool) {
+	return messageInboundWithOptions(m, selfID, false)
+}
+
+func messageInboundWithOptions(m *discordgo.MessageCreate, selfID string, allowGroups bool) (platform.Inbound, bool) {
 	if m == nil || m.Message == nil || m.Author == nil {
 		return platform.Inbound{}, false
 	}
 	if m.Author.Bot || m.Author.ID == "" || m.Author.ID == selfID || m.WebhookID != "" {
 		return platform.Inbound{}, false
 	}
-	if m.GuildID != "" {
+	isGroup := m.GuildID != ""
+	if isGroup && !allowGroups {
 		return platform.Inbound{}, false
 	}
 	switch m.Type {
@@ -636,26 +761,54 @@ func messageInbound(m *discordgo.MessageCreate, selfID string) (platform.Inbound
 		return platform.Inbound{}, false
 	}
 	text := strings.TrimSpace(m.Content)
-	images, files, skipped := splitAttachments(m.Attachments)
-	other := len(m.StickerItems) > 0 || m.Poll != nil || m.Flags&discordgo.MessageFlagsIsVoiceMessage != 0
+	isVoiceFlag := m.Flags&discordgo.MessageFlagsIsVoiceMessage != 0
+	images, files, voices, skipped := splitAttachmentsWithVoice(m.Attachments, isVoiceFlag)
+	other := len(m.StickerItems) > 0 || m.Poll != nil
 	media := len(m.Attachments) > 0 || other
 	if text == "" && !media {
 		return platform.Inbound{}, false
 	}
 	var replyText string
+	var mentions []string
+	seenMention := make(map[string]bool)
+	addMention := func(s string) {
+		s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "@")
+		if s != "" && !seenMention[s] {
+			seenMention[s] = true
+			mentions = append(mentions, s)
+		}
+	}
+	for _, u := range m.Mentions {
+		if u != nil {
+			addMention(u.Username)
+			addMention(u.ID)
+		}
+	}
 	if m.ReferencedMessage != nil {
 		replyText = strings.TrimSpace(m.ReferencedMessage.Content)
+		if m.ReferencedMessage.Author != nil && m.ReferencedMessage.Author.Bot {
+			addMention(m.ReferencedMessage.Author.Username)
+			addMention(m.ReferencedMessage.Author.ID)
+		}
+	}
+	senderName := discordUserDisplayName(m.Author)
+	if m.Member != nil && strings.TrimSpace(m.Member.Nick) != "" {
+		senderName = strings.TrimSpace(m.Member.Nick)
 	}
 	return platform.Inbound{
 		Platform:    platform.Discord,
 		ChatID:      m.ChannelID,
 		MessageID:   m.ID,
 		UserID:      m.Author.ID,
+		SenderName:  senderName,
+		IsGroup:     isGroup,
+		Mentions:    mentions,
 		Text:        text,
 		ReplyToText: replyText,
-		TextMessage: len(images) > 0 || len(files) > 0 || (text != "" && !media),
+		TextMessage: len(images) > 0 || len(files) > 0 || len(voices) > 0 || (text != "" && !media),
 		Images:      images,
 		Files:       files,
+		Voices:      voices,
 		Skipped:     skipped || other,
 	}, true
 }

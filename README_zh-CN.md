@@ -12,7 +12,8 @@
 
 - **三引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`），也可驱动 Google Antigravity CLI（`agy`），同时完整兼容旧环境变量（`GROK_*` / `CODEX_*` / `AGY_*`）。
 - **Telegram + Discord 双平台同步**：支持跨平台历史会话一键接力（`/sessions`）、跨平台共享长期记忆（`/memory`）、引用回复上下文感知、流式工具调用进度条与交互按钮。
-- **多模态与语音发音**：支持图片/文档上传理解、标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
+- **多模态与双向语音外教**：支持图片/文档上传理解、入站语音条识别（对接 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、发语音默认「文字+语音」双回与 `/tutor` 随身英语口语纠错外教模式，以及标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
+- **多 Agent 群聊圆桌互通 (`/group`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见的官方协议限制，支持 Grok、Codex、Antigravity 在同一 Telegram 群组或 Discord 服务器频道内按智能圆桌或 `@` 点名顺序互相接力讨论、自动静默跳过（`[[NO_REPLY]]`）与轮数上限熔断保护。
 - **系统原生定时任务与脚本推送**：自动对接 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler`，支持一日多时段（如 `每天 09:30, 15:00`）、单平台定向推送（`-p tg` / `-p dc`）及 `agent-bot send` 管道推送。
 - **零特权安全自升级 (`/upgrade`)**：
   - 每个服务用户在各自目录拥有独立的二进制副本（如 `/home/grok/bin/agent-bot`、`/home/codex/bin/agent-bot` 与 `/home/antigravity/bin/agent-bot`），全程无需 `sudo` 或 `root` 权限。
@@ -83,6 +84,17 @@ sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /e
 
 编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与 `ALLOWED_USER_IDS`（切勿将真实密钥提交到代码库）。
 
+> **可选：开启多 Agent 群聊共享总线（`GROUP_BUS_DIR`）与双向语音（`STT_API_KEY`）**
+> 若希望 `grok`、`codex`、`antigravity` 三个独立服务在同一个 Telegram 群组或 Discord 频道中互相看见并接力聊天，可创建一个共享用户组与目录：
+> ```bash
+> sudo groupadd -f agentbot-group
+> sudo usermod -aG agentbot-group grok
+> sudo usermod -aG agentbot-group codex
+> sudo usermod -aG agentbot-group antigravity
+> sudo install -d -m 2770 -o root -g agentbot-group /var/lib/agent-bot-group
+> ```
+> 然后在三个 `/etc/agent-bot/*.env` 中均设置 `GROUP_BUS_DIR=/var/lib/agent-bot-group`（及可选的 `STT_API_KEY=your_stt_api_key_here`），将三个 Bot 拉入群并设为群管理员（或关闭 `@BotFather` `/setprivacy`；Discord 需在开发者后台开启 `Message Content Intent`），在群内发送 `/group on` 即可开启互通。
+
 ### 3. 注册并启动 `systemd` 模板服务
 
 ```bash
@@ -122,6 +134,8 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/model [名称]` | 查看或点选切换当前聊天模型 |
 | `/new [标题]` / `/sessions` | 归档开启新话题 / 跨平台查看或接力切换历史会话 |
 | `/memory` | 管理跨平台共享长期记忆（`/reset` 后仍保留） |
+| `/voice [auto\|on\|tutor\|off]` | 切换双向语音对讲与随身口语外教模式（或用 `/tutor` 快捷开关口语纠错外教） |
+| `/group` / `/discuss <议题>` | 在 TG 群组或 Discord 频道开启/管理多 Agent 互聊、切换圆桌/点名模式与发起圆桌讨论 |
 | `/task` | 自然语言或 Cron 创建、试跑、暂停、恢复、删除系统原生定时任务 |
 | `/mcp` | 查看、诊断（`doctor`）、添加、启停、删除 MCP 服务 |
 | `/usage` / `/quota` | 查看订阅剩余额度窗口与最近一轮 Token 消耗 |

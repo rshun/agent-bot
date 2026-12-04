@@ -284,6 +284,9 @@ func (c *Client) buildArgs(opts ReplyOptions) ([]string, string, func(), error) 
 			addedDirs[d] = true
 			args = append(args, "--add-dir", d)
 		}
+		for _, d := range opts.ReadDirs {
+			addDir(d)
+		}
 		for _, d := range opts.WriteDirs {
 			addDir(d)
 		}
@@ -496,7 +499,9 @@ func envWithoutSecrets() []string {
 		switch strings.ToUpper(k) {
 		case "DATA_DIR", "DEFAULT_MODEL", "WEB_SEARCH", "LINK_PREFETCH", "ALLOW_SHELL",
 			"SHOW_PROGRESS", "TIMEZONE", "QUEUE_LIMIT", "TASK_LIMIT", "TASK_MIN_INTERVAL",
-			"SCRIPT_DIRS", "SCRIPT_TIMEOUT":
+			"SCRIPT_DIRS", "SCRIPT_TIMEOUT", "STT_API_KEY", "STT_BASE_URL", "STT_MODEL",
+			"STT_LANG", "GROQ_API_KEY", "GROUP_BUS_DIR", "ALLOWED_GROUP_IDS",
+			"DISCORD_ALLOWED_GROUP_IDS", "DISCORD_ENABLE_GROUPS", "GROUP_MAX_TURNS", "GROUP_MODE":
 			continue
 		}
 		out = append(out, kv)
