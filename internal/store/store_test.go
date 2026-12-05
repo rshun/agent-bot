@@ -365,6 +365,27 @@ func TestDeleteSettingAndOnlineBackup(t *testing.T) {
 	}
 }
 
+func TestSetDefaultModelUpdatesNewChatsOnly(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	if err := s.SetModel(ctx, "telegram", "existing", "gpt-5.3-codex"); err != nil {
+		t.Fatal(err)
+	}
+	s.SetDefaultModel("gpt-6.2")
+	if got := s.DefaultModel(); got != "gpt-6.2" {
+		t.Fatalf("DefaultModel() = %q, want gpt-6.2", got)
+	}
+	fresh, err := s.Chat(ctx, "telegram", "brand-new")
+	if err != nil || fresh.Model != "gpt-6.2" {
+		t.Fatalf("fresh chat = %#v, err=%v", fresh, err)
+	}
+	existing, err := s.Chat(ctx, "telegram", "existing")
+	if err != nil || existing.Model != "gpt-5.3-codex" {
+		t.Fatalf("existing chat overwritten: %#v, err=%v", existing, err)
+	}
+}
+
 func openTest(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "data"), "gpt-5.4")

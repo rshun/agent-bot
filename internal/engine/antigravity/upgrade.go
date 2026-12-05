@@ -533,9 +533,18 @@ func rollbackCLI(targetPath string) string {
 
 func (c *Client) checkCLIWritable() (string, error) {
 	bin := c.bin()
-	resolved, err := exec.LookPath(bin)
-	if err != nil {
-		return bin, err
+	var resolved string
+	if filepath.IsAbs(bin) {
+		if info, statErr := os.Stat(bin); statErr == nil && !info.IsDir() {
+			resolved = bin
+		}
+	}
+	if resolved == "" {
+		var err error
+		resolved, err = exec.LookPath(bin)
+		if err != nil {
+			return bin, err
+		}
 	}
 	if abs, absErr := filepath.Abs(resolved); absErr == nil && abs != "" {
 		resolved = abs

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -54,15 +55,18 @@ func (f *optionalFloat) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+
 // ParseModels reads `grok models` stdout.
 func ParseModels(output string) ModelList {
 	var list ModelList
+	clean := ansiRE.ReplaceAllString(output, "")
 	seen := map[string]struct{}{}
-	for _, line := range strings.Split(output, "\n") {
+	for _, line := range strings.Split(clean, "\n") {
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "Default model:") {
 			name := strings.TrimSpace(strings.TrimPrefix(trim, "Default model:"))
-			if name != "" {
+			if ValidModelName(name) {
 				list.Default = name
 			}
 			continue
@@ -71,14 +75,28 @@ func ParseModels(output string) ModelList {
 		if !ok || name == "" {
 			continue
 		}
-		if _, exists := seen[name]; exists {
-			continue
+		if _, exists := seen[name]; !exists {
+			seen[name] = struct{}{}
+			list.Names = append(list.Names, name)
+			list.Available = append(list.Available, name)
 		}
-		seen[name] = struct{}{}
-		list.Names = append(list.Names, name)
-		if list.Default == "" && strings.Contains(trim, "(default)") {
+		lower := strings.ToLower(trim)
+		if (strings.HasPrefix(trim, "*") || strings.Contains(lower, "(current)")) && list.Current == "" {
+			list.Current = name
+		}
+		if list.Default == "" && strings.Contains(lower, "(default)") {
 			list.Default = name
 		}
+	}
+	if list.Default == "" {
+		if list.Current != "" {
+			list.Default = list.Current
+		} else if len(list.Names) > 0 {
+			list.Default = list.Names[0]
+		}
+	}
+	if list.Current == "" {
+		list.Current = list.Default
 	}
 	return list
 }

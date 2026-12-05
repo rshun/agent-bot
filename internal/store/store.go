@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -85,7 +86,26 @@ const runLayout = "2006-01-02T15:04:05Z"
 type Store struct {
 	db           *sql.DB
 	dataDir      string
+	mu           sync.RWMutex
 	defaultModel string
+}
+
+// DefaultModel returns the fallback model assigned to chats without an explicit model.
+func (s *Store) DefaultModel() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.defaultModel
+}
+
+// SetDefaultModel updates the fallback model assigned to chats without an explicit model.
+func (s *Store) SetDefaultModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	s.mu.Lock()
+	s.defaultModel = model
+	s.mu.Unlock()
 }
 
 func Open(dataDir, defaultModel string) (*Store, error) {
@@ -244,13 +264,13 @@ func (s *Store) Chat(ctx context.Context, platform, chatID string) (Chat, error)
 		platform, chatID,
 	).Scan(&chat.SessionID, &chat.Model, &chat.Sandbox, &rawUsage)
 	if err == sql.ErrNoRows {
-		return Chat{Model: s.defaultModel}, nil
+		return Chat{Model: s.DefaultModel()}, nil
 	}
 	if err != nil {
 		return Chat{}, err
 	}
 	if chat.Model == "" {
-		chat.Model = s.defaultModel
+		chat.Model = s.DefaultModel()
 	}
 	if strings.TrimSpace(rawUsage) != "" {
 		var rep UsageReport
@@ -306,7 +326,7 @@ func (s *Store) ClearSession(ctx context.Context, platform, chatID string) error
 
 func (s *Store) upsert(ctx context.Context, platform, chatID, sessionID, model, sandbox string, usage *UsageReport) error {
 	if model == "" {
-		model = s.defaultModel
+		model = s.DefaultModel()
 	}
 	var rawUsage string
 	if usage != nil {
@@ -738,7 +758,7 @@ func (s *Store) SaveSessionHistory(ctx context.Context, platform, chatID, sessio
 		return 0, nil
 	}
 	if model == "" {
-		model = s.defaultModel
+		model = s.DefaultModel()
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	var id int64

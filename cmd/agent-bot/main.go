@@ -245,6 +245,9 @@ func main() {
 			mcpEng.ResetLeader(context.Background())
 		}
 	}
+	if cfg.AutoDefaultModel {
+		cfg.DefaultModel = core.ResolveStartupDefaultModel(context.Background(), eng, db, cfg.DefaultModel, core.DefaultStartupModelProbeTimeout)
+	}
 
 	// The local MCP server lets the CLI act on the chat during a turn. Chat keeps working without it.
 	var actionsForSvc *actions.Server
@@ -350,7 +353,7 @@ func main() {
 		run  func(context.Context) error
 	}
 	var runners []runner
-	logArgs := []any{"version", version, "engine", cfg.Engine}
+	logArgs := []any{"version", version, "engine", cfg.Engine, "default_model", cfg.DefaultModel}
 	if schedBackend != nil {
 		logArgs = append(logArgs, "scheduler", schedBackend.Name())
 	}

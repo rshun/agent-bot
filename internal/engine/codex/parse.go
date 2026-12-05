@@ -37,11 +37,8 @@ func ParseModels(raw string) ModelList {
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "Default model:") {
 			name := strings.TrimSpace(strings.TrimPrefix(trim, "Default model:"))
-			if name != "" {
+			if name != "" && ValidModelName(name) {
 				out.Default = name
-				if out.Current == "" {
-					out.Current = name
-				}
 			}
 			continue
 		}
@@ -55,17 +52,22 @@ func ParseModels(raw string) ModelList {
 			out.Available = append(out.Available, name)
 			out.Names = append(out.Names, name)
 		}
-		if m[1] == "*" || m[3] == "current" {
+		if (m[1] == "*" || m[3] == "current") && out.Current == "" {
 			out.Current = name
-			if out.Default == "" {
-				out.Default = name
-			}
-		} else if m[3] == "default" && out.Default == "" {
-			out.Default = name
-			if out.Current == "" {
-				out.Current = name
-			}
 		}
+		if m[3] == "default" && out.Default == "" {
+			out.Default = name
+		}
+	}
+	if out.Default == "" {
+		if out.Current != "" {
+			out.Default = out.Current
+		} else if len(out.Names) > 0 {
+			out.Default = out.Names[0]
+		}
+	}
+	if out.Current == "" {
+		out.Current = out.Default
 	}
 	return out
 }

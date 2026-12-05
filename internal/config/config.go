@@ -33,9 +33,10 @@ type Config struct {
 	DiscordUsers    map[string]struct{}
 	TelegramAdmins  map[string]struct{}
 	DiscordAdmins   map[string]struct{}
-	DataDir         string
-	DefaultModel    string
-	CandidateModels []string
+	DataDir          string
+	DefaultModel     string
+	AutoDefaultModel bool
+	CandidateModels  []string
 	EngineBin       string
 	EngineHome      string
 	AuthPath        string
@@ -270,12 +271,16 @@ func Load() (Config, error) {
 	}
 
 	var model, bin, engineHome, auth string
+	var autoDefaultModel bool
 	var models []string
 	switch engineName {
 	case "codex":
-		model = firstNonEmptyEnv("DEFAULT_MODEL", "CODEX_MODEL")
-		if model == "" {
+		rawModel := firstNonEmptyEnv("DEFAULT_MODEL", "CODEX_MODEL")
+		if IsAutoModelSetting(rawModel) {
+			autoDefaultModel = true
 			model = defaultCodexModel
+		} else {
+			model = rawModel
 		}
 		models = parseCSVList(firstNonEmptyEnv("BOT_MODELS", "CODEX_MODELS"))
 		bin = firstNonEmptyEnv("ENGINE_BIN", "CODEX_BIN")
@@ -291,9 +296,12 @@ func Load() (Config, error) {
 			auth = filepath.Join(engineHome, "auth.json")
 		}
 	case "antigravity":
-		model = firstNonEmptyEnv("DEFAULT_MODEL", "AGY_MODEL", "ANTIGRAVITY_MODEL")
-		if model == "" {
+		rawModel := firstNonEmptyEnv("DEFAULT_MODEL", "AGY_MODEL", "ANTIGRAVITY_MODEL")
+		if IsAutoModelSetting(rawModel) {
+			autoDefaultModel = true
 			model = defaultAntigravityModel
+		} else {
+			model = rawModel
 		}
 		models = parseCSVList(firstNonEmptyEnv("BOT_MODELS", "AGY_MODELS", "ANTIGRAVITY_MODELS"))
 		bin = firstNonEmptyEnv("ENGINE_BIN", "AGY_BIN", "ANTIGRAVITY_BIN")
@@ -309,9 +317,12 @@ func Load() (Config, error) {
 			auth = filepath.Join(engineHome, "settings.json")
 		}
 	default:
-		model = firstNonEmptyEnv("DEFAULT_MODEL", "GROK_MODEL")
-		if model == "" {
+		rawModel := firstNonEmptyEnv("DEFAULT_MODEL", "GROK_MODEL")
+		if IsAutoModelSetting(rawModel) {
+			autoDefaultModel = true
 			model = defaultGrokModel
+		} else {
+			model = rawModel
 		}
 		models = parseCSVList(firstNonEmptyEnv("BOT_MODELS", "GROK_MODELS"))
 		bin = firstNonEmptyEnv("ENGINE_BIN", "GROK_BIN")
@@ -412,6 +423,7 @@ func Load() (Config, error) {
 		DiscordAdmins:       discordAdmins,
 		DataDir:             dataDir,
 		DefaultModel:        model,
+		AutoDefaultModel:    autoDefaultModel,
 		CandidateModels:     models,
 		EngineBin:           bin,
 		EngineHome:          engineHome,
@@ -446,6 +458,13 @@ func Load() (Config, error) {
 		GroupMaxTurns:       groupMaxTurns,
 		GroupMode:           groupMode,
 	}, nil
+}
+
+// IsAutoModelSetting reports whether raw requests automatic discovery of the CLI's
+// current default model (empty, "auto", or "latest", case-insensitive).
+func IsAutoModelSetting(raw string) bool {
+	v := strings.TrimSpace(raw)
+	return v == "" || strings.EqualFold(v, "auto") || strings.EqualFold(v, "latest")
 }
 
 func normalizeClockHHMM(raw string) (string, error) {

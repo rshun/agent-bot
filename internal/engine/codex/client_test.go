@@ -225,3 +225,30 @@ func TestEnvWithoutUpdateScrubsSecrets(t *testing.T) {
 		t.Fatalf("expected NO_COLOR=1 in env")
 	}
 }
+
+func TestMergeConfiguredModelsPrefersLiveCLI(t *testing.T) {
+	c := &Client{
+		DefaultModel: "gpt-5.4",
+		ModelsList:   []string{"gpt-6.1-custom"},
+	}
+	live := ModelList{
+		Names:     []string{"gpt-6.2-pro", "gpt-6.1"},
+		Available: []string{"gpt-6.2-pro", "gpt-6.1"},
+	}
+	merged := c.mergeConfiguredModels(live)
+	if merged.Default != "gpt-6.2-pro" || merged.Current != "gpt-6.2-pro" {
+		t.Fatalf("static DefaultModel overrode live CLI models: %+v", merged)
+	}
+	if slices.Contains(merged.Names, "gpt-5.4") {
+		t.Fatalf("stale static DefaultModel leaked into live Names: %v", merged.Names)
+	}
+	if !slices.Contains(merged.Names, "gpt-6.1-custom") {
+		t.Fatalf("configured ModelsList missing from Names: %v", merged.Names)
+	}
+
+	// Fallback when CLI returns empty ModelList.
+	fallback := (&Client{DefaultModel: "gpt-5.4"}).mergeConfiguredModels(ModelList{})
+	if fallback.Default != "gpt-5.4" || fallback.Current != "gpt-5.4" || len(fallback.Names) == 0 {
+		t.Fatalf("unexpected fallback ModelList: %+v", fallback)
+	}
+}

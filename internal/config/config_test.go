@@ -43,16 +43,16 @@ func TestLoadEngineRoutingAndLegacyEnvCompat(t *testing.T) {
 	t.Setenv("ALLOWED_USER_ID", "12345")
 	t.Setenv("DEFAULT_MODEL", "")
 
-	// Default -> grok
+	// Default -> grok (empty DEFAULT_MODEL triggers AutoDefaultModel with fallback)
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Engine != "grok" || cfg.DefaultModel != "grok-4.7" || cfg.EngineBin != "grok" || cfg.EnvFile != "/etc/agent-bot/grok.env" {
+	if cfg.Engine != "grok" || cfg.DefaultModel != "grok-4.7" || !cfg.AutoDefaultModel || cfg.EngineBin != "grok" || cfg.EnvFile != "/etc/agent-bot/grok.env" {
 		t.Fatalf("unexpected default grok config: %#v", cfg)
 	}
 
-	// Auto-detect codex from legacy CODEX_* env vars
+	// Auto-detect codex from legacy CODEX_* env vars (pinned model -> AutoDefaultModel=false)
 	t.Setenv("CODEX_MODEL", "o3")
 	t.Setenv("CODEX_MODELS", "gpt-5.4, o3, gpt-5.4")
 	t.Setenv("CODEX_TIMEOUT_MS", "180000")
@@ -60,7 +60,7 @@ func TestLoadEngineRoutingAndLegacyEnvCompat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Engine != "codex" || cfg.DefaultModel != "o3" || cfg.EngineBin != "codex" || cfg.EnvFile != "/etc/agent-bot/codex.env" {
+	if cfg.Engine != "codex" || cfg.DefaultModel != "o3" || cfg.AutoDefaultModel || cfg.EngineBin != "codex" || cfg.EnvFile != "/etc/agent-bot/codex.env" {
 		t.Fatalf("unexpected codex config: %#v", cfg)
 	}
 	if len(cfg.CandidateModels) != 2 || cfg.CandidateModels[0] != "gpt-5.4" || cfg.CandidateModels[1] != "o3" {
@@ -241,5 +241,74 @@ func TestLoadGroupAndSTTSettings(t *testing.T) {
 	}
 	if !cfg.DiscordEnableGroups || cfg.GroupMaxTurns != 6 || cfg.GroupMode != "mention" || cfg.STTAPIKey != "placeholder-stt-key" {
 		t.Fatalf("unexpected group/STT config: %#v", cfg)
+	}
+}
+
+func TestLoadAutoLatestModelSettings(t *testing.T) {
+	clearEngineEnvs(t)
+	t.Setenv("TELEGRAM_BOT_TOKEN", "placeholder-tg")
+	t.Setenv("DISCORD_BOT_TOKEN", "")
+	t.Setenv("ALLOWED_USER_IDS", "1")
+
+	cases := []struct {
+		name     string
+		envs     map[string]string
+		wantEng  string
+		wantMdl  string
+		wantAuto bool
+	}{
+		{
+			name:     "codex DEFAULT_MODEL=auto",
+			envs:     map[string]string{"BOT_ENGINE": "codex", "DEFAULT_MODEL": "auto"},
+			wantEng:  "codex",
+			wantMdl:  defaultCodexModel,
+			wantAuto: true,
+		},
+		{
+			name:     "antigravity DEFAULT_MODEL=LATEST",
+			envs:     map[string]string{"BOT_ENGINE": "antigravity", "DEFAULT_MODEL": "LATEST"},
+			wantEng:  "antigravity",
+			wantMdl:  defaultAntigravityModel,
+			wantAuto: true,
+		},
+		{
+			name:     "legacy CODEX_MODEL=latest routes to codex and enables auto",
+			envs:     map[string]string{"BOT_ENGINE": "", "DEFAULT_MODEL": "", "CODEX_MODEL": "latest"},
+			wantEng:  "codex",
+			wantMdl:  defaultCodexModel,
+			wantAuto: true,
+		},
+		{
+			name:     "legacy AGY_MODEL=auto routes to antigravity and enables auto",
+			envs:     map[string]string{"BOT_ENGINE": "", "DEFAULT_MODEL": "", "CODEX_MODEL": "", "AGY_MODEL": "auto"},
+			wantEng:  "antigravity",
+			wantMdl:  defaultAntigravityModel,
+			wantAuto: true,
+		},
+		{
+			name:     "grok pinned model disables auto",
+			envs:     map[string]string{"BOT_ENGINE": "grok", "DEFAULT_MODEL": "grok-4.6", "AGY_MODEL": ""},
+			wantEng:  "grok",
+			wantMdl:  "grok-4.6",
+			wantAuto: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEngineEnvs(t)
+			t.Setenv("DEFAULT_MODEL", "")
+			for k, v := range tc.envs {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Engine != tc.wantEng || cfg.DefaultModel != tc.wantMdl || cfg.AutoDefaultModel != tc.wantAuto {
+				t.Fatalf("got Engine=%q DefaultModel=%q AutoDefaultModel=%v; want %q / %q / %v",
+					cfg.Engine, cfg.DefaultModel, cfg.AutoDefaultModel, tc.wantEng, tc.wantMdl, tc.wantAuto)
+			}
+		})
 	}
 }

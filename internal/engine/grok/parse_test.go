@@ -25,6 +25,12 @@ Available models:
 	if len(list.Names) != 4 || list.Names[1] != "grok-4.7-build-fast" {
 		t.Fatalf("names %#v", list.Names)
 	}
+
+	curOut := "Available models:\n  - grok-4.9\n  * grok-5.0 (current)\n"
+	curList := ParseModels(curOut)
+	if curList.Default != "grok-5.0" || curList.Current != "grok-5.0" {
+		t.Fatalf("expected Default/Current grok-5.0, got %+v", curList)
+	}
 }
 
 func TestParseAllowance(t *testing.T) {

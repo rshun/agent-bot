@@ -54,6 +54,13 @@ func ParseModels(raw string) ModelList {
 			continue
 		}
 		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "default model:") {
+			cand := strings.TrimSpace(line[len("default model:"):])
+			if fields := strings.Fields(cand); len(fields) > 0 && isAntigravityModelSlug(fields[0]) && defName == "" {
+				defName = fields[0]
+			}
+			continue
+		}
 		if strings.HasPrefix(lower, "available models") ||
 			strings.HasPrefix(lower, "model ") ||
 			strings.HasPrefix(lower, "fetching") ||
@@ -86,8 +93,12 @@ func ParseModels(raw string) ModelList {
 			defName = slug
 		}
 	}
-	if defName == "" && len(names) > 0 {
-		defName = names[0]
+	if defName == "" {
+		if curName != "" {
+			defName = curName
+		} else if len(names) > 0 {
+			defName = names[0]
+		}
 	}
 	if curName == "" {
 		curName = defName

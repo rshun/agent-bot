@@ -16,10 +16,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
 )
+
+// DefaultModels is the built-in fallback catalog when `grok models` is unavailable
+// and configured models are consulted.
+var DefaultModels = []string{
+	"grok-4.7",
+	"grok-4.7-build-fast",
+	"grok-4.6",
+}
 
 // DefaultMaxTurns is the default maximum agent turns per chat or scheduled task run.
 const DefaultMaxTurns = 50
@@ -112,6 +121,33 @@ type Client struct {
 	HTTP     *http.Client
 	// InboxDir holds the temporary prompt files of turns that carry images.
 	InboxDir string
+
+	modelMu sync.RWMutex
+}
+
+// DefaultModelName returns the configured fallback model in a thread-safe manner.
+func (c *Client) DefaultModelName() string {
+	c.modelMu.RLock()
+	defer c.modelMu.RUnlock()
+	return strings.TrimSpace(c.DefaultModel)
+}
+
+// SetDefaultModel updates the fallback model in a thread-safe manner.
+func (c *Client) SetDefaultModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	c.modelMu.Lock()
+	c.DefaultModel = model
+	c.modelMu.Unlock()
+}
+
+func (c *Client) bin() string {
+	if b := strings.TrimSpace(c.Bin); b != "" {
+		return b
+	}
+	return "grok"
 }
 
 // EngineName identifies this backend driver.
@@ -130,6 +166,9 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	if opts.SessionID == "" {
 		return HeadlessResult{}, fmt.Errorf("missing session id")
 	}
+	if strings.TrimSpace(opts.Model) == "" {
+		opts.Model = c.DefaultModelName()
+	}
 	if !ValidModelName(opts.Model) {
 		return HeadlessResult{}, fmt.Errorf("invalid model %q", opts.Model)
 	}
@@ -146,7 +185,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	// The prompt file holds the user's pictures, so it goes as soon as the grok process is over.
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
 	env := envWithoutUpdate()
 	if opts.ImageGen && opts.JSONSchema == "" {
 		env = append(env, "GROK_IMAGE_GEN=1", "GROK_IMAGE_EDIT=1")
@@ -468,14 +507,17 @@ func headlessFailure(stdout, stderr string, parseErr, runErr error) error {
 }
 
 func (c *Client) Models(ctx context.Context) (ModelList, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Bin, "models")
+	cmd := exec.CommandContext(runCtx, c.bin(), "models")
 	cmd.Env = envWithoutUpdate()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == nil && len(c.ModelsList) > 0 {
+			return c.mergeConfiguredModels(ModelList{}), nil
+		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			return ModelList{}, err
@@ -484,9 +526,16 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 	}
 	list := ParseModels(stdout.String())
 	if len(list.Names) == 0 {
+		if len(c.ModelsList) > 0 {
+			return c.mergeConfiguredModels(ModelList{}), nil
+		}
 		return ModelList{}, fmt.Errorf("grok models returned no models")
 	}
-	return list, nil
+	return c.mergeConfiguredModels(list), nil
+}
+
+func (c *Client) mergeConfiguredModels(res ModelList) ModelList {
+	return engine.MergeConfiguredModels(res, c.ModelsList, c.DefaultModelName(), DefaultModels, ValidModelName)
 }
 
 // ResetLeader stops any running grok leader daemon so the next turn starts a fresh
