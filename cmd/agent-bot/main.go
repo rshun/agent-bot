@@ -21,6 +21,7 @@ import (
 	"github.com/rshun/agent-bot/internal/engine/antigravity"
 	"github.com/rshun/agent-bot/internal/engine/codex"
 	"github.com/rshun/agent-bot/internal/engine/grok"
+	"github.com/rshun/agent-bot/internal/engine/opencode"
 	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
@@ -198,7 +199,10 @@ func main() {
 	if botBin == "" {
 		botBin = exePaths.LaunchPath
 	}
-	var eng engine.Engine
+	var (
+		eng            engine.Engine
+		opencodeClient *opencode.Client
+	)
 	switch cfg.Engine {
 	case "codex":
 		eng = &codex.Client{
@@ -226,6 +230,23 @@ func main() {
 			Timeout:      cfg.EngineTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
 		}
+	case "opencode":
+		opencodeClient = &opencode.Client{
+			Bin:          cfg.EngineBin,
+			BotBin:       botBin,
+			NPMBin:       cfg.NPMBin,
+			Workspace:    workspace,
+			EngineHome:   engineHome,
+			AuthPath:     cfg.AuthPath,
+			DefaultModel: cfg.DefaultModel,
+			ModelsList:   cfg.CandidateModels,
+			MediaDir:     mediaDir,
+			InboxDir:     inbox,
+			DenyPaths:    policy.Deny(),
+			Timeout:      cfg.EngineTimeout,
+			MaxTurns:     cfg.EngineMaxTurns,
+		}
+		eng = opencodeClient
 	default:
 		eng = &grok.Client{
 			Bin:          cfg.EngineBin,
@@ -254,7 +275,8 @@ func main() {
 	if actionsSrv, err := actions.Listen("127.0.0.1:0"); err != nil {
 		slog.Error("actions listen; chat actions are off", "err", err)
 	} else {
-		if cfg.Engine == "antigravity" {
+		switch cfg.Engine {
+		case "antigravity":
 			switch err := actions.WriteAntigravityMCPConfig(workspace, botBin, actionsSrv.Port()); {
 			case err == nil:
 				actionsForSvc = actionsSrv
@@ -263,7 +285,19 @@ func main() {
 			default:
 				slog.Error("write antigravity mcp config; chat actions are off", "err", err)
 			}
-		} else {
+		case "opencode":
+			switch err := actions.WriteOpenCodeMCPConfig(workspace, botBin, actionsSrv.Port()); {
+			case err == nil:
+				if opencodeClient != nil {
+					opencodeClient.MCPURL = fmt.Sprintf("http://127.0.0.1:%d/mcp", actionsSrv.Port())
+				}
+				actionsForSvc = actionsSrv
+			case errors.Is(err, actions.ErrUnmanaged):
+				slog.Warn("workspace opencode.json was not written by the bot; chat actions are off", "dir", workspace)
+			default:
+				slog.Error("write opencode mcp config; chat actions are off", "err", err)
+			}
+		default:
 			cfgPath := filepath.Join(workspace, "."+cfg.Engine, "config.toml")
 			switch err := actions.WriteConfigForEngine(cfgPath, actionsSrv.Port(), cfg.Engine); {
 			case err == nil:
@@ -518,10 +552,13 @@ func envCandidatePaths(botEnvFile string, exeDirs []string) []string {
 	paths := []string{botEnvFile}
 	for _, hint := range []string{os.Getenv("BOT_ENGINE"), os.Getenv("USER"), os.Getenv("LOGNAME")} {
 		name := strings.ToLower(strings.TrimSpace(hint))
-		if name == "agy" {
+		switch name {
+		case "agy":
 			name = "antigravity"
+		case "oc":
+			name = "opencode"
 		}
-		if name == "grok" || name == "codex" || name == "antigravity" {
+		if name == "grok" || name == "codex" || name == "antigravity" || name == "opencode" {
 			paths = append(paths, "/etc/agent-bot/"+name+".env")
 		}
 	}

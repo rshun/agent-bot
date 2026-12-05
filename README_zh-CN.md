@@ -2,19 +2,19 @@
 
 [English](README.md) | 简体中文
 
-统一的 Telegram / Discord 私人 AI 助手网关，基于 Go 单二进制构建，内置 **Grok CLI**、**Codex CLI** 与 **Antigravity CLI (`agy`)** 三引擎驱动（`BOT_ENGINE=grok|codex|antigravity`）。
+统一的 Telegram / Discord 私人 AI 助手网关，基于 Go 单二进制构建，内置 **Grok CLI**、**Codex CLI**、**Antigravity CLI (`agy`)** 与 **OpenCode CLI (`opencode`)** 四引擎驱动（`BOT_ENGINE=grok|codex|antigravity|opencode`）。
 
-`agent-bot` 将原 `grok-bot` 与 `codex-bot` 的全部功能融合为同一套代码基线，并原生支持 Google Antigravity CLI：公共能力（跨平台会话接力、长期记忆、多时段原生定时任务、本地受控脚本执行、MCP 管理、语音标准发音与多模态配图、SSRF 安全外链摘要、权限隔离与零特权自升级）只维护一份；底层 CLI 差异通过 `internal/engine` 多态接口隔离。
+`agent-bot` 将原 `grok-bot` 与 `codex-bot` 的全部功能融合为同一套代码基线，并原生支持 Google Antigravity CLI 与 OpenCode CLI：公共能力（跨平台会话接力、长期记忆、多时段原生定时任务、本地受控脚本执行、MCP 管理、语音标准发音与多模态配图、SSRF 安全外链摘要、权限隔离与零特权自升级）只维护一份；底层 CLI 差异通过 `internal/engine` 多态接口隔离。
 
 ---
 
 ## 核心特性
 
-- **三引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`），也可驱动 Google Antigravity CLI（`agy`），同时完整兼容旧环境变量（`GROK_*` / `CODEX_*` / `AGY_*`）。
+- **四引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity|opencode`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`）、Google Antigravity CLI（`agy`），也可驱动开源多模型底座 OpenCode CLI（`opencode`，支持 DeepSeek、GLM、Kimi、Ollama 等 75+ 提供商），同时完整兼容 `GROK_*` / `CODEX_*` / `AGY_*` / `OPENCODE_*` 环境变量。
 - **默认模型自动跟随最新与下线自愈 (`DEFAULT_MODEL=auto`)**：当 `DEFAULT_MODEL`（或对应引擎旧变量）留空或设为 `auto` / `latest` 时，启动阶段自动通过短超时探测底层 CLI 当前最新默认模型（`Default -> Current -> Names[0]`）并同步至引擎与存储，探测失败平滑回退内置兜底值且不阻塞启动；存量私聊或群聊会话遇到旧模型下线/弃用报错时，自动拉取最新可用模型更新会话配置并重试一次（私聊附简短切换提示，群聊无感切换发言）。
 - **Telegram + Discord 双平台同步**：支持跨平台历史会话一键接力（`/sessions`）、跨平台共享长期记忆（`/memory`）、引用回复上下文感知、流式工具调用进度条与交互按钮。
 - **多模态与双向语音外教**：支持图片/文档上传理解、入站语音条识别（对接 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、发语音默认「文字+语音」双回与 `/tutor` 随身英语口语纠错外教模式，以及标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
-- **多 Agent 群聊圆桌互通 (`/group`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见的官方协议限制，支持 Grok、Codex、Antigravity 在同一 Telegram 群组或 Discord 服务器频道内按智能圆桌或 `@` 点名顺序互相接力讨论、自动静默跳过（`[[NO_REPLY]]`）与轮数上限熔断保护。
+- **多 Agent 群聊圆桌互通 (`/group`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见的官方协议限制，支持 Grok、Codex、Antigravity、OpenCode 在同一 Telegram 群组或 Discord 服务器频道内按智能圆桌或 `@` 点名顺序互相接力讨论、自动静默跳过（`[[NO_REPLY]]`）与轮数上限熔断保护。
 - **系统原生定时任务与脚本推送**：自动对接 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler`，支持一日多时段（如 `每天 09:30, 15:00`）、单平台定向推送（`-p tg` / `-p dc`）及 `agent-bot send` 管道推送。
 - **零特权安全自升级 (`/upgrade`)**：
   - 每个服务用户在各自目录拥有独立的二进制副本（如 `/home/grok/bin/agent-bot`、`/home/codex/bin/agent-bot` 与 `/home/antigravity/bin/agent-bot`），全程无需 `sudo` 或 `root` 权限。
@@ -23,7 +23,7 @@
 
 ---
 
-## Debian 多用户部署指南（`grok` + `codex` + `antigravity`）
+## Debian 多用户部署指南（`grok` + `codex` + `antigravity` + `opencode`）
 
 推荐在 Debian / Ubuntu 服务器上采用 **`systemd` 模板单元 + 每用户独立二进制副本** 架构：
 
@@ -32,13 +32,14 @@
 | `agent-bot@grok` | `grok` | `/home/grok/bin/agent-bot` | `/etc/agent-bot/grok.env` | `/home/grok/.local/share/agent-bot` |
 | `agent-bot@codex` | `codex` | `/home/codex/bin/agent-bot` | `/etc/agent-bot/codex.env` | `/home/codex/.local/share/agent-bot` |
 | `agent-bot@antigravity` | `antigravity` | `/home/antigravity/bin/agent-bot` | `/etc/agent-bot/antigravity.env` | `/home/antigravity/.local/share/agent-bot` |
+| `agent-bot@opencode` | `opencode` | `/home/opencode/bin/agent-bot` | `/etc/agent-bot/opencode.env` | `/home/opencode/.local/share/agent-bot` |
 
 ### 1. 安装二进制到各运行用户目录
 
 可直接使用仓库提供的安装脚本自动下载最新 Release、校验 `SHA256SUMS` 并分别写入对应用户的 `~/bin/agent-bot`：
 
 ```bash
-sudo bash deploy/install-user-bin.sh grok codex antigravity
+sudo bash deploy/install-user-bin.sh grok codex antigravity opencode
 ```
 
 或手动编译并分发到各用户目录：
@@ -68,6 +69,14 @@ sudo install -m 0755 -o antigravity -g antigravity ./agent-bot /home/antigravity
 > sudo -iu antigravity bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
 > sudo -iu antigravity ~/.local/bin/agy
 > ```
+>
+> **提示（OpenCode `opencode`）**：在 `opencode` 用户下将 npm 全局前缀设为用户目录并安装 `@opencode/cli`，完成一次提供商登录（如 DeepSeek、OpenAI、Anthropic 或配置本地 Ollama），`agent-bot` 会在工作区自动维护受管 `opencode.json` 与 `AGENTS.md` 实施权限门控与零特权 `/upgrade`：
+> ```bash
+> sudo -iu opencode mkdir -p /home/opencode/.npm-global
+> sudo -iu opencode npm config set prefix '/home/opencode/.npm-global'
+> sudo -iu opencode npm install -g @opencode/cli@latest --foreground-scripts
+> sudo -iu opencode /home/opencode/.npm-global/bin/opencode auth login
+> ```
 
 ### 2. 配置环境变量文件
 
@@ -76,11 +85,13 @@ sudo install -d -m 0755 /etc/agent-bot
 sudo cp deploy/grok.env.example /etc/agent-bot/grok.env
 sudo cp deploy/codex.env.example /etc/agent-bot/codex.env
 sudo cp deploy/antigravity.env.example /etc/agent-bot/antigravity.env
+sudo cp deploy/opencode.env.example /etc/agent-bot/opencode.env
 
 # 仅允许对应服务用户读取各自配置文件
 sudo chown root:grok /etc/agent-bot/grok.env && sudo chmod 0640 /etc/agent-bot/grok.env
 sudo chown root:codex /etc/agent-bot/codex.env && sudo chmod 0640 /etc/agent-bot/codex.env
 sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /etc/agent-bot/antigravity.env
+sudo chown root:opencode /etc/agent-bot/opencode.env && sudo chmod 0640 /etc/agent-bot/opencode.env
 ```
 
 编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与 `ALLOWED_USER_IDS`（切勿将真实密钥提交到代码库）。`DEFAULT_MODEL` 默认设为 `auto`（留空或填 `latest` 同样生效），启动时会自动跟随底层 CLI 的最新默认模型；如需固定版本也可填入具体模型名。

@@ -79,6 +79,9 @@ func (p Policy) EngineDirs() []string {
 			filepath.Join(p.Home, ".grok"),
 			filepath.Join(p.Home, ".codex"),
 			filepath.Join(p.Home, ".gemini"),
+			filepath.Join(p.Home, ".opencode"),
+			filepath.Join(p.Home, ".config", "opencode"),
+			filepath.Join(p.Home, ".local", "share", "opencode"),
 		)
 	}
 	return dirs
