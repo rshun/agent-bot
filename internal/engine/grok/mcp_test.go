@@ -43,6 +43,26 @@ func runFakeGrokCLI(stateBase string, args []string) {
 		appendLog("leader_kill")
 		os.Exit(0)
 	}
+	if len(args) == 3 && args[0] == "update" && args[1] == "--check" && args[2] == "--json" {
+		for _, secretVar := range []string{"TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN", "ADMIN_USER_IDS", "DISCORD_ADMIN_USER_IDS", "GROK_DISABLE_AUTOUPDATER"} {
+			if val := os.Getenv(secretVar); val != "" {
+				fmt.Fprintf(os.Stderr, "unexpected env %s=%s\n", secretVar, val)
+				os.Exit(2)
+			}
+		}
+		cur := "0.4.1"
+		if raw, err := os.ReadFile(verFile); err == nil && strings.TrimSpace(string(raw)) != "" {
+			cur = strings.TrimPrefix(strings.TrimSpace(string(raw)), "grok ")
+		}
+		latest := "0.4.3"
+		avail := "true"
+		if os.Getenv("GROK_FAKE_CLI_SAME") == "1" || cur == latest {
+			latest = cur
+			avail = "false"
+		}
+		fmt.Printf(`{"currentVersion":%q,"latestVersion":%q,"updateAvailable":%s,"installer":"internal","channel":"stable","error":null}`+"\n", cur, latest, avail)
+		os.Exit(0)
+	}
 	if len(args) == 1 && args[0] == "update" {
 		for _, secretVar := range []string{"TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN", "ADMIN_USER_IDS", "DISCORD_ADMIN_USER_IDS", "GROK_DISABLE_AUTOUPDATER"} {
 			if val := os.Getenv(secretVar); val != "" {
@@ -222,5 +242,32 @@ func TestUpdateCLISuccessAndEnvIsolation(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "FakeSecretLeakValue123") {
 		t.Fatalf("unredacted secret in error: %v", err)
+	}
+}
+
+func TestCheckCLIUpgradeSubprocessLifecycle(t *testing.T) {
+	binPath := stageFakeCLIBinary(t)
+	stateBase := filepath.Join(t.TempDir(), "cli-check-state")
+	t.Setenv("GROK_FAKE_CLI_STATE", stateBase)
+	t.Setenv("TELEGRAM_BOT_TOKEN", "123456:AAFakeTokenShouldNeverReachCLI")
+	t.Setenv("GROK_DISABLE_AUTOUPDATER", "1")
+
+	client := &Client{Bin: binPath}
+	stBefore := client.CheckCLIUpgrade(context.Background())
+	if stBefore.Error != "" || !stBefore.UpdateAvailable || stBefore.DirectUpdateReady || stBefore.Current != "0.4.1" || stBefore.Latest != "0.4.3" {
+		t.Fatalf("unexpected CLIStatus before upgrade: %#v", stBefore)
+	}
+
+	res, err := client.UpgradeCLI(context.Background())
+	if err != nil {
+		t.Fatalf("UpgradeCLI error: %v", err)
+	}
+	if !res.Changed || res.OldVersion != "0.4.1" || res.NewVersion != "0.4.3" {
+		t.Fatalf("unexpected CLIUpgradeResult: %#v", res)
+	}
+
+	stAfter := client.CheckCLIUpgrade(context.Background())
+	if stAfter.Error != "" || stAfter.UpdateAvailable || stAfter.DirectUpdateReady || stAfter.Current != "0.4.3" || stAfter.Latest != "0.4.3" {
+		t.Fatalf("expected up-to-date CLIStatus after upgrade, got %#v", stAfter)
 	}
 }

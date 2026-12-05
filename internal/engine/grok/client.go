@@ -121,6 +121,12 @@ type Client struct {
 	HTTP     *http.Client
 	// InboxDir holds the temporary prompt files of turns that carry images.
 	InboxDir string
+	// ReleaseChannelBaseURL overrides DefaultReleaseChannelBaseURL when checking Grok CLI updates (primarily for testing).
+	ReleaseChannelBaseURL string
+	// AllowInsecureHTTP permits http://127.0.0.1 / localhost update manifest URLs in unit tests.
+	AllowInsecureHTTP bool
+	// RunUpdateCmd overrides command execution in CheckCLIUpgrade / UpgradeCLI for deterministic unit tests.
+	RunUpdateCmd func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
 
 	modelMu sync.RWMutex
 }
@@ -542,6 +548,10 @@ func (c *Client) mergeConfiguredModels(res ModelList) ModelList {
 // daemon inheriting the bot's newly loaded environment (e.g. ~/.bash_profile MCP tokens).
 func (c *Client) ResetLeader(ctx context.Context) {
 	if c.Bin == "" {
+		return
+	}
+	if c.RunUpdateCmd != nil {
+		_, _ = c.RunUpdateCmd(ctx, 5*time.Second, c.Bin, "leader", "kill")
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
