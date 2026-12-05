@@ -48,6 +48,8 @@ func (s *Service) myDisplayName() string {
 		return "Codex"
 	case "antigravity":
 		return "Antigravity"
+	case "opencode":
+		return "OpenCode"
 	default:
 		return "Agent"
 	}
@@ -849,7 +851,7 @@ func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn) string
 	b.WriteString("- 发言准则：\n")
 	b.WriteString("  1. 请直接用你自己的视角发言，不要在开头给自己加「[" + me.DisplayName + "]:」前缀，也绝不要替其他 Agent 编造台词。\n")
 	b.WriteString("  2. 聚焦提供增量信息、不同技术视角、事实核查或直率指正，避免重复前序同伴已经说透的观点。\n")
-	b.WriteString("  3. 如需点名某位同伴继续回应或反驳，可在文中直接写 @其用户名（或 @grok / @codex / @antigravity）。\n")
+	b.WriteString("  3. 如需点名某位同伴继续回应或反驳，可在文中直接写 @其用户名（或 @grok / @codex / @antigravity / @opencode）。\n")
 	b.WriteString("  4. 若前序回答已非常完整且你没有新的高价值补充，请仅输出 [[NO_REPLY]] 保持安静。\n\n")
 	b.WriteString("[最新群聊消息记录]\n")
 	for _, m := range claimed.Delta {

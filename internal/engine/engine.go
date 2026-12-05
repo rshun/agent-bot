@@ -303,12 +303,24 @@ func (e *RunError) Error() string {
 }
 
 // ValidModelName reports whether a user-supplied model ID is safe to pass as a CLI argument.
+// It supports both bare model slugs (e.g. "gpt-5.4") and provider-prefixed identifiers
+// used by multi-provider CLIs such as OpenCode (e.g. "deepseek/deepseek-chat",
+// "anthropic/claude-sonnet-4-5#high", "ollama/qwen3:32b"), while blocking flag injection
+// and path traversal sequences.
 func ValidModelName(name string) bool {
-	if name == "" || len(name) > 64 || strings.HasPrefix(name, "-") {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	if strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, "/") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") {
 		return false
 	}
 	for _, r := range name {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '.' || r == '_' || r == '+' || r == ':' {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			r == '-' || r == '.' || r == '_' || r == '+' || r == ':' ||
+			r == '/' || r == '@' || r == '#' || r == '~' {
 			continue
 		}
 		return false

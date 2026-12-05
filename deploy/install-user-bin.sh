@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy or update ~/bin/agent-bot for one or more Linux service users (e.g. grok, codex)
+# Deploy or update ~/bin/agent-bot for one or more Linux service users (e.g. grok, codex, antigravity, opencode)
 # with SHA-256 verification and atomic rename.
 set -euo pipefail
 

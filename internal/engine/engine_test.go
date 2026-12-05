@@ -46,3 +46,38 @@ func TestMergeConfiguredModels(t *testing.T) {
 		t.Fatalf("unexpected fallback merge: %+v", emptyMerged)
 	}
 }
+
+func TestValidModelNameProviderSlugs(t *testing.T) {
+	valid := []string{
+		"gpt-5.4",
+		"deepseek/deepseek-chat",
+		"anthropic/claude-sonnet-4-5#high",
+		"google-vertex/claude-sonnet-4@20250514",
+		"openrouter/~deepseek/deepseek-flash-latest",
+		"ollama/qwen3:32b",
+	}
+	for _, name := range valid {
+		if !ValidModelName(name) {
+			t.Errorf("ValidModelName(%q) = false, want true", name)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"-m",
+		"--model=foo",
+		"/leading/slash",
+		"trailing/slash/",
+		"double//slash",
+		"../traversal",
+		"provider/../secret",
+		".hidden",
+		"bad space",
+		"semi;colon",
+	}
+	for _, name := range invalid {
+		if ValidModelName(name) {
+			t.Errorf("ValidModelName(%q) = true, want false", name)
+		}
+	}
+}

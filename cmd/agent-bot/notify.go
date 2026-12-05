@@ -42,7 +42,7 @@ type cliInvocation struct {
 }
 
 const cliUsage = `用法：
-  agent-bot                         启动机器人常驻服务（Telegram / Discord，由 BOT_ENGINE 驱动 grok、codex 或 antigravity）
+  agent-bot                         启动机器人常驻服务（Telegram / Discord，由 BOT_ENGINE 驱动 grok、codex、antigravity 或 opencode）
   agent-bot send [选项] "消息内容"   主动推送文字或文件到私聊（支持管道输入）
   agent-bot run-task <任务编号>      单次执行指定编号的定时任务（供系统调度器调用）
   agent-bot --version               查看版本号

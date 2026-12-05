@@ -71,3 +71,35 @@ func TestWriteConfigRefusesUnmanaged(t *testing.T) {
 		t.Fatalf("unmanaged file was modified:\n%s", raw)
 	}
 }
+
+func TestWriteOpenCodeMCPConfigAndUnmanagedGuard(t *testing.T) {
+	ws := t.TempDir()
+	if err := WriteOpenCodeMCPConfig(ws, "/home/opencode/bin/agent-bot", 42001); err != nil {
+		t.Fatalf("WriteOpenCodeMCPConfig: %v", err)
+	}
+	cfgPath := filepath.Join(ws, "opencode.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsManagedOpenCodeConfig(raw) {
+		t.Fatalf("expected managed config, got:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "127.0.0.1:42001/mcp") {
+		t.Fatalf("missing mcp url in:\n%s", raw)
+	}
+
+	// Updating port on managed file succeeds.
+	if err := WriteOpenCodeMCPConfig(ws, "/home/opencode/bin/agent-bot", 42002); err != nil {
+		t.Fatalf("update managed config: %v", err)
+	}
+
+	// User-owned config with custom model or third-party MCP server is refused.
+	userCfg := `{"model":"deepseek/deepseek-chat","mcp":{"custom":{"type":"local","command":["echo"]}}}`
+	if err := os.WriteFile(cfgPath, []byte(userCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteOpenCodeMCPConfig(ws, "/home/opencode/bin/agent-bot", 42003); !errors.Is(err, ErrUnmanaged) {
+		t.Fatalf("err = %v, want ErrUnmanaged", err)
+	}
+}

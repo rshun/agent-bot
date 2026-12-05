@@ -292,6 +292,9 @@ func UserFacingFor(err error, engineName string) string {
 	case "antigravity", "agy":
 		cliCmd = "agy"
 		loginCmd = "agy"
+	case "opencode", "oc":
+		cliCmd = "opencode"
+		loginCmd = "opencode auth login"
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
@@ -310,6 +313,8 @@ func UserFacingFor(err error, engineName string) string {
 		strings.Contains(lower, "codex auth"),
 		strings.Contains(lower, "antigravity auth"),
 		strings.Contains(lower, "agy auth"),
+		strings.Contains(lower, "opencode auth"),
+		strings.Contains(lower, "missing_credential"),
 		strings.Contains(lower, "session token"):
 		return fmt.Sprintf("读不到 %s 登录信息。在运行 bot 的这个用户下执行 %s 登录后再试。", cliCmd, loginCmd)
 	case strings.Contains(lower, "login"),

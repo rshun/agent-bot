@@ -1174,6 +1174,9 @@ func matchesPeerToken(p PeerInfo, tok string) bool {
 	if p.AgentID == "antigravity" && tok == "agy" {
 		return true
 	}
+	if p.AgentID == "opencode" && tok == "oc" {
+		return true
+	}
 	return false
 }
 

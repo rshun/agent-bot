@@ -17,6 +17,7 @@ const (
 	defaultGrokModel        = "grok-4.7"
 	defaultCodexModel       = "gpt-5.4"
 	defaultAntigravityModel = "gemini-4-hydrogen-medium"
+	defaultOpenCodeModel    = "openai/gpt-5.4"
 	defaultBilling          = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 	defaultUserURL          = "https://cli-chat-proxy.grok.com/v1/user?include=subscription"
 	defaultUpgradeRepo      = "rshun/agent-bot"
@@ -25,7 +26,7 @@ const (
 // Config is the process configuration. Secrets come from the environment,
 // which systemd loads from /etc/agent-bot/%i.env.
 type Config struct {
-	// Engine selects the CLI backend: "grok", "codex", or "antigravity".
+	// Engine selects the CLI backend: "grok", "codex", "antigravity", or "opencode".
 	Engine          string
 	TelegramToken   string
 	DiscordToken    string
@@ -88,12 +89,17 @@ func resolveEngine() (string, error) {
 		return raw, nil
 	case "antigravity", "agy":
 		return "antigravity", nil
+	case "opencode", "oc":
+		return "opencode", nil
 	case "":
 		if firstNonEmptyEnv("CODEX_BIN", "CODEX_MODEL", "CODEX_MODELS", "CODEX_HOME", "CODEX_AUTH_PATH") != "" {
 			return "codex", nil
 		}
 		if firstNonEmptyEnv("AGY_BIN", "AGY_MODEL", "AGY_MODELS", "AGY_HOME", "AGY_AUTH_PATH", "ANTIGRAVITY_BIN", "ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODELS", "ANTIGRAVITY_HOME", "ANTIGRAVITY_AUTH_PATH") != "" {
 			return "antigravity", nil
+		}
+		if firstNonEmptyEnv("OPENCODE_BIN", "OPENCODE_MODEL", "OPENCODE_MODELS", "OPENCODE_HOME", "OPENCODE_AUTH_PATH") != "" {
+			return "opencode", nil
 		}
 		if firstNonEmptyEnv("GROK_BIN", "GROK_MODEL", "GROK_MODELS", "GROK_HOME", "GROK_AUTH_PATH", "GROK_BILLING_URL", "GROK_USER_URL") != "" {
 			return "grok", nil
@@ -107,9 +113,15 @@ func resolveEngine() (string, error) {
 		if logname := strings.ToLower(strings.TrimSpace(os.Getenv("LOGNAME"))); logname == "antigravity" || logname == "agy" {
 			return "antigravity", nil
 		}
+		if user := strings.ToLower(strings.TrimSpace(os.Getenv("USER"))); user == "opencode" || user == "oc" {
+			return "opencode", nil
+		}
+		if logname := strings.ToLower(strings.TrimSpace(os.Getenv("LOGNAME"))); logname == "opencode" || logname == "oc" {
+			return "opencode", nil
+		}
 		return "grok", nil
 	default:
-		return "", fmt.Errorf("BOT_ENGINE must be \"grok\", \"codex\", or \"antigravity\" (got %q)", raw)
+		return "", fmt.Errorf("BOT_ENGINE must be \"grok\", \"codex\", \"antigravity\", or \"opencode\" (got %q)", raw)
 	}
 }
 
@@ -182,7 +194,7 @@ func Load() (Config, error) {
 	}
 
 	timeout := 10 * time.Minute
-	if raw := firstNonEmptyEnv("ENGINE_TIMEOUT", "GROK_TIMEOUT", "CODEX_TIMEOUT", "AGY_TIMEOUT", "ANTIGRAVITY_TIMEOUT"); raw != "" {
+	if raw := firstNonEmptyEnv("ENGINE_TIMEOUT", "GROK_TIMEOUT", "CODEX_TIMEOUT", "AGY_TIMEOUT", "ANTIGRAVITY_TIMEOUT", "OPENCODE_TIMEOUT"); raw != "" {
 		timeout, err = time.ParseDuration(raw)
 		if err != nil {
 			return Config{}, fmt.Errorf("ENGINE_TIMEOUT: %w", err)
@@ -196,7 +208,7 @@ func Load() (Config, error) {
 	}
 
 	maxTurns := 50
-	if raw := firstNonEmptyEnv("ENGINE_MAX_TURNS", "GROK_MAX_TURNS", "CODEX_MAX_TURNS", "AGY_MAX_TURNS", "ANTIGRAVITY_MAX_TURNS"); raw != "" {
+	if raw := firstNonEmptyEnv("ENGINE_MAX_TURNS", "GROK_MAX_TURNS", "CODEX_MAX_TURNS", "AGY_MAX_TURNS", "ANTIGRAVITY_MAX_TURNS", "OPENCODE_MAX_TURNS"); raw != "" {
 		n, nErr := strconv.Atoi(raw)
 		if nErr != nil || n < 0 {
 			return Config{}, fmt.Errorf("ENGINE_MAX_TURNS must be a non-negative integer")
@@ -315,6 +327,27 @@ func Load() (Config, error) {
 		auth = firstNonEmptyEnv("AUTH_PATH", "AGY_AUTH_PATH", "ANTIGRAVITY_AUTH_PATH")
 		if auth == "" {
 			auth = filepath.Join(engineHome, "settings.json")
+		}
+	case "opencode":
+		rawModel := firstNonEmptyEnv("DEFAULT_MODEL", "OPENCODE_MODEL")
+		if IsAutoModelSetting(rawModel) {
+			autoDefaultModel = true
+			model = defaultOpenCodeModel
+		} else {
+			model = rawModel
+		}
+		models = parseCSVList(firstNonEmptyEnv("BOT_MODELS", "OPENCODE_MODELS"))
+		bin = firstNonEmptyEnv("ENGINE_BIN", "OPENCODE_BIN")
+		if bin == "" {
+			bin = "opencode"
+		}
+		engineHome = firstNonEmptyEnv("ENGINE_HOME", "OPENCODE_HOME")
+		if engineHome == "" {
+			engineHome = filepath.Join(home, ".config", "opencode")
+		}
+		auth = firstNonEmptyEnv("AUTH_PATH", "OPENCODE_AUTH_PATH")
+		if auth == "" {
+			auth = filepath.Join(home, ".local", "share", "opencode", "auth.json")
 		}
 	default:
 		rawModel := firstNonEmptyEnv("DEFAULT_MODEL", "GROK_MODEL")

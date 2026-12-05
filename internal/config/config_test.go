@@ -16,6 +16,7 @@ func clearEngineEnvs(t *testing.T) {
 		"CODEX_BIN", "CODEX_MODEL", "CODEX_MODELS", "CODEX_HOME", "CODEX_AUTH_PATH", "CODEX_TIMEOUT", "CODEX_TIMEOUT_MS", "CODEX_MAX_TURNS",
 		"AGY_BIN", "AGY_MODEL", "AGY_MODELS", "AGY_HOME", "AGY_AUTH_PATH", "AGY_TIMEOUT", "AGY_MAX_TURNS",
 		"ANTIGRAVITY_BIN", "ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODELS", "ANTIGRAVITY_HOME", "ANTIGRAVITY_AUTH_PATH", "ANTIGRAVITY_TIMEOUT", "ANTIGRAVITY_MAX_TURNS",
+		"OPENCODE_BIN", "OPENCODE_MODEL", "OPENCODE_MODELS", "OPENCODE_HOME", "OPENCODE_AUTH_PATH", "OPENCODE_TIMEOUT", "OPENCODE_MAX_TURNS",
 		"USER", "LOGNAME",
 	} {
 		t.Setenv(k, "")
@@ -88,6 +89,26 @@ func TestLoadEngineRoutingAndLegacyEnvCompat(t *testing.T) {
 	}
 	if cfg.Engine != "antigravity" || cfg.DefaultModel != defaultAntigravityModel || cfg.EngineBin != "agy" {
 		t.Fatalf("unexpected agy alias config: %#v", cfg)
+	}
+
+	// Auto-detect opencode from OPENCODE_* env vars and explicit BOT_ENGINE=oc alias.
+	clearEngineEnvs(t)
+	t.Setenv("OPENCODE_MODEL", "deepseek/deepseek-chat")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Engine != "opencode" || cfg.DefaultModel != "deepseek/deepseek-chat" || cfg.EngineBin != "opencode" || cfg.EnvFile != "/etc/agent-bot/opencode.env" {
+		t.Fatalf("unexpected auto-detected opencode config: %#v", cfg)
+	}
+	clearEngineEnvs(t)
+	t.Setenv("BOT_ENGINE", "oc")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Engine != "opencode" || cfg.DefaultModel != defaultOpenCodeModel || !cfg.AutoDefaultModel || cfg.EngineBin != "opencode" {
+		t.Fatalf("unexpected oc alias config: %#v", cfg)
 	}
 
 	// Explicit invalid BOT_ENGINE rejected

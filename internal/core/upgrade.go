@@ -119,7 +119,7 @@ func (s *Service) upgradeCommand(ctx context.Context, in platform.Inbound, arg s
 		text, btns, err := s.upgradePanel(ctx, "bot")
 		return text, btns, "", err
 
-	case "cli", "grok", "codex", "antigravity", "agy", "engine":
+	case "cli", "grok", "codex", "antigravity", "agy", "opencode", "oc", "engine":
 		text, btns, err := s.upgradePanel(ctx, "cli")
 		return text, btns, "", err
 
@@ -732,9 +732,11 @@ func parseNaturalUpgradeIntent(text string) (string, bool) {
 		"升级codexcli", "更新codexcli", "codexcli升级", "codexcli更新",
 		"升级antigravitycli", "更新antigravitycli", "antigravitycli升级", "antigravitycli更新",
 		"升级agy", "更新agy", "agy升级", "agy更新", "升级agycli", "更新agycli",
+		"升级opencode", "更新opencode", "opencode升级", "opencode更新", "升级opencodecli", "更新opencodecli",
 		"升级底层引擎", "更新底层引擎", "检查cli更新",
 		"upgradecli", "updatecli", "upgradegrokcli", "updategrokcli", "upgradecodexcli", "updatecodexcli",
 		"upgradeantigravitycli", "updateantigravitycli", "upgradeagycli", "updateagycli", "upgradeagy", "updateagy",
+		"upgradeopencodecli", "updateopencodecli", "upgradeopencode", "updateopencode",
 		"checkcliupdate",
 	} {
 		if normCompact == cliPhrase {
