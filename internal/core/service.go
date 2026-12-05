@@ -629,7 +629,10 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 	text := strings.TrimSpace(res.text)
 	empty := text == "" || text == noReply
 	if empty && res.reacted {
-		if res.rebuilt {
+		if !in.IsGroup && res.healedTo != "" {
+			notes = append(notes, formatModelHealedNotice(res.healedFrom, res.healedTo))
+		}
+		if res.rebuilt && !in.IsGroup {
 			notes = append(notes, rebuiltNotice)
 		}
 		if mentionsPath(in.Text) && s.needsReset(ctx, in) {
@@ -645,8 +648,11 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 			reply = emptyReplyText
 		}
 	}
-	if res.rebuilt {
+	if res.rebuilt && !in.IsGroup {
 		reply = rebuiltNotice + "\n\n" + reply
+	}
+	if !in.IsGroup && res.healedTo != "" {
+		reply = formatModelHealedNotice(res.healedFrom, res.healedTo) + "\n\n" + reply
 	}
 	if len(notes) > 0 {
 		reply = strings.Join(notes, "\n") + "\n\n" + reply
@@ -667,10 +673,12 @@ const rebuiltNotice = "之前的上下文已经失效，这是新的一段对话
 
 // chatResult is the outcome of one chat turn.
 type chatResult struct {
-	text    string
-	reacted bool           // Codex put a reaction on the user's message
-	files   []actions.File // files Codex asked to send, in call order
-	rebuilt bool           // the answer came from a new session after the old one went missing
+	text       string
+	reacted    bool           // Codex put a reaction on the user's message
+	files      []actions.File // files Codex asked to send, in call order
+	rebuilt    bool           // the answer came from a new session after the old one went missing
+	healedFrom string         // previous unavailable/deprecated model before auto-healing
+	healedTo   string         // replacement model persisted by auto-healing
 }
 
 func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, onTool func(engine.ToolUse)) (chatResult, error) {
@@ -707,8 +715,43 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		ReadDirs:  extraReadDirs,
 		Memories:  s.chatMemories(ctx, in.Platform, in.ChatID),
 	}
+
+	healed := false
+	var healedFrom, healedTo string
+	healOnce := func(failedModel string) (string, bool) {
+		if healed {
+			return "", false
+		}
+		healed = true
+		nextModel, ok := s.tryHealChatModel(ctx, in.Platform, in.ChatID, failedModel)
+		if !ok {
+			return "", false
+		}
+		healedFrom = failedModel
+		healedTo = nextModel
+		chat.Model = nextModel
+		base.Model = nextModel
+		return nextModel, true
+	}
+	attachHeal := func(r chatResult) chatResult {
+		if healedTo != "" {
+			r.healedFrom = healedFrom
+			r.healedTo = healedTo
+		}
+		return r
+	}
+
 	if chat.SessionID == "" {
-		return s.startSession(ctx, in, out, base)
+		res, err := s.startSession(ctx, in, out, base)
+		if err != nil && isModelUnavailableError(err) {
+			if _, ok := healOnce(base.Model); ok {
+				res, err = s.startSession(ctx, in, out, base)
+			}
+		}
+		if err != nil {
+			return chatResult{}, err
+		}
+		return attachHeal(res), nil
 	}
 	opts := base
 	opts.SessionID = chat.SessionID
@@ -730,13 +773,28 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		opts.Sandbox = ""
 		res, err = s.reply(ctx, in, out, opts)
 	}
+	if err != nil && isModelUnavailableError(err) {
+		if nextModel, ok := healOnce(opts.Model); ok {
+			opts.Model = nextModel
+			res, err = s.reply(ctx, in, out, opts)
+			if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
+				opts.Sandbox = ""
+				res, err = s.reply(ctx, in, out, opts)
+			}
+		}
+	}
 	if err != nil && sessionMissing(err) {
 		res, err := s.startSession(ctx, in, out, base)
+		if err != nil && isModelUnavailableError(err) {
+			if _, ok := healOnce(base.Model); ok {
+				res, err = s.startSession(ctx, in, out, base)
+			}
+		}
 		if err != nil {
 			return chatResult{}, err
 		}
 		res.rebuilt = true
-		return res, nil
+		return attachHeal(res), nil
 	}
 	if err != nil {
 		if engine.IsMaxTurns(err) {
@@ -747,7 +805,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			}
 			s.recordSessionTurn(ctx, in, res.sessionID, chat.Model, opts.Sandbox)
 			res.text = engine.UserFacingFor(err, s.engineName())
-			return res.chatResult, nil
+			return attachHeal(res.chatResult), nil
 		}
 		return chatResult{}, err
 	}
@@ -759,7 +817,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		return chatResult{}, err
 	}
 	s.recordSessionTurn(ctx, in, res.sessionID, chat.Model, opts.Sandbox)
-	return res.chatResult, nil
+	return attachHeal(res.chatResult), nil
 }
 
 // startSession runs the turn in a new Codex session and records the sandbox it was created with.
@@ -1034,6 +1092,9 @@ func formatModelsPage(current string, list engine.ModelList, page int) string {
 }
 
 func sessionMissing(err error) bool {
+	if err == nil || isModelUnavailableError(err) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	return (strings.Contains(msg, "session") || strings.Contains(msg, "conversation") || strings.Contains(msg, "thread")) &&
 		(strings.Contains(msg, "not found") ||

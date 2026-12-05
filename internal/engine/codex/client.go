@@ -38,6 +38,26 @@ type Client struct {
 	InboxDir string
 	// RunUpdateCmd overrides subprocess execution during CLI updates in unit tests.
 	RunUpdateCmd func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
+
+	modelMu sync.RWMutex
+}
+
+// DefaultModelName returns the configured fallback model in a thread-safe manner.
+func (c *Client) DefaultModelName() string {
+	c.modelMu.RLock()
+	defer c.modelMu.RUnlock()
+	return strings.TrimSpace(c.DefaultModel)
+}
+
+// SetDefaultModel updates the fallback model in a thread-safe manner.
+func (c *Client) SetDefaultModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	c.modelMu.Lock()
+	c.DefaultModel = model
+	c.modelMu.Unlock()
 }
 
 // EngineName identifies this backend driver.
@@ -64,9 +84,9 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	if len(opts.Prompt) > MaxInputBytes {
 		return HeadlessResult{}, &RunError{Message: "Input is too long (maximum 64 KB)."}
 	}
-	model := opts.Model
+	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = c.DefaultModel
+		model = c.DefaultModelName()
 	}
 	if !ValidModelName(model) {
 		return HeadlessResult{}, &RunError{Message: "Invalid model name."}
@@ -368,6 +388,9 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 	if res, err := c.modelsFromAppServer(ctx); err == nil && len(res.Names) > 0 {
 		return c.mergeConfiguredModels(res), nil
 	}
+	if ctx.Err() != nil {
+		return c.mergeConfiguredModels(ModelList{}), ctx.Err()
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -384,46 +407,15 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 			return c.mergeConfiguredModels(res), nil
 		}
 	}
+	if ctx.Err() != nil {
+		return c.mergeConfiguredModels(ModelList{}), ctx.Err()
+	}
 
 	return c.mergeConfiguredModels(ModelList{}), nil
 }
 
 func (c *Client) mergeConfiguredModels(res ModelList) ModelList {
-	seen := make(map[string]bool, len(res.Names)+len(c.ModelsList)+len(DefaultModels)+1)
-	var avail []string
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m != "" && ValidModelName(m) && !seen[m] {
-			seen[m] = true
-			avail = append(avail, m)
-		}
-	}
-	for _, m := range res.Names {
-		add(m)
-	}
-	for _, m := range c.ModelsList {
-		add(m)
-	}
-	if len(avail) == 0 {
-		add(c.DefaultModel)
-		for _, m := range DefaultModels {
-			add(m)
-		}
-	} else if c.DefaultModel != "" {
-		add(c.DefaultModel)
-	}
-	cur := res.Current
-	if cur == "" {
-		cur = c.DefaultModel
-	}
-	if cur == "" && len(avail) > 0 {
-		cur = avail[0]
-	}
-	def := res.Default
-	if def == "" {
-		def = cur
-	}
-	return ModelList{Default: def, Current: cur, Names: avail, Available: avail}
+	return engine.MergeConfiguredModels(res, c.ModelsList, c.DefaultModelName(), DefaultModels, ValidModelName)
 }
 
 func (c *Client) modelsFromAppServer(ctx context.Context) (ModelList, error) {

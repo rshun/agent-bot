@@ -37,6 +37,13 @@ type NamedEngine interface {
 	DisplayName() string
 }
 
+// DefaultModelConfigurer is optionally implemented by Engine drivers whose default
+// fallback model can be updated after startup CLI discovery.
+type DefaultModelConfigurer interface {
+	DefaultModelName() string
+	SetDefaultModel(model string)
+}
+
 // MCPEngine is an optional extension implemented by CLI drivers that support
 // MCP server management and version inspection.
 type MCPEngine interface {
@@ -136,6 +143,113 @@ type ModelList struct {
 	Current   string
 	Names     []string
 	Available []string
+}
+
+// PickDefaultModel selects the preferred model from a discovered ModelList
+// in priority order: Default -> Current -> Names[0] -> Available[0].
+func PickDefaultModel(list ModelList) string {
+	return PickReplacementModel(list, "")
+}
+
+// PickReplacementModel selects the preferred valid model from list that differs
+// from excludeModel (case-insensitive), following Default -> Current -> Names -> Available.
+func PickReplacementModel(list ModelList, excludeModel string) string {
+	exclude := strings.TrimSpace(excludeModel)
+	tryPick := func(raw string) string {
+		m := strings.TrimSpace(raw)
+		if m == "" || !ValidModelName(m) {
+			return ""
+		}
+		if exclude != "" && strings.EqualFold(m, exclude) {
+			return ""
+		}
+		return m
+	}
+	if m := tryPick(list.Default); m != "" {
+		return m
+	}
+	if m := tryPick(list.Current); m != "" {
+		return m
+	}
+	for _, item := range list.Names {
+		if m := tryPick(item); m != "" {
+			return m
+		}
+	}
+	for _, item := range list.Available {
+		if m := tryPick(item); m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
+// MergeConfiguredModels combines live CLI-discovered models with optional user-configured
+// candidate models and static fallbacks. When res contains live CLI models (len(res.Names) > 0),
+// static defaultModel never overrides the CLI's Default/Current/Names[0] and is not injected
+// into the available catalog.
+func MergeConfiguredModels(res ModelList, configured []string, defaultModel string, fallbackModels []string, valid func(string) bool) ModelList {
+	if valid == nil {
+		valid = ValidModelName
+	}
+	hasLive := false
+	seen := make(map[string]bool, len(res.Names)+len(configured)+len(fallbackModels)+1)
+	var avail []string
+	add := func(m string) bool {
+		m = strings.TrimSpace(m)
+		if m != "" && valid(m) && !seen[m] {
+			seen[m] = true
+			avail = append(avail, m)
+			return true
+		}
+		return false
+	}
+	for _, m := range res.Names {
+		if add(m) {
+			hasLive = true
+		}
+	}
+	for _, m := range configured {
+		add(m)
+	}
+	if !hasLive {
+		if len(avail) == 0 {
+			add(defaultModel)
+			for _, m := range fallbackModels {
+				add(m)
+			}
+		} else if defaultModel != "" {
+			add(defaultModel)
+		}
+		cur := strings.TrimSpace(defaultModel)
+		if !valid(cur) {
+			cur = ""
+		}
+		if cur == "" && len(avail) > 0 {
+			cur = avail[0]
+		}
+		return ModelList{Default: cur, Current: cur, Names: avail, Available: avail}
+	}
+
+	def := strings.TrimSpace(res.Default)
+	if !valid(def) {
+		def = ""
+	}
+	cur := strings.TrimSpace(res.Current)
+	if !valid(cur) {
+		cur = ""
+	}
+	if def == "" {
+		if cur != "" {
+			def = cur
+		} else if len(avail) > 0 {
+			def = avail[0]
+		}
+	}
+	if cur == "" {
+		cur = def
+	}
+	return ModelList{Default: def, Current: cur, Names: avail, Available: avail}
 }
 
 // ProductUsage is one product row inside a Grok billing payload.

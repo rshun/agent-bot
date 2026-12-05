@@ -11,6 +11,7 @@ A unified personal AI assistant gateway for **Telegram** and **Discord**, distri
 ## Key Features
 
 - **Tri-Engine Polymorphic Driver (`BOT_ENGINE=grok|codex|antigravity`)**: One compiled binary drives Grok CLI (`grok`), OpenAI Codex CLI (`codex`), or Google Antigravity CLI (`agy`), with backward-compatible support for legacy `GROK_*` / `CODEX_*` / `AGY_*` environment variables.
+- **Auto-Latest Model Tracking & Self-Healing (`DEFAULT_MODEL=auto`)**: When `DEFAULT_MODEL` (or the legacy engine model variable) is empty or set to `auto` / `latest`, `agent-bot` probes the backend CLI on startup with a short timeout (`Default -> Current -> Names[0]`) and falls back gracefully without blocking startup if unavailable. If an existing private or group session's cached model is later deprecated, decommissioned, or removed, `agent-bot` automatically queries live models, updates the session model, and retries once (with a brief notice in private chats and seamless silent switching in group chats).
 - **Telegram + Discord Unified Experience**: Cross-platform session handoff (`/sessions`), shared long-term memory (`/memory`), reply-quote context awareness, live streaming tool progress updates, and interactive inline buttons.
 - **Multimodal & Two-Way Voice Tutor**: Understands uploaded images, documents, and inbound voice notes (via OpenAI/Groq Whisper-compatible `STT_API_KEY` or native Antigravity audio reading), replies with both text and synthesized audio by default on voice turns (`/voice`, `/tutor`), and supports US/UK pronunciation bars (`agentbot__pronounce`), AI image generation, and SSRF-safe web images (`agentbot__send_web_image`).
 - **Multi-Agent Group Chat (`/group`)**: Built-in local SQLite WAL shared group bus (`GROUP_BUS_DIR`) bridges multiple isolated `agent-bot` instances (`grok`, `codex`, `antigravity`) inside the same Telegram group or Discord server channel—overcoming Telegram's bot-to-bot visibility restriction with smart roundtable relay, `@mention` routing, `[[NO_REPLY]]` silent passes, and loop-guard turn caps.
@@ -82,7 +83,7 @@ sudo chown root:codex /etc/agent-bot/codex.env && sudo chmod 0640 /etc/agent-bot
 sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /etc/agent-bot/antigravity.env
 ```
 
-Edit `/etc/agent-bot/*.env` with your placeholder-replaced `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, and `ALLOWED_USER_IDS` (never commit real secrets or `.env` files).
+Edit `/etc/agent-bot/*.env` with your placeholder-replaced `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, and `ALLOWED_USER_IDS` (never commit real secrets or `.env` files). Leave `DEFAULT_MODEL=auto` (or empty / `latest`) to follow each CLI's latest default model automatically, or set an explicit model slug to pin it.
 
 > **Optional: Multi-Agent Group Bus (`GROUP_BUS_DIR`) & Inbound Voice (`STT_API_KEY`)**
 > To let `grok`, `codex`, and `antigravity` converse with each other in the same Telegram group or Discord channel while keeping per-user isolation, create a shared group directory:
@@ -131,7 +132,7 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/upgrade` | Check updates and binary write permissions, then return a version-locked upgrade panel |
 | `/upgrade run [all\|bot\|cli]` | Run an immediate upgrade without the panel (auto-backs up SQLite, verifies checksums, and restarts in place) |
 | `/upgrade auto [on\|off]` | View, enable, or disable idle daily auto-upgrades (default `04:30`) |
-| `/model [name]` | Inspect or switch the active model via buttons or arguments |
+| `/model [name]` | Inspect or switch the active model via buttons or arguments (deprecated session models self-heal automatically) |
 | `/new [title]` / `/sessions` | Archive the current session and start fresh / browse or hand off sessions across Telegram and Discord |
 | `/memory` | Manage cross-platform shared long-term memory (persists across `/reset`) |
 | `/voice [auto\|on\|tutor\|off]` | Switch two-way voice intercom and spoken-English tutor mode (or `/tutor` shortcut) |

@@ -37,6 +37,12 @@ func TestParseModels(t *testing.T) {
 			t.Fatalf("noisy Names[%d] = %q, want %q", i, cleanList.Names[i], w)
 		}
 	}
+
+	curSecond := "  gemini-4-hydrogen-medium\n* gemini-4-neon-high (current)\n"
+	curList := ParseModels(curSecond)
+	if curList.Default != "gemini-4-neon-high" || curList.Current != "gemini-4-neon-high" {
+		t.Fatalf("expected Default->Current fallback to gemini-4-neon-high, got %+v", curList)
+	}
 }
 
 func TestParseUsageOutput(t *testing.T) {

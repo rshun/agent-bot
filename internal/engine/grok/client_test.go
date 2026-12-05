@@ -582,3 +582,32 @@ func TestReplyArgsMemoriesInSystemPrompt(t *testing.T) {
 		t.Fatalf("schema prompt should not include chat memories: %s", schemaSys)
 	}
 }
+
+func TestMergeConfiguredModelsPrefersLiveCLI(t *testing.T) {
+	c := &Client{
+		DefaultModel: "grok-4.7",
+		ModelsList:   []string{"grok-5-fast"},
+	}
+	live := ModelList{
+		Names:     []string{"grok-5.0", "grok-4.9"},
+		Available: []string{"grok-5.0", "grok-4.9"},
+	}
+	merged := c.mergeConfiguredModels(live)
+	if merged.Default != "grok-5.0" || merged.Current != "grok-5.0" {
+		t.Fatalf("static DefaultModel overrode live CLI models: %+v", merged)
+	}
+	for _, m := range merged.Names {
+		if m == "grok-4.7" {
+			t.Fatalf("stale static DefaultModel leaked into live Names: %v", merged.Names)
+		}
+	}
+	foundConfigured := false
+	for _, m := range merged.Names {
+		if m == "grok-5-fast" {
+			foundConfigured = true
+		}
+	}
+	if !foundConfigured {
+		t.Fatalf("configured ModelsList missing from Names: %v", merged.Names)
+	}
+}

@@ -15,6 +15,9 @@ func TestParseModels(t *testing.T) {
 	if got.Current != "gpt-5.4" {
 		t.Fatalf("Current = %q, want gpt-5.4", got.Current)
 	}
+	if got.Default != "o3" {
+		t.Fatalf("Default = %q, want o3", got.Default)
+	}
 	if len(got.Available) != 3 {
 		t.Fatalf("Available = %v, want 3 models", got.Available)
 	}

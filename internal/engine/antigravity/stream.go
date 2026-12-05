@@ -293,7 +293,7 @@ func extractGeneratedImages(output string) []string {
 		if p == "" {
 			return
 		}
-		if filepath.IsAbs(p) && !seen[p] {
+		if (filepath.IsAbs(p) || strings.HasPrefix(p, "/")) && !seen[p] {
 			seen[p] = true
 			out = append(out, p)
 		}

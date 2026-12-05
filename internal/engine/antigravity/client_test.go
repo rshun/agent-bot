@@ -114,3 +114,26 @@ func TestEnvWithoutSecretsScrubsTokens(t *testing.T) {
 		t.Fatalf("expected SAFE_CUSTOM_VAR preserved")
 	}
 }
+
+func TestMergeConfiguredModelsPrefersLiveCLI(t *testing.T) {
+	c := &Client{
+		DefaultModel: "gemini-4-hydrogen-medium",
+		ModelsList:   []string{"gemini-4-custom-pro"},
+	}
+	live := ModelList{
+		Default:   "gemini-4-neon-high",
+		Current:   "gemini-4-neon-high",
+		Names:     []string{"gemini-4-neon-high", "claude-opus-5-5-high"},
+		Available: []string{"gemini-4-neon-high", "claude-opus-5-5-high"},
+	}
+	merged := c.mergeConfiguredModels(live)
+	if merged.Default != "gemini-4-neon-high" || merged.Current != "gemini-4-neon-high" {
+		t.Fatalf("static DefaultModel overrode live CLI models: %+v", merged)
+	}
+	if slices.Contains(merged.Names, "gemini-4-hydrogen-medium") {
+		t.Fatalf("stale static DefaultModel leaked into live Names: %v", merged.Names)
+	}
+	if !slices.Contains(merged.Names, "gemini-4-custom-pro") {
+		t.Fatalf("configured ModelsList missing from Names: %v", merged.Names)
+	}
+}

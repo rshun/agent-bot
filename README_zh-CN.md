@@ -11,6 +11,7 @@
 ## 核心特性
 
 - **三引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`），也可驱动 Google Antigravity CLI（`agy`），同时完整兼容旧环境变量（`GROK_*` / `CODEX_*` / `AGY_*`）。
+- **默认模型自动跟随最新与下线自愈 (`DEFAULT_MODEL=auto`)**：当 `DEFAULT_MODEL`（或对应引擎旧变量）留空或设为 `auto` / `latest` 时，启动阶段自动通过短超时探测底层 CLI 当前最新默认模型（`Default -> Current -> Names[0]`）并同步至引擎与存储，探测失败平滑回退内置兜底值且不阻塞启动；存量私聊或群聊会话遇到旧模型下线/弃用报错时，自动拉取最新可用模型更新会话配置并重试一次（私聊附简短切换提示，群聊无感切换发言）。
 - **Telegram + Discord 双平台同步**：支持跨平台历史会话一键接力（`/sessions`）、跨平台共享长期记忆（`/memory`）、引用回复上下文感知、流式工具调用进度条与交互按钮。
 - **多模态与双向语音外教**：支持图片/文档上传理解、入站语音条识别（对接 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、发语音默认「文字+语音」双回与 `/tutor` 随身英语口语纠错外教模式，以及标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
 - **多 Agent 群聊圆桌互通 (`/group`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见的官方协议限制，支持 Grok、Codex、Antigravity 在同一 Telegram 群组或 Discord 服务器频道内按智能圆桌或 `@` 点名顺序互相接力讨论、自动静默跳过（`[[NO_REPLY]]`）与轮数上限熔断保护。
@@ -82,7 +83,7 @@ sudo chown root:codex /etc/agent-bot/codex.env && sudo chmod 0640 /etc/agent-bot
 sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /etc/agent-bot/antigravity.env
 ```
 
-编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与 `ALLOWED_USER_IDS`（切勿将真实密钥提交到代码库）。
+编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与 `ALLOWED_USER_IDS`（切勿将真实密钥提交到代码库）。`DEFAULT_MODEL` 默认设为 `auto`（留空或填 `latest` 同样生效），启动时会自动跟随底层 CLI 的最新默认模型；如需固定版本也可填入具体模型名。
 
 > **可选：开启多 Agent 群聊共享总线（`GROUP_BUS_DIR`）与双向语音（`STT_API_KEY`）**
 > 若希望 `grok`、`codex`、`antigravity` 三个独立服务在同一个 Telegram 群组或 Discord 频道中互相看见并接力聊天，可创建一个共享用户组与目录：
@@ -131,7 +132,7 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/upgrade` | 检查 `agent-bot` 与底层 CLI 更新及目录写权限，返回带版本锁确认按钮的升级面板 |
 | `/upgrade run [all\|bot\|cli]` | 跳过面板直接执行一键升级（自动在线备份 SQLite、校验校验和并平滑重启） |
 | `/upgrade auto [on\|off]` | 查看、开启或关闭每日定时自动升级（默认每天 `04:30` 空闲时执行） |
-| `/model [名称]` | 查看或点选切换当前聊天模型 |
+| `/model [名称]` | 查看或点选切换当前聊天模型（旧模型下线时支持对话中自动自愈切换） |
 | `/new [标题]` / `/sessions` | 归档开启新话题 / 跨平台查看或接力切换历史会话 |
 | `/memory` | 管理跨平台共享长期记忆（`/reset` 后仍保留） |
 | `/voice [auto\|on\|tutor\|off]` | 切换双向语音对讲与随身口语外教模式（或用 `/tutor` 快捷开关口语纠错外教） |

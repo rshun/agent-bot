@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
@@ -52,6 +53,26 @@ type Client struct {
 	GOOS              string
 	GOARCH            string
 	RunUpdateCmd      func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
+
+	modelMu sync.RWMutex
+}
+
+// DefaultModelName returns the configured fallback model in a thread-safe manner.
+func (c *Client) DefaultModelName() string {
+	c.modelMu.RLock()
+	defer c.modelMu.RUnlock()
+	return strings.TrimSpace(c.DefaultModel)
+}
+
+// SetDefaultModel updates the fallback model in a thread-safe manner.
+func (c *Client) SetDefaultModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	c.modelMu.Lock()
+	c.DefaultModel = model
+	c.modelMu.Unlock()
 }
 
 // EngineName identifies this backend driver.
@@ -87,7 +108,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
-		model = strings.TrimSpace(c.DefaultModel)
+		model = c.DefaultModelName()
 	}
 	if model == "" {
 		model = DefaultModels[0]
@@ -432,6 +453,9 @@ func extForMIME(mime string) string {
 // Models queries `agy models` and merges configured and default fallback model slugs.
 func (c *Client) Models(ctx context.Context) (ModelList, error) {
 	out, err := c.runAdmin(ctx, 15*time.Second, "models")
+	if err != nil && ctx.Err() != nil {
+		return c.mergeConfiguredModels(ModelList{}), ctx.Err()
+	}
 	var parsed ModelList
 	if err == nil {
 		parsed = ParseModels(out)
@@ -440,41 +464,7 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 }
 
 func (c *Client) mergeConfiguredModels(res ModelList) ModelList {
-	seen := make(map[string]bool, len(res.Names)+len(c.ModelsList)+len(DefaultModels)+1)
-	var avail []string
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m != "" && ValidModelName(m) && !seen[m] {
-			seen[m] = true
-			avail = append(avail, m)
-		}
-	}
-	for _, m := range res.Names {
-		add(m)
-	}
-	for _, m := range c.ModelsList {
-		add(m)
-	}
-	if len(avail) == 0 {
-		add(c.DefaultModel)
-		for _, m := range DefaultModels {
-			add(m)
-		}
-	} else if c.DefaultModel != "" {
-		add(c.DefaultModel)
-	}
-	cur := res.Current
-	if cur == "" {
-		cur = c.DefaultModel
-	}
-	if cur == "" && len(avail) > 0 {
-		cur = avail[0]
-	}
-	def := res.Default
-	if def == "" {
-		def = cur
-	}
-	return ModelList{Default: def, Current: cur, Names: avail, Available: avail}
+	return engine.MergeConfiguredModels(res, c.ModelsList, c.DefaultModelName(), DefaultModels, ValidModelName)
 }
 
 // Allowance runs `agy -p /usage` to retrieve model quota information.

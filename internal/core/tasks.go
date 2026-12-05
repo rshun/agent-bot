@@ -225,13 +225,20 @@ func (s *Service) taskCreateWithProgress(ctx context.Context, in platform.Inboun
 		}
 	}
 	// Parsing runs in a throwaway session so it never touches the chat's context.
-	result, err := s.Engine.Reply(ctx, engine.ReplyOptions{
+	parseOpts := engine.ReplyOptions{
 		SessionID:  sessionID,
 		NewSession: true,
 		Model:      chat.Model,
 		Prompt:     schedule.PromptForPlatform(in.Platform, text, now, s.location(), existingSpecs...),
 		JSONSchema: schedule.Schema,
-	})
+	}
+	result, err := s.Engine.Reply(ctx, parseOpts)
+	if err != nil && isModelUnavailableError(err) {
+		if nextModel, ok := s.tryHealChatModel(ctx, in.Platform, in.ChatID, parseOpts.Model); ok {
+			parseOpts.Model = nextModel
+			result, err = s.Engine.Reply(ctx, parseOpts)
+		}
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -825,6 +832,16 @@ func (s *Service) runTaskWithProgress(ctx context.Context, in platform.Inbound, 
 	if sandboxUnavailable(err) && opts.Sandbox != "" {
 		opts.Sandbox = ""
 		result, err = s.Engine.Reply(ctx, opts)
+	}
+	if err != nil && isModelUnavailableError(err) {
+		if nextModel, ok := s.tryHealChatModel(ctx, t.Platform, t.ChatID, opts.Model); ok {
+			opts.Model = nextModel
+			result, err = s.Engine.Reply(ctx, opts)
+			if sandboxUnavailable(err) && opts.Sandbox != "" {
+				opts.Sandbox = ""
+				result, err = s.Engine.Reply(ctx, opts)
+			}
+		}
 	}
 	if err != nil {
 		slog.Error("task run failed", "task", t.ID, "err", err)
