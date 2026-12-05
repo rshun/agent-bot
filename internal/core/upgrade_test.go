@@ -475,3 +475,60 @@ func TestUpgradeDefersWhenAnotherUserTurnActive(t *testing.T) {
 		t.Fatal("upgrading flag remained stuck after deferral")
 	}
 }
+
+func TestUpgradePanelWhenBotOutdatedAndGrokCLIAlreadyLatest(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "agent-bot")
+	if err := os.WriteFile(binPath, []byte("old-v0.3.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/rshun/agent-bot/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name":   "v0.4.0",
+			"html_url":   srv.URL + "/releases/tag/v0.4.0",
+			"draft":      false,
+			"prerelease": false,
+			"assets": []map[string]string{
+				{"name": "agent-bot-linux-amd64", "browser_download_url": srv.URL + "/dl/agent-bot-linux-amd64"},
+				{"name": "SHA256SUMS", "browser_download_url": srv.URL + "/dl/SHA256SUMS"},
+			},
+		})
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	eng := &fakeCLIUpgraderEngine{
+		displayName: "Grok CLI",
+		cliVer:      "1.0.104",
+		latestVer:   "1.0.104",
+		directReady: false,
+		writable:    true,
+	}
+	svc, _ := newMemoryService(t, eng)
+	svc.Version = "v0.3.1"
+	svc.Upgrader = &upgrade.Upgrader{
+		CurrentVersion:    "v0.3.1",
+		Paths:             upgrade.ExePaths{LaunchPath: binPath, TargetPath: binPath},
+		GOOS:              "linux",
+		GOARCH:            "amd64",
+		APIBase:           srv.URL,
+		HTTP:              srv.Client(),
+		AllowInsecureHTTP: true,
+	}
+
+	panelText, panelBtns, err := svc.upgradePanel(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(panelText, "Grok CLI：已是最新版本 (`1.0.104`)") {
+		t.Fatalf("expected Grok CLI to show up-to-date in panel, got:\n%s", panelText)
+	}
+	if !hasButtonCommand(panelBtns, "/upgrade confirm bot v0.4.0") {
+		t.Fatalf("expected bot upgrade button, got: %#v", panelBtns)
+	}
+	if hasButtonCommand(panelBtns, "/upgrade confirm cli") || hasButtonCommand(panelBtns, "/upgrade confirm all v0.4.0") {
+		t.Fatalf("unexpected CLI or combined upgrade buttons when Grok CLI is already latest: %#v", panelBtns)
+	}
+}

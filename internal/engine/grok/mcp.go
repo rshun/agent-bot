@@ -67,12 +67,22 @@ type CLIUpdateResult struct {
 // CheckUpdatePreflight resolves the physical grok CLI path and verifies that its parent
 // directory is writable by the current service user.
 func (c *Client) CheckUpdatePreflight() (string, error) {
-	if strings.TrimSpace(c.Bin) == "" {
+	bin := strings.TrimSpace(c.Bin)
+	if bin == "" {
 		return "", errors.New("未配置 Grok CLI 可执行文件路径")
 	}
-	looked, err := exec.LookPath(c.Bin)
-	if err != nil {
-		return "", fmt.Errorf("未找到 Grok CLI 可执行文件 (%s)", c.Bin)
+	var looked string
+	if filepath.IsAbs(bin) {
+		if info, statErr := os.Stat(bin); statErr == nil && !info.IsDir() {
+			looked = bin
+		}
+	}
+	if looked == "" {
+		var err error
+		looked, err = exec.LookPath(bin)
+		if err != nil {
+			return "", fmt.Errorf("未找到 Grok CLI 可执行文件 (%s)", c.Bin)
+		}
 	}
 	absPath, err := filepath.Abs(looked)
 	if err != nil {
@@ -149,42 +159,6 @@ func (c *Client) UpdateCLI(ctx context.Context) (CLIUpdateResult, error) {
 		Output:        sanitized,
 		Updated:       updated,
 	}, nil
-}
-
-// CheckCLIUpgrade inspects the installed Grok CLI version and write permission on its directory.
-func (c *Client) CheckCLIUpgrade(ctx context.Context) engine.CLIStatus {
-	var st engine.CLIStatus
-	ver, err := c.Version(ctx)
-	if err != nil {
-		st.Error = "读取本地 Grok CLI 版本失败：" + RedactSensitive(err.Error())
-		return st
-	}
-	st.Current = ver
-	targetPath, pfErr := c.CheckUpdatePreflight()
-	st.Path = targetPath
-	if pfErr != nil {
-		st.WriteHint = RedactSensitive(pfErr.Error())
-		return st
-	}
-	st.Writable = true
-	st.DirectUpdateReady = true
-	return st
-}
-
-// UpgradeCLI implements engine.CLIUpgrader using Grok CLI's built-in `grok update`.
-func (c *Client) UpgradeCLI(ctx context.Context) (engine.CLIUpgradeResult, error) {
-	res, err := c.UpdateCLI(ctx)
-	out := engine.CLIUpgradeResult{
-		Changed:    res.Updated,
-		OldVersion: res.BeforeVersion,
-		NewVersion: res.AfterVersion,
-		TargetPath: res.TargetPath,
-		Output:     res.Output,
-	}
-	if out.NewVersion == "" {
-		out.NewVersion = out.OldVersion
-	}
-	return out, err
 }
 
 func clipRunes(s string, limit int) string {
