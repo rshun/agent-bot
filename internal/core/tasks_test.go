@@ -6,10 +6,12 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	engpkg "github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/schedule"
 	"github.com/rshun/agent-bot/internal/store"
@@ -127,6 +129,7 @@ func TestTaskLimit(t *testing.T) {
 type fakeDiscordSender struct {
 	rec      *recorder
 	dmOpened string
+	nonDMIDs map[string]bool
 }
 
 func (f *fakeDiscordSender) Send(_ context.Context, chatID, text string) error {
@@ -139,6 +142,13 @@ func (f *fakeDiscordSender) Send(_ context.Context, chatID, text string) error {
 func (f *fakeDiscordSender) OpenDM(_ context.Context, userID string) (string, error) {
 	f.dmOpened = "dm-" + userID
 	return f.dmOpened, nil
+}
+
+func (f *fakeDiscordSender) IsDMChannel(_ context.Context, chatID string) (bool, error) {
+	if f.nonDMIDs != nil && f.nonDMIDs[chatID] {
+		return false, nil
+	}
+	return true, nil
 }
 
 func TestCrossPlatformTaskSyncAndDualDelivery(t *testing.T) {
@@ -817,5 +827,129 @@ func TestTaskNoReplySuppressesScheduledPush(t *testing.T) {
 	gotDC := dcRec.wait(t, 1)[0]
 	if !strings.Contains(gotTG, "发现异常：队列积压") || !strings.Contains(gotDC, "发现异常：队列积压") {
 		t.Fatalf("expected alert on both platforms, got tg=%q dc=%q", gotTG, gotDC)
+	}
+}
+
+type targetCaptureReplier struct {
+	mu   sync.Mutex
+	sent []string
+}
+
+func (r *targetCaptureReplier) Send(_ context.Context, chatID, text string) error {
+	r.mu.Lock()
+	r.sent = append(r.sent, chatID+":"+text)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestScheduledTaskIgnoresGroupChatsInColdStartAndGroupCreation(t *testing.T) {
+	ctx := context.Background()
+	bus, err := group.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	svc, engine, _ := taskService(t, dailyNews)
+	tgOut := &targetCaptureReplier{}
+	dcRec := &recorder{}
+	dcOut := &fakeDiscordSender{
+		rec:      dcRec,
+		nonDMIDs: map[string]bool{"1500000000000000002": true, "dc-guild-2": true},
+	}
+	svc.GroupBus = bus
+	svc.AllowedUsers[platform.Telegram] = map[string]struct{}{"100000001": {}}
+	svc.AllowedUsers[platform.Discord] = map[string]struct{}{"dc_u1": {}}
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Telegram: {"-100999888777": {}},
+		platform.Discord:  {"1500000000000000002": {}},
+	}
+	svc.Senders[platform.Telegram] = tgOut
+	svc.Senders[platform.Discord] = dcOut
+
+	// Seed older private DM sessions on both platforms, then newer group chat activity (including legacy unflagged row).
+	if err := svc.Store.SetSession(ctx, platform.Telegram, "100000001", "tg-dm-sess"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.SetSession(ctx, platform.Discord, "1500000000000000001", "dc-dm-sess"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a legacy Discord guild row written before the fix (before RegisterGroupChats ran).
+	if err := svc.Store.SetSession(ctx, platform.Discord, "dc-guild-2", "dc-legacy-grp"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate active group conversations on both Telegram and Discord.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "-100999888777", MessageID: "g1", UserID: "100000001",
+		IsGroup: true, Text: "群聊消息", TextMessage: true,
+	}, tgOut)
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "1500000000000000002", MessageID: "g2", UserID: "dc_u1",
+		IsGroup: true, Text: "Discord群聊消息", TextMessage: true,
+	}, dcOut)
+	if err := svc.Store.SetSession(ctx, platform.Discord, "1500000000000000002", "dc-grp-sess"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.SetSession(ctx, platform.Telegram, "-100999888777", "tg-grp-sess"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create task #1 originally in Telegram private chat, and task #2 via `/task` invoked inside a Discord group channel.
+	id1, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Telegram, ChatID: "100000001", UserID: "100000001",
+		Spec: dailyNews, Prompt: "看新闻", Summary: "每天 09:00：看新闻",
+		NextRun: time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grpCmdReply := &recorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "1500000000000000002", MessageID: "g3", UserID: "dc_u1",
+		IsGroup: true, DirectBotCallback: true, Text: "/task cron 0 10 * * * 盘前汇总", TextMessage: true,
+	}, capture{grpCmdReply})
+	_ = engine
+
+	// Wait briefly for the queued group command to create task #2, and verify its stored ChatID is the user's DM, not the group!
+	deadline := time.Now().Add(2 * time.Second)
+	var t2 store.Task
+	var ok2 bool
+	for time.Now().Before(deadline) {
+		t2, ok2, _ = svc.Store.TaskByID(ctx, 2)
+		if ok2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !ok2 || t2.ChatID != "dm-dc_u1" {
+		t.Fatalf("expected task created from Discord group to bind to private DM dm-dc_u1, got ok=%v task=%#v", ok2, t2)
+	}
+
+	// Clear in-memory dmChannels to simulate a fresh `agent-bot run-task` OS cron subprocess!
+	svc.mu.Lock()
+	svc.dmChannels = nil
+	svc.mu.Unlock()
+	dcRec.mu.Lock()
+	dcRec.msgs = nil
+	dcRec.mu.Unlock()
+	tgOut.mu.Lock()
+	tgOut.sent = nil
+	tgOut.mu.Unlock()
+
+	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, id1); err != nil {
+		t.Fatal(err)
+	}
+
+	tgOut.mu.Lock()
+	gotTGSent := append([]string(nil), tgOut.sent...)
+	tgOut.mu.Unlock()
+	if len(gotTGSent) != 1 || !strings.HasPrefix(gotTGSent[0], "100000001:⏰ 定时任务 #1") {
+		t.Fatalf("expected Telegram delivery strictly to private chat 100000001, got %#v", gotTGSent)
+	}
+	gotDCSent := dcRec.wait(t, 1)
+	if len(gotDCSent) != 1 || !strings.HasPrefix(gotDCSent[0], "1500000000000000001:⏰ 定时任务 #1") {
+		t.Fatalf("expected Discord delivery strictly to private DM 1500000000000000001 (skipping guild channels), got %#v", gotDCSent)
 	}
 }

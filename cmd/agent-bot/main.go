@@ -147,6 +147,7 @@ func main() {
 			if opened, openErr := store.Open(cfg.DataDir, cfg.DefaultModel); openErr == nil {
 				db = opened
 				defer db.Close()
+				syncConfiguredGroupChats(context.Background(), cfg, db)
 			}
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -187,6 +188,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+	syncConfiguredGroupChats(context.Background(), cfg, db)
 
 	sandboxManager := &sandbox.Manager{
 		Path:          filepath.Join(engineHome, "sandbox.toml"),

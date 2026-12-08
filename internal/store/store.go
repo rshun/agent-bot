@@ -36,6 +36,8 @@ type Chat struct {
 	// Sandbox is the sandbox profile the session was created with; empty for unsandboxed sessions.
 	Sandbox   string
 	LastUsage *UsageReport
+	// IsGroup marks a group or guild channel conversation so private recipient lookups ignore it.
+	IsGroup bool
 }
 
 // Dir is a directory Codex may read ("ro") or read and write ("rw").
@@ -88,6 +90,7 @@ type Store struct {
 	dataDir      string
 	mu           sync.RWMutex
 	defaultModel string
+	groupChats   map[string]bool
 }
 
 // DefaultModel returns the fallback model assigned to chats without an explicit model.
@@ -235,7 +238,128 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	hasChatIsGroup, err := s.hasColumn("chats", "is_group")
+	if err != nil {
+		return err
+	}
+	if !hasChatIsGroup {
+		if _, err := s.db.Exec(`ALTER TABLE chats ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if err := s.backfillGroupChats(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// IsPlatformGroupChatID reports whether chatID is unambiguously a group/channel ID by platform syntax
+// (for example, Telegram group, supergroup, and channel IDs are negative integers).
+func IsPlatformGroupChatID(platform, chatID string) bool {
+	return strings.EqualFold(strings.TrimSpace(platform), "telegram") &&
+		strings.HasPrefix(strings.TrimSpace(chatID), "-")
+}
+
+func (s *Store) backfillGroupChats() error {
+	if _, err := s.db.Exec(`UPDATE chats SET is_group = 1 WHERE platform = 'telegram' AND chat_id LIKE '-%' AND is_group = 0`); err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`SELECT key FROM settings WHERE key LIKE 'group_enabled:%'`)
+	if err != nil {
+		return err
+	}
+	var pairs [][2]string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return err
+		}
+		rest := strings.TrimPrefix(key, "group_enabled:")
+		plat, chatID, ok := strings.Cut(rest, ":")
+		if ok && plat != "" && chatID != "" {
+			pairs = append(pairs, [2]string{plat, chatID})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, p := range pairs {
+		s.rememberGroupKey(p[0], p[1])
+		if _, err := s.db.Exec(`UPDATE chats SET is_group = 1 WHERE platform = ? AND chat_id = ? AND is_group = 0`, p[0], p[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) rememberGroupKey(platform, chatID string) {
+	platform = strings.TrimSpace(platform)
+	chatID = strings.TrimSpace(chatID)
+	if platform == "" || chatID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.groupChats == nil {
+		s.groupChats = make(map[string]bool)
+	}
+	s.groupChats[platform+"\x00"+chatID] = true
+	s.mu.Unlock()
+}
+
+func (s *Store) isRegisteredGroup(platform, chatID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.groupChats) == 0 {
+		return false
+	}
+	return s.groupChats[strings.TrimSpace(platform)+"\x00"+strings.TrimSpace(chatID)]
+}
+
+// RegisterGroupChats records one or more group/guild channel IDs so future writes and existing
+// rows in chats are flagged with is_group = 1 and excluded from private recipient lookups.
+func (s *Store) RegisterGroupChats(ctx context.Context, platform string, chatIDs ...string) error {
+	if s == nil {
+		return nil
+	}
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		return nil
+	}
+	for _, raw := range chatIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == "*" {
+			continue
+		}
+		s.rememberGroupKey(platform, id)
+		if _, err := s.db.ExecContext(ctx, `UPDATE chats SET is_group = 1 WHERE platform = ? AND chat_id = ? AND is_group = 0`, platform, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IsGroupChat reports whether (platform, chatID) is known to be a group or guild channel.
+func (s *Store) IsGroupChat(ctx context.Context, platform, chatID string) bool {
+	platform = strings.TrimSpace(platform)
+	chatID = strings.TrimSpace(chatID)
+	if platform == "" || chatID == "" {
+		return false
+	}
+	if IsPlatformGroupChatID(platform, chatID) || s.isRegisteredGroup(platform, chatID) {
+		return true
+	}
+	if s == nil || s.db == nil {
+		return false
+	}
+	var isGroup int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT is_group FROM chats WHERE platform = ? AND chat_id = ?`,
+		platform, chatID,
+	).Scan(&isGroup)
+	return err == nil && isGroup != 0
 }
 
 func (s *Store) hasColumn(table, column string) (bool, error) {
@@ -259,16 +383,21 @@ func (s *Store) hasColumn(table, column string) (bool, error) {
 func (s *Store) Chat(ctx context.Context, platform, chatID string) (Chat, error) {
 	var chat Chat
 	var rawUsage string
+	var isGroup int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT session_id, model, sandbox, last_usage FROM chats WHERE platform = ? AND chat_id = ?`,
+		`SELECT session_id, model, sandbox, last_usage, is_group FROM chats WHERE platform = ? AND chat_id = ?`,
 		platform, chatID,
-	).Scan(&chat.SessionID, &chat.Model, &chat.Sandbox, &rawUsage)
+	).Scan(&chat.SessionID, &chat.Model, &chat.Sandbox, &rawUsage, &isGroup)
 	if err == sql.ErrNoRows {
-		return Chat{Model: s.DefaultModel()}, nil
+		return Chat{
+			Model:   s.DefaultModel(),
+			IsGroup: IsPlatformGroupChatID(platform, chatID) || s.isRegisteredGroup(platform, chatID),
+		}, nil
 	}
 	if err != nil {
 		return Chat{}, err
 	}
+	chat.IsGroup = isGroup != 0 || IsPlatformGroupChatID(platform, chatID) || s.isRegisteredGroup(platform, chatID)
 	if chat.Model == "" {
 		chat.Model = s.DefaultModel()
 	}
@@ -286,7 +415,7 @@ func (s *Store) SetModel(ctx context.Context, platform, chatID, model string) er
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, chat.SessionID, model, chat.Sandbox, chat.LastUsage)
+	return s.upsert(ctx, platform, chatID, chat.SessionID, model, chat.Sandbox, chat.LastUsage, chat.IsGroup)
 }
 
 // SetSession updates the session ID and keeps the sandbox profile it was created with.
@@ -295,7 +424,7 @@ func (s *Store) SetSession(ctx context.Context, platform, chatID, sessionID stri
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, sessionID, chat.Model, chat.Sandbox, chat.LastUsage)
+	return s.upsert(ctx, platform, chatID, sessionID, chat.Model, chat.Sandbox, chat.LastUsage, chat.IsGroup)
 }
 
 // StartSession records a new Codex session and the sandbox profile it was created with.
@@ -304,7 +433,7 @@ func (s *Store) StartSession(ctx context.Context, platform, chatID, sessionID, s
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, sessionID, chat.Model, sandbox, chat.LastUsage)
+	return s.upsert(ctx, platform, chatID, sessionID, chat.Model, sandbox, chat.LastUsage, chat.IsGroup)
 }
 
 // SetLastUsage updates the saved CLI token usage report for a chat.
@@ -313,7 +442,7 @@ func (s *Store) SetLastUsage(ctx context.Context, platform, chatID string, rep *
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, chat.SessionID, chat.Model, chat.Sandbox, rep)
+	return s.upsert(ctx, platform, chatID, chat.SessionID, chat.Model, chat.Sandbox, rep, chat.IsGroup)
 }
 
 func (s *Store) ClearSession(ctx context.Context, platform, chatID string) error {
@@ -321,10 +450,10 @@ func (s *Store) ClearSession(ctx context.Context, platform, chatID string) error
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, "", chat.Model, "", nil)
+	return s.upsert(ctx, platform, chatID, "", chat.Model, "", nil, chat.IsGroup)
 }
 
-func (s *Store) upsert(ctx context.Context, platform, chatID, sessionID, model, sandbox string, usage *UsageReport) error {
+func (s *Store) upsert(ctx context.Context, platform, chatID, sessionID, model, sandbox string, usage *UsageReport, isGroup bool) error {
 	if model == "" {
 		model = s.DefaultModel()
 	}
@@ -334,16 +463,21 @@ func (s *Store) upsert(ctx context.Context, platform, chatID, sessionID, model, 
 			rawUsage = string(b)
 		}
 	}
+	groupFlag := 0
+	if isGroup || IsPlatformGroupChatID(platform, chatID) || s.isRegisteredGroup(platform, chatID) {
+		groupFlag = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO chats (platform, chat_id, session_id, model, sandbox, last_usage, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chats (platform, chat_id, session_id, model, sandbox, last_usage, is_group, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (platform, chat_id) DO UPDATE SET
 			session_id = excluded.session_id,
 			model = excluded.model,
 			sandbox = excluded.sandbox,
 			last_usage = excluded.last_usage,
+			is_group = CASE WHEN chats.is_group != 0 OR excluded.is_group != 0 THEN 1 ELSE 0 END,
 			updated_at = excluded.updated_at
-	`, platform, chatID, sessionID, model, sandbox, rawUsage, time.Now().UTC().Format(time.RFC3339Nano))
+	`, platform, chatID, sessionID, model, sandbox, rawUsage, groupFlag, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("save chat: %w", err)
 	}
@@ -910,10 +1044,12 @@ func (s *Store) SessionByIDAny(ctx context.Context, id int64) (SavedSession, boo
 // ActivateSession switches a chat's active session, model, and sandbox to a saved session.
 func (s *Store) ActivateSession(ctx context.Context, platform, chatID string, saved SavedSession) error {
 	chat, _ := s.Chat(ctx, platform, chatID)
-	if err := s.upsert(ctx, platform, chatID, saved.SessionID, saved.Model, saved.Sandbox, chat.LastUsage); err != nil {
+	if err := s.upsert(ctx, platform, chatID, saved.SessionID, saved.Model, saved.Sandbox, chat.LastUsage, chat.IsGroup); err != nil {
 		return err
 	}
-	_, _ = s.SaveSessionHistory(ctx, platform, chatID, saved.SessionID, saved.Title, saved.Model, saved.Sandbox, false)
+	if !chat.IsGroup {
+		_, _ = s.SaveSessionHistory(ctx, platform, chatID, saved.SessionID, saved.Title, saved.Model, saved.Sandbox, false)
+	}
 	return nil
 }
 
@@ -961,10 +1097,10 @@ func (s *Store) DeleteSavedSessionByID(ctx context.Context, id int64) (string, b
 	return sessionID, n > 0, err
 }
 
-// KnownChats returns previously active chat IDs on a platform ordered by most recent update.
+// KnownChats returns previously active private (non-group) chat IDs on a platform ordered by most recent update.
 func (s *Store) KnownChats(ctx context.Context, platform string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT chat_id FROM chats WHERE platform = ? ORDER BY updated_at DESC`,
+		`SELECT chat_id FROM chats WHERE platform = ? AND is_group = 0 ORDER BY updated_at DESC`,
 		platform,
 	)
 	if err != nil {
@@ -976,6 +1112,9 @@ func (s *Store) KnownChats(ctx context.Context, platform string) ([]string, erro
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
+		}
+		if IsPlatformGroupChatID(platform, id) || s.isRegisteredGroup(platform, id) {
+			continue
 		}
 		out = append(out, id)
 	}

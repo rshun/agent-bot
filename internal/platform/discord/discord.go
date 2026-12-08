@@ -2,7 +2,9 @@ package discord
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -496,6 +498,20 @@ func (b *Bot) OpenDM(ctx context.Context, userID string) (string, error) {
 		return "", err
 	}
 	return ch.ID, nil
+}
+
+// IsDMChannel reports whether channelID is a 1-on-1 direct-message channel on Discord.
+func (b *Bot) IsDMChannel(ctx context.Context, channelID string) (bool, error) {
+	ch, err := b.session.Channel(channelID, discordgo.WithContext(ctx))
+	if err != nil {
+		var restErr *discordgo.RESTError
+		if errors.As(err, &restErr) && restErr.Response != nil &&
+			(restErr.Response.StatusCode == http.StatusForbidden || restErr.Response.StatusCode == http.StatusNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return ch != nil && ch.Type == discordgo.ChannelTypeDM, nil
 }
 
 // messageReply keeps the triggering message with its queued reply.

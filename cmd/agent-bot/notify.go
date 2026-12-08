@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/config"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/platform/discord"
 	"github.com/rshun/agent-bot/internal/platform/telegram"
@@ -340,6 +341,7 @@ func runPushCommand(ctx context.Context, cfg config.Config, db *store.Store, pol
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	syncConfiguredGroupChats(ctx, cfg, db)
 
 	for _, f := range req.Files {
 		abs := f
@@ -457,20 +459,11 @@ func sendToPlatform(ctx context.Context, plat string, cfg config.Config, db *sto
 		}
 		sender = bot
 		if chatID == "" {
-			if db != nil {
-				if known, err := db.KnownChats(ctx, platform.Discord); err == nil && len(known) > 0 {
-					chatID = known[0]
-				}
+			resolvedChatID, dmErr := pickDiscordRecipientChat(ctx, cfg, db, bot)
+			if dmErr != nil {
+				return dmErr
 			}
-			if chatID == "" {
-				if uid := firstAllowedUser(cfg.DiscordUsers); uid != "" {
-					dmID, dmErr := bot.OpenDM(ctx, uid)
-					if dmErr != nil {
-						return fmt.Errorf("创建 Discord 私聊通道失败：%w", dmErr)
-					}
-					chatID = dmID
-				}
-			}
+			chatID = resolvedChatID
 		} else if _, isUser := cfg.DiscordUsers[chatID]; isUser {
 			if dmID, dmErr := bot.OpenDM(ctx, chatID); dmErr == nil && dmID != "" {
 				chatID = dmID
@@ -526,8 +519,67 @@ func hasID(m map[string]struct{}, id string) bool {
 	return ok
 }
 
-func hasKnownChat(ctx context.Context, db *store.Store, plat, id string) bool {
+type discordDMClient interface {
+	OpenDM(ctx context.Context, userID string) (string, error)
+	IsDMChannel(ctx context.Context, channelID string) (bool, error)
+}
+
+func syncConfiguredGroupChats(ctx context.Context, cfg config.Config, db *store.Store) {
 	if db == nil {
+		return
+	}
+	if len(cfg.TelegramGroups) > 0 {
+		ids := make([]string, 0, len(cfg.TelegramGroups))
+		for id := range cfg.TelegramGroups {
+			ids = append(ids, id)
+		}
+		_ = db.RegisterGroupChats(ctx, platform.Telegram, ids...)
+	}
+	if len(cfg.DiscordGroups) > 0 {
+		ids := make([]string, 0, len(cfg.DiscordGroups))
+		for id := range cfg.DiscordGroups {
+			ids = append(ids, id)
+		}
+		_ = db.RegisterGroupChats(ctx, platform.Discord, ids...)
+	}
+	if cfg.GroupBusDir != "" {
+		if rooms, err := group.KnownRoomChatIDs(ctx, cfg.GroupBusDir); err == nil {
+			for plat, ids := range rooms {
+				_ = db.RegisterGroupChats(ctx, plat, ids...)
+			}
+		}
+	}
+}
+
+func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.Store, bot discordDMClient) (string, error) {
+	if db != nil {
+		if known, err := db.KnownChats(ctx, platform.Discord); err == nil {
+			for _, candidate := range known {
+				if hasID(cfg.DiscordGroups, candidate) || db.IsGroupChat(ctx, platform.Discord, candidate) {
+					continue
+				}
+				if bot != nil {
+					if isDM, dmErr := bot.IsDMChannel(ctx, candidate); dmErr == nil && !isDM {
+						_ = db.RegisterGroupChats(ctx, platform.Discord, candidate)
+						continue
+					}
+				}
+				return candidate, nil
+			}
+		}
+	}
+	if uid := firstAllowedUser(cfg.DiscordUsers); uid != "" && bot != nil {
+		dmID, dmErr := bot.OpenDM(ctx, uid)
+		if dmErr != nil {
+			return "", fmt.Errorf("创建 Discord 私聊通道失败：%w", dmErr)
+		}
+		return dmID, nil
+	}
+	return "", nil
+}
+
+func hasKnownChat(ctx context.Context, db *store.Store, plat, id string) bool {
+	if db == nil || store.IsPlatformGroupChatID(plat, id) || db.IsGroupChat(ctx, plat, id) {
 		return false
 	}
 	known, err := db.KnownChats(ctx, plat)
@@ -544,8 +596,16 @@ func hasKnownChat(ctx context.Context, db *store.Store, plat, id string) bool {
 
 func pickRecipientChat(ctx context.Context, db *store.Store, plat string, allowed map[string]struct{}) string {
 	if db != nil {
-		if known, err := db.KnownChats(ctx, plat); err == nil && len(known) > 0 {
-			return known[0]
+		if known, err := db.KnownChats(ctx, plat); err == nil {
+			for _, id := range known {
+				if store.IsPlatformGroupChatID(plat, id) || db.IsGroupChat(ctx, plat, id) {
+					continue
+				}
+				if plat == platform.Telegram && len(allowed) > 0 && !hasID(allowed, id) {
+					continue
+				}
+				return id
+			}
 		}
 	}
 	return firstAllowedUser(allowed)
