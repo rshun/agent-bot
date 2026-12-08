@@ -173,6 +173,9 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 	if _, ok := s.AllowedUsers[in.Platform][in.UserID]; !ok {
 		return
 	}
+	if s.Store != nil && in.ChatID != "" {
+		_ = s.Store.RegisterGroupChats(ctx, in.Platform, in.ChatID)
+	}
 	if s.upgrading.Load() {
 		return
 	}
@@ -636,6 +639,7 @@ func (s *Service) cancelActiveGroupTurn(plat, chatID string) {
 // StartGroupCoordinator launches background peer heartbeats and the multi-agent turn-taking loop
 // when Service.GroupBus is configured. It returns immediately; goroutines exit when ctx is cancelled.
 func (s *Service) StartGroupCoordinator(ctx context.Context) {
+	s.syncKnownGroupChats(ctx)
 	if s.GroupBus == nil {
 		return
 	}
@@ -714,6 +718,9 @@ func (s *Service) stepGroupRooms(ctx context.Context) {
 func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Replier, claimed *group.ClaimedTurn) {
 	plat := claimed.Room.Platform
 	chatID := claimed.Room.ChatID
+	if s.Store != nil && chatID != "" {
+		_ = s.Store.RegisterGroupChats(parentCtx, plat, chatID)
+	}
 	agentID := s.myAgentID()
 	me := s.myPeerInfo(plat)
 

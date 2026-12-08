@@ -386,6 +386,81 @@ func TestSetDefaultModelUpdatesNewChatsOnly(t *testing.T) {
 	}
 }
 
+func TestKnownChatsExcludesGroupsAndBackfillsLegacyDB(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-fix bot.db polluted by both Telegram supergroup and Discord guild channel rows.
+	legacy, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`
+		CREATE TABLE chats (
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			session_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL,
+			sandbox TEXT NOT NULL DEFAULT '',
+			last_usage TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (platform, chat_id)
+		);
+		CREATE TABLE settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);
+		INSERT INTO chats VALUES ('telegram', '100000001', 's-tg-dm', 'grok-4.7', '', '', '2026-12-05T11:34:37Z');
+		INSERT INTO chats VALUES ('telegram', '-100999888777', 's-tg-grp', 'grok-4.7', '', '', '2026-12-08T02:00:44Z');
+		INSERT INTO chats VALUES ('discord', '1500000000000000001', 's-dc-dm', 'grok-4.7', '', '', '2026-11-30T00:46:10Z');
+		INSERT INTO chats VALUES ('discord', '1500000000000000002', 's-dc-grp1', 'grok-4.7', '', '', '2026-12-05T09:20:26Z');
+		INSERT INTO chats VALUES ('discord', '1599999999999999999', 's-dc-grp2', 'grok-4.7', '', '', '2026-12-06T09:20:26Z');
+		INSERT INTO settings VALUES ('group_enabled:discord:1599999999999999999', 'on');
+	`)
+	legacy.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dir, "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Telegram negative group ID and settings-recorded Discord group ID are backfilled immediately on Open.
+	tgKnown, err := s.KnownChats(ctx, "telegram")
+	if err != nil || !reflect.DeepEqual(tgKnown, []string{"100000001"}) {
+		t.Fatalf("telegram KnownChats = %#v, err=%v; want [100000001]", tgKnown, err)
+	}
+	if !s.IsGroupChat(ctx, "telegram", "-100999888777") || !s.IsGroupChat(ctx, "discord", "1599999999999999999") {
+		t.Fatal("expected legacy group chats to be flagged as group chats")
+	}
+
+	// Registering Discord group rooms from GroupBus / AllowedGroups backfills existing positive Snowflake rows too.
+	if err := s.RegisterGroupChats(ctx, "discord", "1500000000000000002"); err != nil {
+		t.Fatal(err)
+	}
+	// Subsequent group activity (SetSession / SetModel / ClearSession) keeps is_group = 1 even with newer updated_at.
+	if err := s.SetSession(ctx, "discord", "1500000000000000002", "s-dc-grp1-new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetModel(ctx, "telegram", "-100999888777", "grok-4.7-build-fast"); err != nil {
+		t.Fatal(err)
+	}
+	dcKnown, err := s.KnownChats(ctx, "discord")
+	if err != nil || !reflect.DeepEqual(dcKnown, []string{"1500000000000000001"}) {
+		t.Fatalf("discord KnownChats = %#v, err=%v; want [1500000000000000001]", dcKnown, err)
+	}
+	// Group chat session and model remain intact for multi-agent group conversations.
+	grpChat, err := s.Chat(ctx, "discord", "1500000000000000002")
+	if err != nil || !grpChat.IsGroup || grpChat.SessionID != "s-dc-grp1-new" {
+		t.Fatalf("expected group chat state preserved with IsGroup=true, got %#v err=%v", grpChat, err)
+	}
+}
+
 func openTest(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "data"), "gpt-5.4")

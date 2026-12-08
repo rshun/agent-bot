@@ -212,6 +212,12 @@ type DMOpener interface {
 	OpenDM(ctx context.Context, userID string) (string, error)
 }
 
+// DMChannelChecker is optionally implemented by platforms (such as Discord) where private DM
+// channel IDs and guild channel IDs share the same numeric format.
+type DMChannelChecker interface {
+	IsDMChannel(ctx context.Context, chatID string) (bool, error)
+}
+
 // ButtonStyle controls the visual style of an inline button on platforms that support colors (e.g. Discord).
 type ButtonStyle int
 

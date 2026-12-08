@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	"github.com/rshun/agent-bot/internal/config"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/sandbox"
+	"github.com/rshun/agent-bot/internal/store"
 )
 
 func TestParsePushArgs(t *testing.T) {
@@ -192,5 +194,78 @@ func TestIsNoReplyPushTextAndRunPushSilentSkip(t *testing.T) {
 	}
 	if err := runPushCommand(context.Background(), config.Config{}, nil, sandbox.Policy{}, []string{"[[NO_REPLY]]"}); err != nil {
 		t.Fatalf("expected silent nil return for [[NO_REPLY]], got %v", err)
+	}
+}
+
+type fakeDiscordDMClient struct {
+	dmChannels map[string]bool
+	openedFor  string
+}
+
+func (f *fakeDiscordDMClient) OpenDM(_ context.Context, userID string) (string, error) {
+	f.openedFor = userID
+	return "dm-" + userID, nil
+}
+
+func (f *fakeDiscordDMClient) IsDMChannel(_ context.Context, channelID string) (bool, error) {
+	return f.dmChannels[channelID], nil
+}
+
+func TestPushRecipientsIgnorePollutedGroupChatsAndHealStore(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	busDir := filepath.Join(t.TempDir(), "group-bus")
+
+	db, err := store.Open(dataDir, "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Seed private DMs first (older updated_at), then simulate pre-fix group chat rows with newer updated_at.
+	if err := db.SetSession(ctx, platform.Telegram, "100000001", "tg-dm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSession(ctx, platform.Discord, "1500000000000000001", "dc-dm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSession(ctx, platform.Telegram, "-100999888777", "tg-grp"); err != nil {
+		t.Fatal(err)
+	}
+	// Two Discord guild channels: one recorded in shared group.db, one discovered live via IsDMChannel=false.
+	if err := db.SetSession(ctx, platform.Discord, "1500000000000000002", "dc-grp-bus"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSession(ctx, platform.Discord, "1588888888888888888", "dc-grp-api"); err != nil {
+		t.Fatal(err)
+	}
+
+	bus, err := group.Open(busDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bus.SetRoomEnabled(ctx, platform.Discord, "1500000000000000002", true, group.ModeRoundtable, 4)
+	bus.Close()
+
+	cfg := config.Config{
+		TelegramUsers: map[string]struct{}{"100000001": {}},
+		DiscordUsers:  map[string]struct{}{"dc_user_1": {}},
+		GroupBusDir:   busDir,
+	}
+	syncConfiguredGroupChats(ctx, cfg, db)
+
+	tgChat := pickRecipientChat(ctx, db, platform.Telegram, cfg.TelegramUsers)
+	if tgChat != "100000001" {
+		t.Fatalf("Telegram recipient = %q, want private chat 100000001", tgChat)
+	}
+
+	dcBot := &fakeDiscordDMClient{dmChannels: map[string]bool{"1500000000000000001": true}}
+	dcChat, err := pickDiscordRecipientChat(ctx, cfg, db, dcBot)
+	if err != nil || dcChat != "1500000000000000001" {
+		t.Fatalf("Discord recipient = %q (err=%v), want private DM 1500000000000000001", dcChat, err)
+	}
+	// Both guild channels are now permanently marked as is_group = 1 in bot.db.
+	if !db.IsGroupChat(ctx, platform.Discord, "1500000000000000002") || !db.IsGroupChat(ctx, platform.Discord, "1588888888888888888") {
+		t.Fatal("expected polluted Discord guild channels to be healed as group chats in bot.db")
 	}
 }

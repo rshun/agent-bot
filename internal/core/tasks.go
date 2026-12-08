@@ -289,9 +289,10 @@ func (s *Service) taskCreateWithProgress(ctx context.Context, in platform.Inboun
 	if summary == "" {
 		summary = parsed.Prompt
 	}
+	originChatID := s.resolveTaskOriginChat(ctx, in)
 	id, err := s.Store.AddTask(ctx, store.Task{
 		Platform:       in.Platform,
-		ChatID:         in.ChatID,
+		ChatID:         originChatID,
 		UserID:         in.UserID,
 		Spec:           string(spec),
 		Prompt:         parsed.Prompt,
@@ -587,6 +588,7 @@ func looksLikeNaturalTask(text string, existing []store.Task) bool {
 // Windows Task Scheduler). Scheduled execution is triggered exclusively by the OS
 // scheduler (`codex-bot run-task <id>`), never by an in-process timer.
 func (s *Service) InitScheduler(ctx context.Context) {
+	s.syncKnownGroupChats(ctx)
 	s.catchUp(ctx)
 	_ = s.syncScheduler(ctx)
 }
@@ -661,6 +663,7 @@ func (s *Service) syncScheduler(ctx context.Context) string {
 
 // RunTaskByID executes a single scheduled task triggered by the host OS scheduler (`codex-bot run-task <id>`).
 func (s *Service) RunTaskByID(ctx context.Context, id int64) error {
+	s.syncKnownGroupChats(ctx)
 	t, ok, err := s.Store.TaskByID(ctx, id)
 	if err != nil {
 		return err
@@ -930,9 +933,10 @@ func (s *Service) taskCreateCron(ctx context.Context, in platform.Inbound, cronF
 		return "", err
 	}
 	summary := fmt.Sprintf("Cron (%s)：%s", expr, summarizeSessionTitle(prompt))
+	originChatID := s.resolveTaskOriginChat(ctx, in)
 	id, err := s.Store.AddTask(ctx, store.Task{
 		Platform:       in.Platform,
-		ChatID:         in.ChatID,
+		ChatID:         originChatID,
 		UserID:         in.UserID,
 		Spec:           string(rawSpec),
 		Prompt:         prompt,
@@ -1104,8 +1108,64 @@ type taskTarget struct {
 	Sender   platform.Replier
 }
 
+func (s *Service) syncKnownGroupChats(ctx context.Context) {
+	if s.Store == nil {
+		return
+	}
+	for plat, groups := range s.AllowedGroups {
+		if len(groups) == 0 {
+			continue
+		}
+		ids := make([]string, 0, len(groups))
+		for id := range groups {
+			ids = append(ids, id)
+		}
+		_ = s.Store.RegisterGroupChats(ctx, plat, ids...)
+	}
+	if s.GroupBus != nil {
+		if known, err := s.GroupBus.KnownChatIDs(ctx); err == nil {
+			for plat, ids := range known {
+				_ = s.Store.RegisterGroupChats(ctx, plat, ids...)
+			}
+		}
+	}
+}
+
+func (s *Service) isKnownGroupChat(ctx context.Context, plat, chatID string) bool {
+	if chatID == "" {
+		return false
+	}
+	if store.IsPlatformGroupChatID(plat, chatID) || s.isPreAllowedGroup(plat, chatID) {
+		return true
+	}
+	return s.Store != nil && s.Store.IsGroupChat(ctx, plat, chatID)
+}
+
+func (s *Service) resolveTaskOriginChat(ctx context.Context, in platform.Inbound) string {
+	if !in.IsGroup && !s.isKnownGroupChat(ctx, in.Platform, in.ChatID) {
+		return in.ChatID
+	}
+	if in.UserID != "" {
+		if opener, ok := s.Senders[in.Platform].(platform.DMOpener); ok {
+			if dmID, err := opener.OpenDM(ctx, in.UserID); err == nil && dmID != "" {
+				s.rememberChat(in.Platform, dmID)
+				return dmID
+			}
+		} else if in.Platform == platform.Telegram && !strings.HasPrefix(in.UserID, "-") {
+			return in.UserID
+		}
+	}
+	if resolved := s.resolvePlatformChat(ctx, in.Platform, "", ""); resolved != "" {
+		return resolved
+	}
+	return in.ChatID
+}
+
 func (s *Service) rememberChat(plat, chatID string) {
-	if plat == "" || chatID == "" {
+	if plat == "" || chatID == "" || store.IsPlatformGroupChatID(plat, chatID) || s.isPreAllowedGroup(plat, chatID) {
+		return
+	}
+	if s.Store != nil && s.Store.IsGroupChat(context.Background(), plat, chatID) {
 		return
 	}
 	s.mu.Lock()
@@ -1198,16 +1258,28 @@ func (s *Service) mirrorTaskToPeers(ctx context.Context, t store.Task, skipPlatf
 }
 
 func (s *Service) resolvePlatformChat(ctx context.Context, plat, originPlat, originChatID string) string {
-	if plat == originPlat && originChatID != "" {
+	s.syncKnownGroupChats(ctx)
+	if plat == originPlat && originChatID != "" && !s.isKnownGroupChat(ctx, plat, originChatID) {
 		return originChatID
 	}
-	if cached := s.cachedChat(plat); cached != "" {
+	if cached := s.cachedChat(plat); cached != "" && !s.isKnownGroupChat(ctx, plat, cached) {
 		return cached
 	}
 	if s.Store != nil {
-		if known, err := s.Store.KnownChats(ctx, plat); err == nil && len(known) > 0 {
-			s.rememberChat(plat, known[0])
-			return known[0]
+		if known, err := s.Store.KnownChats(ctx, plat); err == nil {
+			for _, candidate := range known {
+				if s.isKnownGroupChat(ctx, plat, candidate) {
+					continue
+				}
+				if checker, ok := s.Senders[plat].(platform.DMChannelChecker); ok {
+					if isDM, dmErr := checker.IsDMChannel(ctx, candidate); dmErr == nil && !isDM {
+						_ = s.Store.RegisterGroupChats(ctx, plat, candidate)
+						continue
+					}
+				}
+				s.rememberChat(plat, candidate)
+				return candidate
+			}
 		}
 	}
 	uid := firstSortedKey(s.AllowedUsers[plat])

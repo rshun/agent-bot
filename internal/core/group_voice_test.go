@@ -378,10 +378,16 @@ func TestMultiAgentGroupChatAcrossThreeServices(t *testing.T) {
 	if strings.Contains(chatTranscript[1], "错误") {
 		t.Fatalf("Grok did not receive Antigravity's message context: %v", chatTranscript)
 	}
-	// Verify private DM channels were NOT polluted by group chat ID.
+	// Verify private DM channels and persistent private recipient tables were NOT polluted by group chat ID.
 	for _, s := range services {
 		if got := s.cachedChat(platform.Telegram); got != "" {
 			t.Fatalf("group chat ID leaked into private dmChannels cache: %q", got)
+		}
+		if known, err := s.Store.KnownChats(ctx, platform.Telegram); err != nil || len(known) != 0 {
+			t.Fatalf("group chat ID leaked into Store.KnownChats: %#v err=%v", known, err)
+		}
+		if sessions, err := s.Store.AllSessions(ctx); err != nil || len(sessions) != 0 {
+			t.Fatalf("group chat turn leaked into private /sessions list: %#v err=%v", sessions, err)
 		}
 	}
 }

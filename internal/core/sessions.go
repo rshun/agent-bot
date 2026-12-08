@@ -30,7 +30,7 @@ const sessionsUsage = `用法：
     删除指定编号的归档会话`
 
 func (s *Service) recordSessionTurn(ctx context.Context, in platform.Inbound, sessionID, model, sandboxProfile string) {
-	if s.Store == nil || sessionID == "" {
+	if s.Store == nil || sessionID == "" || in.IsGroup {
 		return
 	}
 	title := summarizeSessionTitle(in.Text)

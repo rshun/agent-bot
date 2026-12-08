@@ -138,6 +138,62 @@ func (b *Bus) Dir() string {
 	return b.dir
 }
 
+// KnownChatIDs returns all group/guild chat IDs ever recorded in group_rooms or group_peers,
+// keyed by platform name, regardless of whether a room is currently enabled or paused.
+func (b *Bus) KnownChatIDs(ctx context.Context) (map[string][]string, error) {
+	if b == nil || b.db == nil {
+		return nil, nil
+	}
+	return queryKnownGroupChatIDs(ctx, b.db)
+}
+
+// KnownRoomChatIDs reads all group/guild chat IDs recorded in an existing group.db inside dir
+// without creating directories or files when group.db does not exist yet.
+func KnownRoomChatIDs(ctx context.Context, dir string) (map[string][]string, error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if cleanDir == "" || cleanDir == "." {
+		return nil, nil
+	}
+	dbPath := filepath.Join(cleanDir, "group.db")
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return nil, nil
+	}
+	dsn := "file:" + dbPath + "?_pragma=busy_timeout(3000)&_pragma=query_only(ON)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return queryKnownGroupChatIDs(ctx, db)
+}
+
+func queryKnownGroupChatIDs(ctx context.Context, db *sql.DB) (map[string][]string, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT DISTINCT platform, chat_id FROM (
+			SELECT platform, chat_id FROM group_rooms
+			UNION
+			SELECT platform, chat_id FROM group_peers WHERE chat_id <> '*' AND chat_id <> ''
+		)
+		WHERE platform <> '' AND chat_id <> ''
+		ORDER BY platform, chat_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]string)
+	for rows.Next() {
+		var plat, chatID string
+		if err := rows.Scan(&plat, &chatID); err != nil {
+			return nil, err
+		}
+		out[plat] = append(out[plat], chatID)
+	}
+	return out, rows.Err()
+}
+
 func (b *Bus) now() time.Time {
 	if b != nil && b.Now != nil {
 		return b.Now()

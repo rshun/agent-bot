@@ -2,6 +2,9 @@ package group
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -135,5 +138,39 @@ func TestBusCommandClaimAndStop(t *testing.T) {
 	_, ok, err := bus.RenewLease(ctx, "telegram", "-1001", "grok", turn.LeaseToken, 30*time.Second)
 	if err != nil || ok {
 		t.Fatalf("expected lease to be invalidated after StopRoom, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestKnownRoomChatIDsDoesNotCreateMissingDBAndListsAllRooms(t *testing.T) {
+	ctx := context.Background()
+	missingDir := filepath.Join(t.TempDir(), "nonexistent-bus")
+	ids, err := KnownRoomChatIDs(ctx, missingDir)
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("expected nil/empty for missing group.db, got %v err=%v", ids, err)
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("KnownRoomChatIDs must not create missing directory, statErr=%v", statErr)
+	}
+
+	dir := t.TempDir()
+	bus, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bus.SetRoomEnabled(ctx, "discord", "1500000000000000002", false, ModeRoundtable, 4)
+	_ = bus.RegisterPeer(ctx, "telegram", "-100999888777", PeerInfo{AgentID: "grok", DisplayName: "Grok"})
+	_ = bus.RegisterPeer(ctx, "discord", "*", PeerInfo{AgentID: "grok", DisplayName: "Grok"})
+	bus.Close()
+
+	got, err := KnownRoomChatIDs(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"discord":  {"1500000000000000002"},
+		"telegram": {"-100999888777"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("KnownRoomChatIDs = %#v, want %#v", got, want)
 	}
 }
