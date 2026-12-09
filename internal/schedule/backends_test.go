@@ -27,6 +27,113 @@ func TestCronExprForEntryAnchorsInterval(t *testing.T) {
 	}
 }
 
+func TestCrontabDaemonTimezoneTranslation(t *testing.T) {
+	appZone := time.FixedZone("Asia/Shanghai", 8*3600)
+	daemonUTC := time.UTC
+
+	entries := []CronEntry{
+		{
+			ID:      1,
+			Spec:    `{"kind":"once","at":"2026-10-20 09:00"}`,
+			Summary: "上海九点一次性任务",
+			NextRun: time.Date(2026, 10, 20, 9, 0, 0, 0, appZone),
+		},
+		{
+			ID:      2,
+			Spec:    `{"kind":"daily","time":"09:00"}`,
+			Summary: "上海每天九点日报",
+			NextRun: time.Date(2026, 10, 20, 9, 0, 0, 0, appZone),
+		},
+		{
+			ID:      3,
+			Spec:    `{"kind":"weekly","time":"02:00","weekdays":[1]}`,
+			Summary: "上海每周一凌晨两点（UTC周日18点）",
+			NextRun: time.Date(2026, 10, 26, 2, 0, 0, 0, appZone),
+		},
+		{
+			ID:      4,
+			Spec:    `{"kind":"monthly","time":"02:00","month_days":[1]}`,
+			Summary: "上海每月1号凌晨两点（UTC上月最后一天18点）",
+			NextRun: time.Date(2026, 11, 1, 2, 0, 0, 0, appZone),
+		},
+		{
+			ID:      5,
+			Spec:    `{"kind":"cron","cron":"30 9 * * 1-5"}`,
+			Summary: "上海工作日09:30（UTC工作日01:30）",
+			NextRun: time.Date(2026, 10, 20, 9, 30, 0, 0, appZone),
+		},
+	}
+
+	var written string
+	ct := &Crontab{
+		CommandPrefix: "/usr/local/bin/agent-bot",
+		DaemonLoc:     daemonUTC,
+		Read:          func() (string, error) { return "", nil },
+		Write:         func(s string) error { written = s; return nil },
+	}
+	if err := ct.Sync(entries, appZone); err != nil {
+		t.Fatalf("Crontab.Sync across zones: %v", err)
+	}
+	for _, want := range []string{
+		"0 1 20 10 * /usr/local/bin/agent-bot run-task 1",
+		"0 1 * * * /usr/local/bin/agent-bot run-task 2",
+		"0 18 * * 0 /usr/local/bin/agent-bot run-task 3",
+		"0 18 28,29,30,31 * * /usr/local/bin/agent-bot run-task 4",
+		"30 1 * * 1,2,3,4,5 /usr/local/bin/agent-bot run-task 5",
+	} {
+		if !strings.Contains(written, want) {
+			t.Fatalf("missing translated UTC cron line %q in:\n%s", want, written)
+		}
+	}
+}
+
+func TestCrontab45MinuteIntervalRunsEvery45Minutes(t *testing.T) {
+	spec := Spec{Kind: "interval", EveryMinutes: 45}
+	// Bare CronExpr without nextRun must not emit broken "*/45 * * * *".
+	bare, err := spec.CronExpr(loc)
+	if err != nil || bare != "* * * * *" {
+		t.Fatalf("bare 45m CronExpr = %q, err=%v; want \"* * * * *\"", bare, err)
+	}
+
+	// Simulate starting from 10:45 run -> nextRun is 11:30.
+	lastRun := time.Date(2026, 10, 19, 10, 45, 0, 0, loc)
+	nextRun, ok := spec.Next(lastRun, loc)
+	if !ok || !nextRun.Equal(time.Date(2026, 10, 19, 11, 30, 0, 0, loc)) {
+		t.Fatalf("next after 10:45 = %v", nextRun)
+	}
+
+	var actualRuns []string
+	cur := lastRun
+	for len(actualRuns) < 4 {
+		expr, exprErr := CronExprForEntry(spec, nextRun, loc)
+		if exprErr != nil {
+			t.Fatal(exprErr)
+		}
+		if expr == "*/45 * * * *" {
+			t.Fatalf("must not generate */45 * * * *")
+		}
+		fireAt, ok := NextCron(expr, cur, loc)
+		if !ok {
+			t.Fatalf("no cron trigger for %q after %v", expr, cur)
+		}
+		cur = fireAt
+		if spec.MatchesRun(cur, nextRun, loc) {
+			actualRuns = append(actualRuns, cur.Format("15:04"))
+			nextRun, _ = spec.Next(cur, loc)
+		}
+	}
+	wantRuns := []string{"11:30", "12:15", "13:00", "13:45"}
+	if strings.Join(actualRuns, ",") != strings.Join(wantRuns, ",") {
+		t.Fatalf("45m interval actual runs = %v, want %v", actualRuns, wantRuns)
+	}
+
+	// Non-multiple-of-15 phase (e.g. 10:50 -> 11:35 -> 12:20) also triggers on exact minutes.
+	exprPhase, err := CronExprForEntry(spec, time.Date(2026, 10, 19, 10, 50, 0, 0, loc), loc)
+	if err != nil || exprPhase != "5-59/15 * * * *" {
+		t.Fatalf("45m phase-5 expr = %q, err=%v; want \"5-59/15 * * * *\"", exprPhase, err)
+	}
+}
+
 func TestLaunchdPlistAndSyncLifecycle(t *testing.T) {
 	agentsDir := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")

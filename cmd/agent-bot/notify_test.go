@@ -199,16 +199,66 @@ func TestIsNoReplyPushTextAndRunPushSilentSkip(t *testing.T) {
 
 type fakeDiscordDMClient struct {
 	dmChannels map[string]bool
+	verifyErrs map[string]error
+	openErr    error
 	openedFor  string
 }
 
 func (f *fakeDiscordDMClient) OpenDM(_ context.Context, userID string) (string, error) {
+	if f.openErr != nil {
+		return "", f.openErr
+	}
 	f.openedFor = userID
 	return "dm-" + userID, nil
 }
 
 func (f *fakeDiscordDMClient) IsDMChannel(_ context.Context, channelID string) (bool, error) {
+	if err := f.verifyErrs[channelID]; err != nil {
+		return false, err
+	}
 	return f.dmChannels[channelID], nil
+}
+
+func TestPickDiscordRecipientChatFailsClosedOnVerificationError(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "data"), "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Seed an older confirmed DM and a newer legacy unflagged channel whose type check times out.
+	if err := db.SetSession(ctx, platform.Discord, "1500000000000000001", "dc-confirmed-dm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSession(ctx, platform.Discord, "1588888888888888888", "dc-unverified-legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: unverified candidate times out, next candidate is confirmed DM -> picks confirmed DM and does NOT mislabel unverified channel as group.
+	bot1 := &fakeDiscordDMClient{
+		dmChannels: map[string]bool{"1500000000000000001": true},
+		verifyErrs: map[string]error{"1588888888888888888": context.DeadlineExceeded},
+	}
+	got, err := pickDiscordRecipientChat(ctx, config.Config{}, db, bot1)
+	if err != nil || got != "1500000000000000001" {
+		t.Fatalf("expected fallback to confirmed DM 1500000000000000001, got %q err=%v", got, err)
+	}
+	if db.IsGroupChat(ctx, platform.Discord, "1588888888888888888") {
+		t.Fatal("transient verification timeout must not permanently flag candidate as group chat")
+	}
+
+	// Case 2: all known candidates fail verification and no allowed user OpenDM succeeds -> returns retryable error rather than delivering to unconfirmed channel.
+	bot2 := &fakeDiscordDMClient{
+		verifyErrs: map[string]error{
+			"1588888888888888888": context.DeadlineExceeded,
+			"1500000000000000001": context.DeadlineExceeded,
+		},
+	}
+	got2, err2 := pickDiscordRecipientChat(ctx, config.Config{}, db, bot2)
+	if err2 == nil || got2 != "" {
+		t.Fatalf("expected retryable verification error instead of unconfirmed channel, got chat=%q err=%v", got2, err2)
+	}
 }
 
 func TestPushRecipientsIgnorePollutedGroupChatsAndHealStore(t *testing.T) {
