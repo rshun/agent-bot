@@ -587,6 +587,34 @@ func (s *Store) SetNextRun(ctx context.Context, id int64, next time.Time) error 
 	return err
 }
 
+// ClaimTaskRun atomically claims a due task run whose persisted row is still unpaused
+// and has next_run equal to expectedNextRun. When hasNext is true, next_run is advanced
+// to nextRun; otherwise the one-shot task row is deleted. It returns claimed = false if
+// another process already claimed, rescheduled, paused, or deleted the task.
+func (s *Store) ClaimTaskRun(ctx context.Context, id int64, expectedNextRun, nextRun time.Time, hasNext bool) (bool, error) {
+	expected := expectedNextRun.UTC().Format(runLayout)
+	var (
+		res sql.Result
+		err error
+	)
+	if hasNext {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE tasks SET next_run = ? WHERE id = ? AND paused = 0 AND next_run = ?`,
+			nextRun.UTC().Format(runLayout), id, expected,
+		)
+	} else {
+		res, err = s.db.ExecContext(ctx,
+			`DELETE FROM tasks WHERE id = ? AND paused = 0 AND next_run = ?`,
+			id, expected,
+		)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // SetTaskPaused pauses or resumes a task and updates its next run time.
 func (s *Store) SetTaskPaused(ctx context.Context, id int64, paused bool, next time.Time) error {
 	flag := 0

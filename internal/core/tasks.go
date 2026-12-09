@@ -289,7 +289,10 @@ func (s *Service) taskCreateWithProgress(ctx context.Context, in platform.Inboun
 	if summary == "" {
 		summary = parsed.Prompt
 	}
-	originChatID := s.resolveTaskOriginChat(ctx, in)
+	originChatID, dmErr := s.resolveTaskOriginChat(ctx, in)
+	if dmErr != nil {
+		return "⚠️ " + dmErr.Error(), nil, nil
+	}
 	id, err := s.Store.AddTask(ctx, store.Task{
 		Platform:       in.Platform,
 		ChatID:         originChatID,
@@ -679,13 +682,13 @@ func (s *Service) RunTaskByID(ctx context.Context, id int64) error {
 	if !spec.MatchesRun(now, t.NextRun, s.location()) {
 		return nil
 	}
-	if next, hasNext := spec.Next(now, s.location()); hasNext {
-		err = s.Store.SetNextRun(ctx, t.ID, next)
-	} else {
-		_, err = s.Store.DeleteTaskByID(ctx, t.ID)
-	}
+	next, hasNext := spec.Next(now, s.location())
+	claimed, err := s.Store.ClaimTaskRun(ctx, t.ID, t.NextRun, next, hasNext)
 	if err != nil {
 		return err
+	}
+	if !claimed {
+		return nil
 	}
 	if t.Script != "" {
 		// Script tasks report themselves on success (e.g. via `codex-bot send`); only failures are pushed.
@@ -724,14 +727,16 @@ func (s *Service) catchUp(ctx context.Context) {
 	}
 	for _, t := range tasks {
 		next, ok := taskNext(t, now, s.location())
-		if ok {
-			if err := s.Store.SetNextRun(ctx, t.ID, next); err != nil {
+		claimed, err := s.Store.ClaimTaskRun(ctx, t.ID, t.NextRun, next, ok)
+		if err != nil {
+			if ok {
 				slog.Error("reschedule missed task", "task", t.ID, "err", err)
+			} else {
+				slog.Error("delete missed task", "task", t.ID, "err", err)
 			}
 			continue
 		}
-		if _, err := s.Store.DeleteTaskByID(ctx, t.ID); err != nil {
-			slog.Error("delete missed task", "task", t.ID, "err", err)
+		if !claimed || ok {
 			continue
 		}
 		msg := taskHeader(t) + "\n\n已错过执行时间（当时 bot 没有运行），任务已删除。"
@@ -750,14 +755,14 @@ func (s *Service) runDue(ctx context.Context) {
 		return
 	}
 	for _, t := range tasks {
-		// Reschedule first so the next tick does not pick the task up again.
-		if next, ok := taskNext(t, now, s.location()); ok {
-			err = s.Store.SetNextRun(ctx, t.ID, next)
-		} else {
-			_, err = s.Store.DeleteTaskByID(ctx, t.ID)
-		}
+		// Atomically claim and reschedule first so the next tick or a concurrent runner cannot double-run it.
+		next, ok := taskNext(t, now, s.location())
+		claimed, err := s.Store.ClaimTaskRun(ctx, t.ID, t.NextRun, next, ok)
 		if err != nil {
 			slog.Error("reschedule task", "task", t.ID, "err", err)
+			continue
+		}
+		if !claimed {
 			continue
 		}
 		primary, ok := s.primaryTaskTarget(ctx, t)
@@ -933,7 +938,10 @@ func (s *Service) taskCreateCron(ctx context.Context, in platform.Inbound, cronF
 		return "", err
 	}
 	summary := fmt.Sprintf("Cron (%s)：%s", expr, summarizeSessionTitle(prompt))
-	originChatID := s.resolveTaskOriginChat(ctx, in)
+	originChatID, dmErr := s.resolveTaskOriginChat(ctx, in)
+	if dmErr != nil {
+		return "⚠️ " + dmErr.Error(), nil
+	}
 	id, err := s.Store.AddTask(ctx, store.Task{
 		Platform:       in.Platform,
 		ChatID:         originChatID,
@@ -1141,24 +1149,29 @@ func (s *Service) isKnownGroupChat(ctx context.Context, plat, chatID string) boo
 	return s.Store != nil && s.Store.IsGroupChat(ctx, plat, chatID)
 }
 
-func (s *Service) resolveTaskOriginChat(ctx context.Context, in platform.Inbound) string {
+func (s *Service) resolveTaskOriginChat(ctx context.Context, in platform.Inbound) (string, error) {
 	if !in.IsGroup && !s.isKnownGroupChat(ctx, in.Platform, in.ChatID) {
-		return in.ChatID
+		return in.ChatID, nil
 	}
-	if in.UserID != "" {
-		if opener, ok := s.Senders[in.Platform].(platform.DMOpener); ok {
-			if dmID, err := opener.OpenDM(ctx, in.UserID); err == nil && dmID != "" {
-				s.rememberChat(in.Platform, dmID)
-				return dmID
+	uid := strings.TrimSpace(in.UserID)
+	if uid == "" {
+		return "", errors.New("无法确认创建者身份，请在私聊中创建定时任务。")
+	}
+	if opener, ok := s.Senders[in.Platform].(platform.DMOpener); ok {
+		dmID, err := opener.OpenDM(ctx, uid)
+		if err != nil || strings.TrimSpace(dmID) == "" {
+			if err != nil {
+				slog.Warn("open creator dm for group task failed", "platform", in.Platform, "err", safeErr(err))
 			}
-		} else if in.Platform == platform.Telegram && !strings.HasPrefix(in.UserID, "-") {
-			return in.UserID
+			return "", errors.New("无法打开你的私聊通道，请先向机器人发送一条私聊消息或稍后重试。")
 		}
+		s.rememberChat(in.Platform, dmID)
+		return dmID, nil
 	}
-	if resolved := s.resolvePlatformChat(ctx, in.Platform, "", ""); resolved != "" {
-		return resolved
+	if in.Platform == platform.Telegram && !strings.HasPrefix(uid, "-") {
+		return uid, nil
 	}
-	return in.ChatID
+	return "", errors.New("当前平台无法自动解析你的私聊通道，请在私聊中创建定时任务。")
 }
 
 func (s *Service) rememberChat(plat, chatID string) {
@@ -1193,7 +1206,7 @@ func (s *Service) taskTargets(ctx context.Context, t store.Task) []taskTarget {
 		if sender == nil {
 			return nil
 		}
-		chatID := s.resolvePlatformChat(ctx, t.TargetPlatform, t.Platform, t.ChatID)
+		chatID := s.resolvePlatformChatForTask(ctx, t.TargetPlatform, t)
 		if chatID == "" {
 			return nil
 		}
@@ -1216,7 +1229,7 @@ func (s *Service) taskTargets(ctx context.Context, t store.Task) []taskTarget {
 		if sender == nil {
 			continue
 		}
-		chatID := s.resolvePlatformChat(ctx, plat, t.Platform, t.ChatID)
+		chatID := s.resolvePlatformChatForTask(ctx, plat, t)
 		if chatID == "" {
 			continue
 		}
@@ -1257,9 +1270,59 @@ func (s *Service) mirrorTaskToPeers(ctx context.Context, t store.Task, skipPlatf
 	}
 }
 
+func (s *Service) verifyPrivateCandidate(ctx context.Context, plat, candidate string) bool {
+	if candidate == "" || s.isKnownGroupChat(ctx, plat, candidate) {
+		return false
+	}
+	if cached := s.cachedChat(plat); cached != "" && cached == candidate {
+		return true
+	}
+	if checker, ok := s.Senders[plat].(platform.DMChannelChecker); ok {
+		isDM, dmErr := checker.IsDMChannel(ctx, candidate)
+		if dmErr != nil {
+			slog.Warn("verify dm channel failed; skipping unconfirmed candidate", "platform", plat, "err", safeErr(dmErr))
+			return false
+		}
+		if !isDM {
+			if s.Store != nil {
+				_ = s.Store.RegisterGroupChats(ctx, plat, candidate)
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) resolvePlatformChatForTask(ctx context.Context, plat string, t store.Task) string {
+	if plat == t.Platform {
+		s.syncKnownGroupChats(ctx)
+		if t.ChatID != "" && s.verifyPrivateCandidate(ctx, plat, t.ChatID) {
+			s.rememberChat(plat, t.ChatID)
+			return t.ChatID
+		}
+		if uid := strings.TrimSpace(t.UserID); uid != "" {
+			if opener, ok := s.Senders[plat].(platform.DMOpener); ok {
+				dmID, err := opener.OpenDM(ctx, uid)
+				if err != nil {
+					slog.Error("open creator dm for scheduled task", "platform", plat, "err", safeErr(err))
+					return ""
+				}
+				s.rememberChat(plat, dmID)
+				return dmID
+			}
+			if plat == platform.Telegram && !strings.HasPrefix(uid, "-") {
+				return uid
+			}
+			return ""
+		}
+	}
+	return s.resolvePlatformChat(ctx, plat, t.Platform, t.ChatID)
+}
+
 func (s *Service) resolvePlatformChat(ctx context.Context, plat, originPlat, originChatID string) string {
 	s.syncKnownGroupChats(ctx)
-	if plat == originPlat && originChatID != "" && !s.isKnownGroupChat(ctx, plat, originChatID) {
+	if plat == originPlat && originChatID != "" && s.verifyPrivateCandidate(ctx, plat, originChatID) {
+		s.rememberChat(plat, originChatID)
 		return originChatID
 	}
 	if cached := s.cachedChat(plat); cached != "" && !s.isKnownGroupChat(ctx, plat, cached) {
@@ -1268,14 +1331,8 @@ func (s *Service) resolvePlatformChat(ctx context.Context, plat, originPlat, ori
 	if s.Store != nil {
 		if known, err := s.Store.KnownChats(ctx, plat); err == nil {
 			for _, candidate := range known {
-				if s.isKnownGroupChat(ctx, plat, candidate) {
+				if !s.verifyPrivateCandidate(ctx, plat, candidate) {
 					continue
-				}
-				if checker, ok := s.Senders[plat].(platform.DMChannelChecker); ok {
-					if isDM, dmErr := checker.IsDMChannel(ctx, candidate); dmErr == nil && !isDM {
-						_ = s.Store.RegisterGroupChats(ctx, plat, candidate)
-						continue
-					}
 				}
 				s.rememberChat(plat, candidate)
 				return candidate

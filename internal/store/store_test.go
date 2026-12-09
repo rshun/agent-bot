@@ -461,6 +461,53 @@ func TestKnownChatsExcludesGroupsAndBackfillsLegacyDB(t *testing.T) {
 	}
 }
 
+func TestClaimTaskRunAtomicOnceAndRecurring(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	t0 := time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+
+	recID, err := s.AddTask(ctx, Task{
+		Platform: "telegram", ChatID: "1", UserID: "1",
+		Spec: `{"kind":"interval","every_minutes":60}`, Prompt: "p", Summary: "s", NextRun: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed1, err := s.ClaimTaskRun(ctx, recID, t0, t1, true)
+	if err != nil || !claimed1 {
+		t.Fatalf("first recurring claim got claimed=%v, err=%v", claimed1, err)
+	}
+	claimed2, err := s.ClaimTaskRun(ctx, recID, t0, t1, true)
+	if err != nil || claimed2 {
+		t.Fatalf("duplicate recurring claim with stale next_run must fail, got claimed=%v, err=%v", claimed2, err)
+	}
+	if err := s.SetTaskPaused(ctx, recID, true, t1); err != nil {
+		t.Fatal(err)
+	}
+	claimedPaused, err := s.ClaimTaskRun(ctx, recID, t1, t1.Add(time.Hour), true)
+	if err != nil || claimedPaused {
+		t.Fatalf("paused task must not be claimable, got claimed=%v, err=%v", claimedPaused, err)
+	}
+
+	onceID, err := s.AddTask(ctx, Task{
+		Platform: "telegram", ChatID: "1", UserID: "1",
+		Spec: `{"kind":"once","at":"2026-10-19 09:00"}`, Prompt: "once", Summary: "once", NextRun: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onceClaim1, err := s.ClaimTaskRun(ctx, onceID, t0, time.Time{}, false)
+	if err != nil || !onceClaim1 {
+		t.Fatalf("first one-shot claim got claimed=%v, err=%v", onceClaim1, err)
+	}
+	onceClaim2, err := s.ClaimTaskRun(ctx, onceID, t0, time.Time{}, false)
+	if err != nil || onceClaim2 {
+		t.Fatalf("second one-shot claim on deleted row must return false, got claimed=%v, err=%v", onceClaim2, err)
+	}
+}
+
 func openTest(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "data"), "gpt-5.4")

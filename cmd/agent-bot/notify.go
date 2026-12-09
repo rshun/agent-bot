@@ -465,7 +465,11 @@ func sendToPlatform(ctx context.Context, plat string, cfg config.Config, db *sto
 			}
 			chatID = resolvedChatID
 		} else if _, isUser := cfg.DiscordUsers[chatID]; isUser {
-			if dmID, dmErr := bot.OpenDM(ctx, chatID); dmErr == nil && dmID != "" {
+			dmID, dmErr := bot.OpenDM(ctx, chatID)
+			if dmErr != nil {
+				return fmt.Errorf("创建 Discord 私聊通道失败：%w", dmErr)
+			}
+			if dmID != "" {
 				chatID = dmID
 			}
 		}
@@ -552,6 +556,7 @@ func syncConfiguredGroupChats(ctx context.Context, cfg config.Config, db *store.
 }
 
 func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.Store, bot discordDMClient) (string, error) {
+	var verifyErr error
 	if db != nil {
 		if known, err := db.KnownChats(ctx, platform.Discord); err == nil {
 			for _, candidate := range known {
@@ -559,7 +564,12 @@ func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.
 					continue
 				}
 				if bot != nil {
-					if isDM, dmErr := bot.IsDMChannel(ctx, candidate); dmErr == nil && !isDM {
+					isDM, dmErr := bot.IsDMChannel(ctx, candidate)
+					if dmErr != nil {
+						verifyErr = dmErr
+						continue
+					}
+					if !isDM {
 						_ = db.RegisterGroupChats(ctx, platform.Discord, candidate)
 						continue
 					}
@@ -574,6 +584,9 @@ func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.
 			return "", fmt.Errorf("创建 Discord 私聊通道失败：%w", dmErr)
 		}
 		return dmID, nil
+	}
+	if verifyErr != nil {
+		return "", fmt.Errorf("校验 Discord 私聊频道失败（可稍后重试）：%w", verifyErr)
 	}
 	return "", nil
 }

@@ -127,9 +127,12 @@ func TestTaskLimit(t *testing.T) {
 }
 
 type fakeDiscordSender struct {
-	rec      *recorder
-	dmOpened string
-	nonDMIDs map[string]bool
+	mu         sync.Mutex
+	rec        *recorder
+	dmOpened   string
+	nonDMIDs   map[string]bool
+	verifyErrs map[string]error
+	openDMErrs map[string]error
 }
 
 func (f *fakeDiscordSender) Send(_ context.Context, chatID, text string) error {
@@ -140,11 +143,25 @@ func (f *fakeDiscordSender) Send(_ context.Context, chatID, text string) error {
 }
 
 func (f *fakeDiscordSender) OpenDM(_ context.Context, userID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openDMErrs != nil {
+		if err := f.openDMErrs[userID]; err != nil {
+			return "", err
+		}
+	}
 	f.dmOpened = "dm-" + userID
 	return f.dmOpened, nil
 }
 
 func (f *fakeDiscordSender) IsDMChannel(_ context.Context, chatID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.verifyErrs != nil {
+		if err := f.verifyErrs[chatID]; err != nil {
+			return false, err
+		}
+	}
 	if f.nonDMIDs != nil && f.nonDMIDs[chatID] {
 		return false, nil
 	}
@@ -951,5 +968,169 @@ func TestScheduledTaskIgnoresGroupChatsInColdStartAndGroupCreation(t *testing.T)
 	gotDCSent := dcRec.wait(t, 1)
 	if len(gotDCSent) != 1 || !strings.HasPrefix(gotDCSent[0], "1500000000000000001:⏰ 定时任务 #1") {
 		t.Fatalf("expected Discord delivery strictly to private DM 1500000000000000001 (skipping guild channels), got %#v", gotDCSent)
+	}
+}
+
+func TestDiscordPrivateVerificationFailClosedAndNoCachePollution(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := taskService(t, dailyNews)
+	dcRec := &recorder{}
+	dcOut := &fakeDiscordSender{
+		rec:        dcRec,
+		nonDMIDs:   map[string]bool{"dc-legacy-guild": true},
+		verifyErrs: map[string]error{"dc-legacy-guild": context.DeadlineExceeded},
+		openDMErrs: map[string]error{"dc_u1": context.DeadlineExceeded},
+	}
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Discord: {"dc_u1": {}},
+	}
+	svc.Senders = map[string]platform.Replier{platform.Discord: dcOut}
+
+	// Legacy unflagged Discord guild channel exists in bot.db.
+	if err := svc.Store.SetSession(ctx, platform.Discord, "dc-legacy-guild", "legacy-sess"); err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := svc.Store.AddTask(ctx, store.Task{
+		Platform:       platform.Discord,
+		ChatID:         "dc-legacy-guild",
+		UserID:         "dc_u1",
+		Spec:           dailyNews,
+		Prompt:         "看新闻",
+		Summary:        "每天 09:00：看新闻",
+		NextRun:        time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone),
+		TargetPlatform: platform.Discord,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// When Discord API times out on both IsDMChannel and OpenDM, delivery must fail closed (0 messages to legacy guild, no dmChannels cache pollution).
+	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, taskID); err == nil {
+		t.Fatal("expected error when no verified private channel can be resolved during Discord outage")
+	}
+	dcRec.mu.Lock()
+	sentDuringOutage := len(dcRec.msgs)
+	dcRec.mu.Unlock()
+	if sentDuringOutage != 0 {
+		t.Fatalf("must never deliver to unverified channel on verification failure, got %#v", dcRec.msgs)
+	}
+	if cached := svc.cachedChat(platform.Discord); cached != "" {
+		t.Fatalf("unverified channel must not be cached in dmChannels, got %q", cached)
+	}
+
+	// Once Discord API recovers, IsDMChannel identifies dc-legacy-guild as non-DM and OpenDM delivers strictly to dm-dc_u1.
+	dcOut.mu.Lock()
+	dcOut.verifyErrs = nil
+	dcOut.openDMErrs = nil
+	dcOut.mu.Unlock()
+	svc.Now = func() time.Time { return time.Date(2026, 10, 20, 9, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, taskID); err != nil {
+		t.Fatalf("RunTaskByID after recovery: %v", err)
+	}
+	got := dcRec.wait(t, 1)
+	if !strings.HasPrefix(got[0], "dm-dc_u1:") {
+		t.Fatalf("expected delivery to dm-dc_u1 after recovery, got %#v", got)
+	}
+	if !svc.Store.IsGroupChat(ctx, platform.Discord, "dc-legacy-guild") {
+		t.Fatal("expected dc-legacy-guild to be flagged as group chat once IsDMChannel succeeded")
+	}
+}
+
+func TestGroupTaskCreationPreservesCreatorAndErrorsWhenDMUnavailable(t *testing.T) {
+	ctx := context.Background()
+	bus, err := group.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	svc, _, _ := taskService(t, dailyNews)
+	dcRec := &recorder{}
+	dcOut := &fakeDiscordSender{
+		rec:        dcRec,
+		openDMErrs: map[string]error{"user_b": errors.New("cannot send messages to this user")},
+	}
+	svc.GroupBus = bus
+	svc.AllowedUsers[platform.Discord] = map[string]struct{}{"user_a": {}, "user_b": {}}
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Discord: {"dc_group_1": {}},
+	}
+	svc.Senders[platform.Discord] = dcOut
+
+	// user_a already has an active private DM cached and persisted in KnownChats.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "dm-user_a", UserID: "user_a", Text: "/task list", TextMessage: true,
+	}, capture{&recorder{}})
+	if err := svc.Store.SetSession(ctx, platform.Discord, "dm-user_a", "sess-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// user_b invokes `/task` inside the Discord group, but user_b's DM cannot be opened.
+	grpReply := &recorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "dc_group_1", MessageID: "m1", UserID: "user_b",
+		IsGroup: true, DirectBotCallback: true, Text: "/task cron 0 9 * * * 个人提醒", TextMessage: true,
+	}, capture{grpReply})
+
+	got := grpReply.wait(t, 1)
+	if !strings.Contains(got[0], "无法打开你的私聊通道") {
+		t.Fatalf("expected explicit creator DM error, got %q", got[0])
+	}
+	all, err := svc.Store.AllTasks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 0 {
+		t.Fatalf("task must not be misattributed to user_a's DM or group, found %#v", all)
+	}
+}
+
+func TestRunTaskByIDConcurrentAtomicClaim(t *testing.T) {
+	ctx := context.Background()
+	svc, engine, sent := taskService(t, dailyNews)
+	var execCount int64
+	var countMu sync.Mutex
+	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		countMu.Lock()
+		execCount++
+		countMu.Unlock()
+		time.Sleep(30 * time.Millisecond)
+		return engpkg.HeadlessResult{Text: "一次性任务执行成功", SessionID: opts.SessionID}, nil
+	}
+
+	runAt := time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone)
+	onceSpec := `{"kind":"once","at":"2026-10-19 09:00"}`
+	onceID := addTask(t, svc, "9", onceSpec, "09:00：只跑一次", runAt)
+	svc.Now = func() time.Time { return runAt }
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs[idx] = svc.RunTaskByID(ctx, onceID)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("runner %d returned error: %v", i, e)
+		}
+	}
+	countMu.Lock()
+	gotExec := execCount
+	countMu.Unlock()
+	if gotExec != 1 {
+		t.Fatalf("expected concurrent one-shot task to execute strictly once, got %d runs", gotExec)
+	}
+	gotMsgs := sent.wait(t, 1)
+	if len(gotMsgs) != 1 {
+		t.Fatalf("expected 1 delivered message, got %#v", gotMsgs)
 	}
 }
