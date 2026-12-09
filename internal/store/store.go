@@ -81,6 +81,24 @@ type SavedSession struct {
 	UpdatedAt time.Time
 }
 
+// BgTask represents one asynchronous background agent run persisted across restarts.
+type BgTask struct {
+	ID           int64
+	Platform     string
+	ChatID       string
+	UserID       string
+	ReplyToMsgID string
+	SessionID    string
+	Model        string
+	Sandbox      string
+	Prompt       string
+	Summary      string
+	Status       string
+	LastActivity string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
 // runLayout is fixed-width UTC so next_run compares correctly as text.
 const runLayout = "2006-01-02T15:04:05Z"
 
@@ -207,6 +225,24 @@ func (s *Store) migrate() error {
 			UNIQUE (platform, chat_id, session_id)
 		);
 		CREATE INDEX IF NOT EXISTS sessions_chat ON sessions (platform, chat_id, updated_at DESC);
+		CREATE TABLE IF NOT EXISTS bg_tasks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			reply_to_msg_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			sandbox TEXT NOT NULL DEFAULT '',
+			prompt TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			status TEXT NOT NULL,
+			last_activity TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS bg_tasks_chat ON bg_tasks (platform, chat_id, id DESC);
+		CREATE INDEX IF NOT EXISTS bg_tasks_status ON bg_tasks (status, id ASC);
 	`)
 	if err != nil {
 		return err
@@ -1170,6 +1206,116 @@ func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]T
 		t.NextRun, err = time.Parse(runLayout, next)
 		if err != nil {
 			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// AddBgTask inserts a new background task record and returns its assigned ID.
+func (s *Store) AddBgTask(ctx context.Context, t BgTask) (int64, error) {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	status := strings.TrimSpace(t.Status)
+	if status == "" {
+		status = "running"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO bg_tasks (platform, chat_id, user_id, reply_to_msg_id, session_id, model, sandbox, prompt, summary, status, last_activity, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, t.Platform, t.ChatID, t.UserID, t.ReplyToMsgID, t.SessionID, t.Model, t.Sandbox, t.Prompt, t.Summary, status, t.LastActivity, nowStr, nowStr)
+	if err != nil {
+		return 0, fmt.Errorf("save bg task: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// UpdateBgTaskSession persists the live session ID, model, and sandbox for a background task.
+func (s *Store) UpdateBgTaskSession(ctx context.Context, id int64, sessionID, model, sandbox string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bg_tasks SET session_id = ?, model = ?, sandbox = ?, updated_at = ? WHERE id = ?
+	`, strings.TrimSpace(sessionID), strings.TrimSpace(model), strings.TrimSpace(sandbox), time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+// UpdateBgTaskActivity updates the last observed tool activity for a background task.
+func (s *Store) UpdateBgTaskActivity(ctx context.Context, id int64, activity string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bg_tasks SET last_activity = ?, updated_at = ? WHERE id = ?
+	`, strings.TrimSpace(activity), time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+// UpdateBgTaskStatus updates the lifecycle status (and optional last activity summary) of a background task.
+func (s *Store) UpdateBgTaskStatus(ctx context.Context, id int64, status, activity string) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if strings.TrimSpace(activity) != "" {
+		_, err := s.db.ExecContext(ctx, `
+			UPDATE bg_tasks SET status = ?, last_activity = ?, updated_at = ? WHERE id = ?
+		`, strings.TrimSpace(status), strings.TrimSpace(activity), nowStr, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bg_tasks SET status = ?, updated_at = ? WHERE id = ?
+	`, strings.TrimSpace(status), nowStr, id)
+	return err
+}
+
+// UpdateBgTaskPromptAndStatus moves an existing background task back into a new run with an updated prompt.
+func (s *Store) UpdateBgTaskPromptAndStatus(ctx context.Context, id int64, prompt, replyToMsgID, status, activity string) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE bg_tasks SET prompt = ?, reply_to_msg_id = CASE WHEN ? != '' THEN ? ELSE reply_to_msg_id END, status = ?, last_activity = ?, updated_at = ? WHERE id = ?
+	`, prompt, replyToMsgID, replyToMsgID, strings.TrimSpace(status), strings.TrimSpace(activity), nowStr, id)
+	return err
+}
+
+// BgTaskByID loads a single background task by ID.
+func (s *Store) BgTaskByID(ctx context.Context, id int64) (BgTask, bool, error) {
+	items, err := s.queryBgTasks(ctx, `WHERE id = ?`, id)
+	if err != nil || len(items) == 0 {
+		return BgTask{}, false, err
+	}
+	return items[0], true, nil
+}
+
+// BgTasksByChat lists recent background tasks for one chat, newest first.
+func (s *Store) BgTasksByChat(ctx context.Context, platform, chatID string, limit int) ([]BgTask, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	return s.queryBgTasks(ctx, `WHERE platform = ? AND chat_id = ? ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, id DESC LIMIT ?`, platform, chatID, limit)
+}
+
+// RunningBgTasks returns all background tasks still marked as "running" (used on startup crash recovery).
+func (s *Store) RunningBgTasks(ctx context.Context) ([]BgTask, error) {
+	return s.queryBgTasks(ctx, `WHERE status = 'running' ORDER BY id ASC`)
+}
+
+func (s *Store) queryBgTasks(ctx context.Context, clause string, args ...any) ([]BgTask, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, platform, chat_id, user_id, reply_to_msg_id, session_id, model, sandbox, prompt, summary, status, last_activity, created_at, updated_at FROM bg_tasks `+clause,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BgTask
+	for rows.Next() {
+		var t BgTask
+		var createdRaw, updatedRaw string
+		if err := rows.Scan(
+			&t.ID, &t.Platform, &t.ChatID, &t.UserID, &t.ReplyToMsgID,
+			&t.SessionID, &t.Model, &t.Sandbox, &t.Prompt, &t.Summary,
+			&t.Status, &t.LastActivity, &createdRaw, &updatedRaw,
+		); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, createdRaw); parseErr == nil {
+			t.CreatedAt = ts
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, updatedRaw); parseErr == nil {
+			t.UpdatedAt = ts
 		}
 		out = append(out, t)
 	}

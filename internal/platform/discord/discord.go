@@ -81,6 +81,14 @@ func (b *Bot) registerCommands() error {
 		{Name: "help", Description: "查看说明"},
 		{Name: "status", Description: "查看运行状态与 MCP 概览"},
 		{Name: "stop", Description: "立即停止当前正在执行的任务"},
+		{Name: "continue", Description: "继续执行上一轮未完成或超时的任务"},
+		{
+			Name:        "bg",
+			Description: "后台异步运行长耗时任务（不阻塞聊天，跑完自动推送）",
+			Options: []*discordgo.ApplicationCommandOption{
+				{Type: discordgo.ApplicationCommandOptionString, Name: "args", Description: "任务指令，或 list / stop <编号> / continue <编号>", Required: false},
+			},
+		},
 		{Name: "usage", Description: "查看订阅额度与最近一轮 Token 消耗"},
 		{Name: "quota", Description: "查看账号窗口剩余额度"},
 		{Name: "reset", Description: "清空这个聊天的上下文（长期记忆保留）"},
@@ -477,7 +485,13 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 		slog.Warn("discord interaction acknowledgement failed")
 		return
 	}
-	b.handler(b.context(), in, &interactionReply{session: s, interaction: i.Interaction, ephemeral: !isGroup})
+	b.handler(b.context(), in, &interactionReply{
+		bot:         b,
+		chatID:      i.ChannelID,
+		session:     s,
+		interaction: i.Interaction,
+		ephemeral:   !isGroup,
+	})
 }
 
 func (b *Bot) context() context.Context {
@@ -544,18 +558,72 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 }
 
 // interactionReply replaces the deferred response with the first result.
-// Additional chunks are sent as follow-ups.
+// Additional chunks are sent as follow-ups. When an interaction outlives Discord's
+// 15-minute webhook token window, delivery seamlessly degrades to standard channel/DM messages.
 type interactionReply struct {
+	bot         *Bot
+	chatID      string
 	session     *discordgo.Session
 	interaction *discordgo.Interaction
 	responded   bool
 	ephemeral   bool
 }
 
-func (r *interactionReply) Send(ctx context.Context, _, text string) error {
+func (r *interactionReply) fallbackChatID(chatID string) string {
+	if c := strings.TrimSpace(chatID); c != "" {
+		return c
+	}
+	return strings.TrimSpace(r.chatID)
+}
+
+func (r *interactionReply) AsyncReplier() platform.Replier {
+	if r != nil && r.bot != nil {
+		return r.bot
+	}
+	return r
+}
+
+func isExpiredInteractionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var restErr *discordgo.RESTError
+	if errors.As(err, &restErr) {
+		if restErr.Response != nil && restErr.Response.StatusCode == http.StatusUnauthorized {
+			return true
+		}
+		if restErr.Message != nil {
+			switch restErr.Message.Code {
+			case 50027, 10015, 10062:
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "invalid webhook token") ||
+		strings.Contains(lower, "unknown webhook") ||
+		strings.Contains(lower, "unknown interaction")
+}
+
+func (r *interactionReply) FileLimit() int64 {
+	if r != nil && r.bot != nil {
+		return r.bot.FileLimit()
+	}
+	return 10 << 20
+}
+
+func (r *interactionReply) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	if r == nil || r.bot == nil {
+		return errors.New("discord bot unavailable for file delivery")
+	}
+	return r.bot.SendFile(ctx, r.fallbackChatID(chatID), replyTo, f)
+}
+
+func (r *interactionReply) Send(ctx context.Context, chatID, text string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	targetChat := r.fallbackChatID(chatID)
 	chunks := platform.Split(text, chunkLimit)
 	if !r.responded {
 		_, err := r.session.InteractionResponseEdit(r.interaction, &discordgo.WebhookEdit{
@@ -564,11 +632,14 @@ func (r *interactionReply) Send(ctx context.Context, _, text string) error {
 		}, discordgo.WithContext(ctx))
 		r.responded = err == nil
 		if err != nil {
+			if isExpiredInteractionErr(err) && r.bot != nil && targetChat != "" {
+				return r.bot.send(ctx, targetChat, text, "")
+			}
 			return err
 		}
 		chunks = chunks[1:]
 	}
-	for _, chunk := range chunks {
+	for idx, chunk := range chunks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -582,6 +653,9 @@ func (r *interactionReply) Send(ctx context.Context, _, text string) error {
 			AllowedMentions: nobody(),
 		})
 		if err != nil {
+			if isExpiredInteractionErr(err) && r.bot != nil && targetChat != "" {
+				return r.bot.send(ctx, targetChat, strings.Join(chunks[idx:], "\n"), "")
+			}
 			return err
 		}
 	}
@@ -651,15 +725,15 @@ func commandText(data discordgo.ApplicationCommandInteractionData) string {
 			}
 		}
 		return "/" + data.Name
-	case "group":
+	case "group", "bg":
 		for _, opt := range data.Options {
 			if opt.Name == "args" {
 				if args := strings.TrimSpace(opt.StringValue()); args != "" {
-					return "/group " + args
+					return "/" + data.Name + " " + args
 				}
 			}
 		}
-		return "/group"
+		return "/" + data.Name
 	case "discuss":
 		for _, opt := range data.Options {
 			if opt.Name == "topic" {

@@ -11,7 +11,7 @@ import (
 func clearEngineEnvs(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"BOT_ENGINE", "ENGINE_BIN", "ENGINE_HOME", "AUTH_PATH", "ENGINE_TIMEOUT", "ENGINE_MAX_TURNS", "BOT_MODELS",
+		"BOT_ENGINE", "ENGINE_BIN", "ENGINE_HOME", "AUTH_PATH", "ENGINE_TIMEOUT", "ENGINE_IDLE_TIMEOUT", "ENGINE_MAX_TURNS", "BOT_MODELS",
 		"GROK_BIN", "GROK_MODEL", "GROK_MODELS", "GROK_HOME", "GROK_AUTH_PATH", "GROK_TIMEOUT", "GROK_MAX_TURNS",
 		"CODEX_BIN", "CODEX_MODEL", "CODEX_MODELS", "CODEX_HOME", "CODEX_AUTH_PATH", "CODEX_TIMEOUT", "CODEX_TIMEOUT_MS", "CODEX_MAX_TURNS",
 		"AGY_BIN", "AGY_MODEL", "AGY_MODELS", "AGY_HOME", "AGY_AUTH_PATH", "AGY_TIMEOUT", "AGY_MAX_TURNS",
@@ -209,9 +209,20 @@ func TestLoadAutoUpgradeAndTaskSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AutoUpgrade || cfg.AutoUpgradeTime != "04:30" || cfg.UpgradeRepo != "rshun/agent-bot" || cfg.NPMBin != "npm" || cfg.EngineMaxTurns != -1 {
+	if cfg.AutoUpgrade || cfg.AutoUpgradeTime != "04:30" || cfg.UpgradeRepo != "rshun/agent-bot" || cfg.NPMBin != "npm" || cfg.EngineMaxTurns != -1 || cfg.EngineTimeout != 45*time.Minute || cfg.EngineIdleTimeout != 10*time.Minute {
 		t.Fatalf("unexpected defaults: %#v", cfg)
 	}
+
+	t.Setenv("ENGINE_IDLE_TIMEOUT", "0s")
+	cfgZeroIdle, err := Load()
+	if err != nil || cfgZeroIdle.EngineIdleTimeout != 0 {
+		t.Fatalf("ENGINE_IDLE_TIMEOUT=0s got %#v, err=%v", cfgZeroIdle, err)
+	}
+	t.Setenv("ENGINE_IDLE_TIMEOUT", "-1m")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for negative ENGINE_IDLE_TIMEOUT")
+	}
+	t.Setenv("ENGINE_IDLE_TIMEOUT", "")
 
 	t.Setenv("AUTO_UPGRADE", "true")
 	t.Setenv("AUTO_UPGRADE_TIME", "5:05")

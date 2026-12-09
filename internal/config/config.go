@@ -43,8 +43,9 @@ type Config struct {
 	AuthPath        string
 	BillingURL      string
 	UserURL         string
-	EngineTimeout   time.Duration
-	EngineMaxTurns  int
+	EngineTimeout     time.Duration
+	EngineIdleTimeout time.Duration
+	EngineMaxTurns    int
 	QueueLimit      int
 	WebSearch       bool
 	LinkPrefetch    bool
@@ -193,11 +194,11 @@ func Load() (Config, error) {
 		dataDir = "data"
 	}
 
-	timeout := 10 * time.Minute
+	timeout := 45 * time.Minute
 	if raw := firstNonEmptyEnv("ENGINE_TIMEOUT", "GROK_TIMEOUT", "CODEX_TIMEOUT", "AGY_TIMEOUT", "ANTIGRAVITY_TIMEOUT", "OPENCODE_TIMEOUT"); raw != "" {
 		timeout, err = time.ParseDuration(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("ENGINE_TIMEOUT: %w", err)
+		if err != nil || timeout <= 0 {
+			return Config{}, fmt.Errorf("ENGINE_TIMEOUT must be a positive duration such as 45m")
 		}
 	} else if rawMS := strings.TrimSpace(os.Getenv("CODEX_TIMEOUT_MS")); rawMS != "" {
 		ms, msErr := strconv.Atoi(rawMS)
@@ -205,6 +206,14 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("CODEX_TIMEOUT_MS must be an integer >= 1000")
 		}
 		timeout = time.Duration(ms) * time.Millisecond
+	}
+
+	idleTimeout := 10 * time.Minute
+	if raw := firstNonEmptyEnv("ENGINE_IDLE_TIMEOUT", "GROK_IDLE_TIMEOUT", "CODEX_IDLE_TIMEOUT", "AGY_IDLE_TIMEOUT", "ANTIGRAVITY_IDLE_TIMEOUT", "OPENCODE_IDLE_TIMEOUT"); raw != "" {
+		idleTimeout, err = time.ParseDuration(raw)
+		if err != nil || idleTimeout < 0 {
+			return Config{}, fmt.Errorf("ENGINE_IDLE_TIMEOUT must be a non-negative duration such as 10m (or 0 to disable)")
+		}
 	}
 
 	maxTurns := 50
@@ -464,6 +473,7 @@ func Load() (Config, error) {
 		BillingURL:          billing,
 		UserURL:             userURL,
 		EngineTimeout:       timeout,
+		EngineIdleTimeout:   idleTimeout,
 		EngineMaxTurns:      maxTurns,
 		QueueLimit:          queueLimit,
 		WebSearch:           webSearch,

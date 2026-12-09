@@ -47,18 +47,80 @@ func statusButtons() [][]platform.Button {
 		{
 			{Label: "📊 剩余额度", Command: "/usage", Style: platform.ButtonSecondary},
 			{Label: "💬 历史会话", Command: "/sessions", Style: platform.ButtonSecondary},
-			{Label: "⏰ 定时任务", Command: "/task list", Style: platform.ButtonSecondary},
+			{Label: "🧵 后台任务", Command: "/bg", Style: platform.ButtonSecondary},
 		},
 		{
+			{Label: "⏰ 定时任务", Command: "/task list", Style: platform.ButtonSecondary},
 			{Label: "🧠 长期记忆", Command: "/memory", Style: platform.ButtonSecondary},
 			{Label: "🔌 MCP 诊断", Command: "/mcp doctor", Style: platform.ButtonSecondary},
-			{Label: "🤖 切换模型", Command: "/model", Style: platform.ButtonPrimary},
 		},
 		{
+			{Label: "🤖 切换模型", Command: "/model", Style: platform.ButtonPrimary},
 			{Label: "🎙️ 语音/外教", Command: "/voice", Style: platform.ButtonSecondary},
 			{Label: "🔄 检查更新", Command: "/upgrade", Style: platform.ButtonSecondary},
 		},
 	}
+}
+
+func continueTurnButtons() [][]platform.Button {
+	return [][]platform.Button{{
+		{Label: "▶️ 继续执行", Command: "/continue", Style: platform.ButtonPrimary},
+		{Label: "🧵 转为后台继续", Command: "/bg resume", Style: platform.ButtonSecondary},
+	}}
+}
+
+func bgSubmittedButtons(id int64) [][]platform.Button {
+	return [][]platform.Button{{
+		{Label: "📋 后台任务列表", Command: "/bg list", Style: platform.ButtonSecondary},
+		{Label: fmt.Sprintf("🛑 停止 #%d", id), Command: fmt.Sprintf("/bg stop %d", id), Style: platform.ButtonDanger},
+	}}
+}
+
+func bgResultButtons(id, savedHistID int64, continuable bool) [][]platform.Button {
+	var row []platform.Button
+	if continuable && id > 0 {
+		row = append(row, platform.Button{
+			Label:   fmt.Sprintf("▶️ 后台继续 #%d", id),
+			Command: fmt.Sprintf("/bg continue %d", id),
+			Style:   platform.ButtonPrimary,
+		})
+	}
+	if savedHistID > 0 {
+		row = append(row, platform.Button{
+			Label:   "💬 切到主会话接管",
+			Command: fmt.Sprintf("/sessions %d", savedHistID),
+			Style:   platform.ButtonSecondary,
+		})
+	}
+	if len(row) == 0 {
+		return nil
+	}
+	return [][]platform.Button{row}
+}
+
+func bgListButtons(items []store.BgTask, running map[int64]bool) [][]platform.Button {
+	if len(items) == 0 {
+		return nil
+	}
+	const maxRows = 5
+	var rows [][]platform.Button
+	for _, item := range items {
+		if len(rows) >= maxRows {
+			break
+		}
+		if running[item.ID] {
+			rows = append(rows, []platform.Button{
+				{Label: fmt.Sprintf("🛑 停止 #%d", item.ID), Command: fmt.Sprintf("/bg stop %d", item.ID), Style: platform.ButtonDanger},
+			})
+			continue
+		}
+		if item.Status == "paused" || item.Status == "interrupted" || item.Status == "failed" || item.SessionID != "" {
+			rows = append(rows, []platform.Button{
+				{Label: fmt.Sprintf("▶️ 后台继续 #%d", item.ID), Command: fmt.Sprintf("/bg continue %d", item.ID), Style: platform.ButtonPrimary},
+			})
+		}
+	}
+	return rows
 }
 
 const (

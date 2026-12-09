@@ -113,6 +113,7 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	targetChat := r.fallbackChatID(chatID)
 	chunks := platform.Split(text, chunkLimit)
 	start := 0
 	if !r.responded {
@@ -126,6 +127,9 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 		_, err := r.session.InteractionResponseEdit(r.interaction, edit, discordgo.WithContext(ctx))
 		r.responded = err == nil
 		if err != nil {
+			if isExpiredInteractionErr(err) && r.bot != nil && targetChat != "" {
+				return r.bot.sendWithButtons(ctx, targetChat, text, "", rows)
+			}
 			return err
 		}
 		start = 1
@@ -147,6 +151,9 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 			params.Components = components
 		}
 		if _, err := r.session.FollowupMessageCreate(r.interaction, true, params); err != nil {
+			if isExpiredInteractionErr(err) && r.bot != nil && targetChat != "" {
+				return r.bot.sendWithButtons(ctx, targetChat, strings.Join(chunks[i:], "\n"), "", rows)
+			}
 			return err
 		}
 	}

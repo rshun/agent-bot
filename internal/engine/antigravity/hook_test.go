@@ -130,4 +130,9 @@ func TestRunPreToolHookDecisions(t *testing.T) {
 	if dec := runHookCase(t, string(schemaPol), `{"toolCall":{"name":"view_file","args":{"AbsolutePath":"/tmp/a"}}}`); dec.Decision != "deny" {
 		t.Fatalf("JSONSchemaOnly should deny all tools, got %#v", dec)
 	}
+
+	// Interactive question prompts must be denied in headless/background mode so CLI turns never hang waiting for TTY input.
+	if dec := runHookCase(t, pol, `{"toolCall":{"name":"ask_question","args":{"questions":[]}}}`); dec.Decision != "deny" {
+		t.Fatalf("ask_question must be denied in headless mode, got %#v", dec)
+	}
 }

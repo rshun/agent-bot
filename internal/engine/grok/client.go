@@ -116,6 +116,7 @@ type Client struct {
 	BillingURL   string
 	UserURL      string
 	Timeout      time.Duration
+	IdleTimeout  time.Duration
 	// MaxTurns caps agent turns per chat run; 0 means DefaultMaxTurns, < 0 means unlimited.
 	MaxTurns int
 	HTTP     *http.Client
@@ -180,10 +181,11 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
-		timeout = 10 * time.Minute
+		timeout = 45 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	wd := engine.NewActivityWatchdog(ctx, timeout, c.IdleTimeout)
+	defer wd.Stop()
+	runCtx := wd.Context()
 
 	args, cleanup, err := c.buildArgs(opts)
 	if err != nil {
@@ -191,24 +193,32 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	// The prompt file holds the user's pictures, so it goes as soon as the grok process is over.
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	cmd := exec.CommandContext(runCtx, c.bin(), args...)
 	env := envWithoutUpdate()
 	if opts.ImageGen && opts.JSONSchema == "" {
 		env = append(env, "GROK_IMAGE_GEN=1", "GROK_IMAGE_EDIT=1")
 	}
-	cmd.Env = append(env, opts.Env...)
+	cmd.Env = engine.AppendNonInteractiveEnv(append(env, opts.Env...))
 	cmd.Dir = c.Workspace
 	if opts.JSONSchema == "" {
-		return replyStream(ctx, cmd, opts)
+		return replyStreamWatched(ctx, wd, cmd, opts)
 	}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = wd.WrapWriter(&stdout)
+	cmd.Stderr = wd.WrapWriter(&stderr)
 	runErr := cmd.Run()
 	result, parseErr := ParseHeadless(stdout.String())
 	if parseErr != nil {
-		if ctx.Err() != nil {
-			return HeadlessResult{}, ctx.Err()
+		if cause := wd.Cause(); cause != engine.TimeoutNone || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return HeadlessResult{}, &RunError{
+				Message:      "Grok CLI timed out.",
+				SessionID:    opts.SessionID,
+				TimedOut:     true,
+				IdleTimedOut: cause == engine.TimeoutIdle,
+			}
+		}
+		if runCtx.Err() != nil {
+			return HeadlessResult{}, runCtx.Err()
 		}
 		return HeadlessResult{}, headlessFailure(stdout.String(), stderr.String(), parseErr, runErr)
 	}
@@ -223,8 +233,12 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 
 // replyStream runs a chat turn, reading the event stream while grok works.
 func replyStream(ctx context.Context, cmd *exec.Cmd, opts ReplyOptions) (HeadlessResult, error) {
+	return replyStreamWatched(ctx, nil, cmd, opts)
+}
+
+func replyStreamWatched(parentCtx context.Context, wd *engine.ActivityWatchdog, cmd *exec.Cmd, opts ReplyOptions) (HeadlessResult, error) {
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = wd.WrapWriter(&stderr)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return HeadlessResult{}, err
@@ -232,16 +246,54 @@ func replyStream(ctx context.Context, cmd *exec.Cmd, opts ReplyOptions) (Headles
 	if err := cmd.Start(); err != nil {
 		return HeadlessResult{}, err
 	}
+	if opts.SessionID != "" && opts.OnSession != nil {
+		opts.OnSession(opts.SessionID)
+	}
 	// Keep plain-text lines (a failing grok prints its error there) for headlessFailure.
 	var plain plainCapture
-	tee := io.TeeReader(stdout, &plain)
-	result, parseErr := ParseStream(tee, opts.OnTool)
+	tee := io.TeeReader(wd.WrapReader(stdout), &plain)
+	result, parseErr := ParseStream(tee, func(tu ToolUse) {
+		wd.Touch()
+		if opts.OnTool != nil {
+			opts.OnTool(tu)
+		}
+	})
 	// Drain what is left so grok never blocks on a full pipe before Wait.
 	_, _ = io.Copy(io.Discard, tee)
 	runErr := cmd.Wait()
+	sid := result.SessionID
+	if sid == "" {
+		sid = opts.SessionID
+	}
+	if sid != "" && opts.OnSession != nil {
+		opts.OnSession(sid)
+	}
+	if cause := wd.Cause(); cause != engine.TimeoutNone || errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+		msg := "Grok CLI timed out."
+		if cause == engine.TimeoutIdle {
+			msg = "Grok CLI idle timed out."
+		}
+		partial := strings.TrimSpace(result.Text)
+		if partial == "" {
+			var re *RunError
+			if errors.As(parseErr, &re) {
+				partial = strings.TrimSpace(re.PartialText)
+			}
+		}
+		return HeadlessResult{SessionID: sid, GeneratedImages: result.GeneratedImages}, &RunError{
+			Message:      msg,
+			SessionID:    sid,
+			PartialText:  partial,
+			TimedOut:     true,
+			IdleTimedOut: cause == engine.TimeoutIdle,
+		}
+	}
 	if parseErr != nil {
-		if ctx.Err() != nil {
-			return HeadlessResult{}, ctx.Err()
+		if wd != nil && wd.Context().Err() != nil {
+			return HeadlessResult{}, wd.Context().Err()
+		}
+		if parentCtx != nil && parentCtx.Err() != nil {
+			return HeadlessResult{}, parentCtx.Err()
 		}
 		var reported *RunError
 		if errors.As(parseErr, &reported) {

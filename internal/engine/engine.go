@@ -6,6 +6,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -293,9 +294,11 @@ type Allowance struct {
 
 // RunError represents an error reported by the underlying AI CLI.
 type RunError struct {
-	Message     string
-	SessionID   string
-	PartialText string
+	Message      string
+	SessionID    string
+	PartialText  string
+	TimedOut     bool
+	IdleTimedOut bool
 }
 
 func (e *RunError) Error() string {
@@ -339,4 +342,30 @@ func IsMaxTurns(err error) bool {
 		strings.Contains(lower, "max turns") ||
 		strings.Contains(lower, "max_turns") ||
 		strings.Contains(lower, "error_max_turns")
+}
+
+// IsTimeout reports whether err indicates an execution or idle timeout (excluding explicit user cancellation).
+func IsTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var re *RunError
+	if errors.As(err, &re) && (re.TimedOut || re.IdleTimedOut) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "deadline exceeded")
+}
+
+// IsIdleTimeout reports whether err specifically came from the CLI idle/inactivity watchdog.
+func IsIdleTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var re *RunError
+	return errors.As(err, &re) && re.IdleTimedOut
 }

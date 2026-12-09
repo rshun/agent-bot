@@ -1,6 +1,8 @@
 package discord
 
 import (
+	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
@@ -124,5 +126,33 @@ func TestCommandTextSubcommands(t *testing.T) {
 		if got := commandText(tc.data); got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}
+	}
+
+	if got := commandText(discordgo.ApplicationCommandInteractionData{Name: "continue"}); got != "/continue" {
+		t.Fatalf("continue commandText = %q", got)
+	}
+	if got := commandText(discordgo.ApplicationCommandInteractionData{
+		Name:    "bg",
+		Options: []*discordgo.ApplicationCommandInteractionDataOption{str("args", " 深度扫描整个代码库 ")},
+	}); got != "/bg 深度扫描整个代码库" {
+		t.Fatalf("bg commandText = %q", got)
+	}
+}
+
+func TestIsExpiredInteractionErr(t *testing.T) {
+	expiredCases := []error{
+		&discordgo.RESTError{Message: &discordgo.APIErrorMessage{Code: 50027, Message: "Invalid Webhook Token"}},
+		&discordgo.RESTError{Message: &discordgo.APIErrorMessage{Code: 10015, Message: "Unknown Webhook"}},
+		&discordgo.RESTError{Message: &discordgo.APIErrorMessage{Code: 10062, Message: "Unknown Interaction"}},
+		&discordgo.RESTError{Response: &http.Response{StatusCode: http.StatusUnauthorized}},
+		errors.New("HTTP 401 Unauthorized, {\"message\": \"Invalid Webhook Token\", \"code\": 50027}"),
+	}
+	for _, err := range expiredCases {
+		if !isExpiredInteractionErr(err) {
+			t.Fatalf("expected isExpiredInteractionErr(%v) == true", err)
+		}
+	}
+	if isExpiredInteractionErr(errors.New("network unreachable")) || isExpiredInteractionErr(nil) {
+		t.Fatal("unexpected true for non-expiration error")
 	}
 }

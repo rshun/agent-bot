@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -122,18 +123,27 @@ func oneLine(s string) string {
 	return s
 }
 
-// progressView drives one editable progress message and rate-limits its edits.
+// progressView drives one editable progress message, rate-limits its edits,
+// and optionally opens lazily after AutoProgressDelay or refreshes elapsed heartbeats.
 type progressView struct {
-	handle   platform.ProgressHandle
-	platform string
-	interval time.Duration
+	progress  platform.Progress
+	in        platform.Inbound
+	handle    platform.ProgressHandle
+	platform  string
+	interval  time.Duration
+	startedAt time.Time
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 
 	mu       sync.Mutex
+	closed   bool
+	baseText string
 	lastText string
 	lastEdit time.Time
 }
 
-// startProgress opens a progress message for a normal chat message.
+// startProgress opens (or schedules a delayed opening of) a progress message for a normal chat message.
 func (s *Service) startProgress(ctx context.Context, it item) *progressView {
 	if it.task != nil {
 		return nil
@@ -153,25 +163,145 @@ func (s *Service) startProgress(ctx context.Context, it item) *progressView {
 			}
 		}
 	}
-	if !s.ShowProgress && s.ProgressInterval <= 0 {
-		return nil
-	}
-	handle, err := progress.StartProgress(ctx, it.in, progressStartText)
-	if err != nil {
-		slog.Warn("progress start failed", "platform", it.in.Platform)
-		return nil
-	}
 	interval := s.ProgressInterval
 	if interval <= 0 {
 		interval = defaultProgressInterval
 	}
-	return &progressView{handle: handle, platform: it.in.Platform, interval: interval, lastText: progressStartText}
+	eager := s.ShowProgress || s.ProgressInterval > 0
+	if !eager && s.AutoProgressDelay <= 0 {
+		return nil
+	}
+
+	v := &progressView{
+		progress:  progress,
+		in:        it.in,
+		platform:  it.in.Platform,
+		interval:  interval,
+		startedAt: time.Now(),
+		stopCh:    make(chan struct{}),
+		baseText:  progressStartText,
+	}
+	if eager {
+		handle, err := progress.StartProgress(ctx, it.in, progressStartText)
+		if err != nil {
+			slog.Warn("progress start failed", "platform", it.in.Platform)
+			return nil
+		}
+		v.handle = handle
+		v.lastText = progressStartText
+	}
+	if (!eager && s.AutoProgressDelay > 0) || s.ProgressHeartbeat > 0 {
+		go v.runBackgroundLoop(ctx, s.AutoProgressDelay, s.ProgressHeartbeat)
+	}
+	return v
+}
+
+func formatElapsedCompact(d time.Duration) string {
+	secs := int(d.Round(time.Second) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	rem := secs % 60
+	if rem == 0 {
+		return fmt.Sprintf("%dm", mins)
+	}
+	return fmt.Sprintf("%dm%ds", mins, rem)
+}
+
+func (v *progressView) runBackgroundLoop(ctx context.Context, autoDelay, heartbeat time.Duration) {
+	if autoDelay > 0 {
+		timer := time.NewTimer(autoDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-v.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+			v.mu.Lock()
+			if !v.closed && v.handle == nil && v.progress != nil {
+				base := v.baseText
+				if base == "" {
+					base = progressStartText
+				}
+				initial := fmt.Sprintf("⏳ %s（已运行 %s，发 /stop 可中止）", base, formatElapsedCompact(time.Since(v.startedAt)))
+				if h, err := v.progress.StartProgress(ctx, v.in, initial); err == nil {
+					v.handle = h
+					v.lastText = initial
+					v.lastEdit = time.Now()
+				}
+			}
+			v.mu.Unlock()
+		}
+	}
+	if heartbeat <= 0 {
+		return
+	}
+	ticker := time.NewTicker(heartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-v.stopCh:
+			return
+		case <-ticker.C:
+			v.mu.Lock()
+			if v.closed || v.handle == nil {
+				v.mu.Unlock()
+				continue
+			}
+			base := v.baseText
+			if base == "" {
+				base = progressStartText
+			}
+			text := fmt.Sprintf("⏳ %s（已运行 %s，发 /stop 可中止）", base, formatElapsedCompact(time.Since(v.startedAt)))
+			if text != v.lastText {
+				v.lastEdit = time.Now()
+				if err := v.handle.Update(ctx, text); err == nil {
+					v.lastText = text
+				}
+			}
+			v.mu.Unlock()
+		}
+	}
+}
+
+func (v *progressView) stopLoop() {
+	if v == nil || v.stopCh == nil {
+		return
+	}
+	v.stopOnce.Do(func() {
+		close(v.stopCh)
+	})
+}
+
+// CloseAndStarted stops any background delay/heartbeat loop and reports whether
+// an editable progress message was actually opened on the platform.
+func (v *progressView) CloseAndStarted() bool {
+	if v == nil {
+		return false
+	}
+	v.stopLoop()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.closed = true
+	return v.handle != nil
 }
 
 // Show edits the progress message unless the text is unchanged or the last edit was too recent.
 func (v *progressView) Show(ctx context.Context, text string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.baseText = text
+	if v.closed || v.handle == nil {
+		return
+	}
 	if text == v.lastText {
 		return
 	}
@@ -188,8 +318,13 @@ func (v *progressView) Show(ctx context.Context, text string) {
 
 // Finish replaces the progress message with the final text.
 func (v *progressView) Finish(ctx context.Context, text string) error {
+	v.stopLoop()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.closed = true
+	if v.handle == nil {
+		return nil
+	}
 	ctx, cancel := detached(ctx)
 	defer cancel()
 	err := v.handle.Finish(ctx, text)
@@ -205,8 +340,13 @@ func detached(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // Delete removes the progress message.
 func (v *progressView) Delete(ctx context.Context) error {
+	v.stopLoop()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.closed = true
+	if v.handle == nil {
+		return nil
+	}
 	ctx, cancel := detached(ctx)
 	defer cancel()
 	err := v.handle.Delete(ctx)

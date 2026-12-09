@@ -215,6 +215,7 @@ func main() {
 			DefaultModel: cfg.DefaultModel,
 			ModelsList:   cfg.CandidateModels,
 			Timeout:      cfg.EngineTimeout,
+			IdleTimeout:  cfg.EngineIdleTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
 			InboxDir:     inbox,
 		}
@@ -230,6 +231,7 @@ func main() {
 			InboxDir:     inbox,
 			DenyPaths:    policy.Deny(),
 			Timeout:      cfg.EngineTimeout,
+			IdleTimeout:  cfg.EngineIdleTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
 		}
 	case "opencode":
@@ -246,6 +248,7 @@ func main() {
 			InboxDir:     inbox,
 			DenyPaths:    policy.Deny(),
 			Timeout:      cfg.EngineTimeout,
+			IdleTimeout:  cfg.EngineIdleTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
 		}
 		eng = opencodeClient
@@ -259,6 +262,7 @@ func main() {
 			BillingURL:   cfg.BillingURL,
 			UserURL:      cfg.UserURL,
 			Timeout:      cfg.EngineTimeout,
+			IdleTimeout:  cfg.EngineIdleTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
 			InboxDir:     inbox,
 		}
@@ -364,6 +368,8 @@ func main() {
 		DisableLinkPrefetch: !cfg.LinkPrefetch,
 		AllowShell:          cfg.AllowShell,
 		ShowProgress:        cfg.ShowProgress,
+		AutoProgressDelay:   15 * time.Second,
+		ProgressHeartbeat:   20 * time.Second,
 		UploadDir:           filepath.Join(dataDir, "uploads"),
 		MediaDir:            mediaDir,
 		ImageAuditor:        media.NoopImageAuditor{},
@@ -479,6 +485,7 @@ func main() {
 			return
 		case <-time.After(1500 * time.Millisecond):
 			svc.SendPendingUpgradeNotice(ctx)
+			svc.RecoverInterruptedBackgroundTasks(ctx)
 		}
 	}()
 

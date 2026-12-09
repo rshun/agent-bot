@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"bytes"
+	"context"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestPickDefaultAndReplacementModel(t *testing.T) {
@@ -79,5 +83,91 @@ func TestValidModelNameProviderSlugs(t *testing.T) {
 		if ValidModelName(name) {
 			t.Errorf("ValidModelName(%q) = true, want false", name)
 		}
+	}
+}
+
+func TestActivityWatchdogExtendsOnOutputAndFiresOnIdleOrWall(t *testing.T) {
+	// 1. Continuous activity keeps the run alive well beyond a single idleTimeout window.
+	wd := NewActivityWatchdog(context.Background(), 2*time.Second, 80*time.Millisecond)
+	defer wd.Stop()
+
+	var dst bytes.Buffer
+	w := wd.WrapWriter(&dst)
+	for i := 0; i < 5; i++ {
+		time.Sleep(30 * time.Millisecond)
+		if _, err := w.Write([]byte("chunk\n")); err != nil {
+			t.Fatal(err)
+		}
+		if wd.Context().Err() != nil {
+			t.Fatalf("watchdog cancelled active stream prematurely at iter %d (cause=%v)", i, wd.Cause())
+		}
+	}
+	// Once output stops, idle timeout triggers.
+	select {
+	case <-wd.Context().Done():
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected idle watchdog cancellation after inactivity")
+	}
+	if wd.Cause() != TimeoutIdle {
+		t.Fatalf("expected TimeoutIdle, got %v", wd.Cause())
+	}
+
+	// 2. Wall-clock timeout caps total duration even when stream stays active.
+	wdWall := NewActivityWatchdog(context.Background(), 90*time.Millisecond, 500*time.Millisecond)
+	defer wdWall.Stop()
+	doneWall := make(chan struct{})
+	go func() {
+		defer close(doneWall)
+		for {
+			select {
+			case <-wdWall.Context().Done():
+				return
+			case <-time.After(15 * time.Millisecond):
+				wdWall.Touch()
+			}
+		}
+	}()
+	select {
+	case <-doneWall:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected wall-clock watchdog cancellation")
+	}
+	if wdWall.Cause() != TimeoutWall {
+		t.Fatalf("expected TimeoutWall, got %v", wdWall.Cause())
+	}
+}
+
+func TestAppendNonInteractiveEnvAndTimeoutFormatting(t *testing.T) {
+	env := AppendNonInteractiveEnv([]string{"PATH=/usr/bin", "CI=custom"})
+	hasCustomCI := false
+	hasGitPrompt := false
+	for _, kv := range env {
+		if kv == "CI=custom" {
+			hasCustomCI = true
+		}
+		if kv == "GIT_TERMINAL_PROMPT=0" {
+			hasGitPrompt = true
+		}
+	}
+	if !hasCustomCI || !hasGitPrompt {
+		t.Fatalf("unexpected non-interactive env: %v", env)
+	}
+
+	reIdle := &RunError{
+		Message:      "Codex CLI idle timed out.",
+		SessionID:    "sess-1",
+		PartialText:  "已完成前半部分审计",
+		TimedOut:     true,
+		IdleTimedOut: true,
+	}
+	if !IsTimeout(reIdle) || !IsIdleTimeout(reIdle) {
+		t.Fatal("expected IsTimeout and IsIdleTimeout == true")
+	}
+	msg := UserFacingFor(reIdle, "codex")
+	if !strings.Contains(msg, "已完成前半部分审计") || !strings.Contains(msg, "长时间无新输出") || !strings.Contains(msg, "继续") {
+		t.Fatalf("unexpected idle timeout user message: %q", msg)
+	}
+	if bare := UserFacingFor(context.DeadlineExceeded, "grok"); bare != "处理超时。请再发一次。" {
+		t.Fatalf("bare DeadlineExceeded should keep legacy prompt, got %q", bare)
 	}
 }

@@ -330,6 +330,21 @@ func UserFacingFor(err error, engineName string) string {
 			return RedactSensitive(strings.TrimSpace(runErr.PartialText)) + "\n\n（本轮工具调用次数已达上限，当前进度已保存在会话中，直接回复「继续」即可接着往下执行。）"
 		}
 		return "本轮工具调用次数已达上限，当前进度已保存在会话中，直接回复「继续」即可接着往下执行。"
+	case IsTimeout(err):
+		var runErr *RunError
+		if errors.As(err, &runErr) {
+			note := "本轮执行时间已达上限，当前进度已保存在会话中，直接回复「继续」即可接着往下执行。"
+			if runErr.IdleTimedOut {
+				note = "执行期间长时间无新输出已自动中断，当前进度已保存在会话中，直接回复「继续」即可接着往下执行。"
+			}
+			if partial := strings.TrimSpace(runErr.PartialText); partial != "" {
+				return RedactSensitive(partial) + "\n\n（⏱️ " + note + "）"
+			}
+			if strings.TrimSpace(runErr.SessionID) != "" && (runErr.TimedOut || runErr.IdleTimedOut) {
+				return "⏱️ " + note
+			}
+		}
+		return "处理超时。请再发一次。"
 	case strings.Contains(lower, "deadline") || strings.Contains(lower, "timeout") || strings.Contains(lower, "context canceled"):
 		return "处理超时。请再发一次。"
 	default:
