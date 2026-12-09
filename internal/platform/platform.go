@@ -241,3 +241,10 @@ type Button struct {
 type ButtonReplier interface {
 	SendWithButtons(ctx context.Context, chatID, text string, rows [][]Button) error
 }
+
+// AsyncReplierProvider is optionally implemented by short-lived interaction repliers
+// (such as Discord slash-command webhooks) to provide a durable non-ephemeral replier
+// for asynchronous background task notifications.
+type AsyncReplierProvider interface {
+	AsyncReplier() Replier
+}

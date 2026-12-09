@@ -41,6 +41,7 @@ type streamBlock struct {
 }
 
 type streamState struct {
+	sessionID    string
 	lastText     string
 	imageToolIDs map[string]bool
 	genImages    []string
@@ -58,10 +59,18 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 			return result, err
 		}
 		if readErr == io.EOF {
-			return HeadlessResult{}, errors.New("grok stream ended without a result")
+			return HeadlessResult{
+				Text:            strings.TrimSpace(st.lastText),
+				SessionID:       st.sessionID,
+				GeneratedImages: append([]string(nil), st.genImages...),
+			}, errors.New("grok stream ended without a result")
 		}
 		if readErr != nil {
-			return HeadlessResult{}, fmt.Errorf("read grok stream: %w", readErr)
+			return HeadlessResult{
+				Text:            strings.TrimSpace(st.lastText),
+				SessionID:       st.sessionID,
+				GeneratedImages: append([]string(nil), st.genImages...),
+			}, fmt.Errorf("read grok stream: %w", readErr)
 		}
 	}
 }
@@ -99,6 +108,9 @@ func parseStreamLine(line string, onTool func(ToolUse), st *streamState) (result
 	var msg streamLine
 	if json.Unmarshal([]byte(line), &msg) != nil {
 		return HeadlessResult{}, false, nil
+	}
+	if st != nil && msg.SessionID != "" {
+		st.sessionID = msg.SessionID
 	}
 	switch msg.Type {
 	case "assistant":

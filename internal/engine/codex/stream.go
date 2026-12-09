@@ -19,17 +19,28 @@ type ToolUse = engine.ToolUse
 // `item.completed`, `turn.completed`, `turn.failed`, `error`) and Grok-style
 // stream-json events (`assistant`, `user`, `result`, `error`).
 func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
+	return parseStreamWithSession(r, onTool, nil)
+}
+
+func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(string)) (HeadlessResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
 	var (
-		res           HeadlessResult
-		lastAssistant string
-		agentMessages []string
-		seenItems     = make(map[string]bool)
-		seenImages    = make(map[string]bool)
-		gotFinal      bool
+		res             HeadlessResult
+		lastAssistant   string
+		agentMessages   []string
+		seenItems       = make(map[string]bool)
+		seenImages      = make(map[string]bool)
+		notifiedSession string
+		gotFinal        bool
 	)
+	notifySession := func(sid string) {
+		if sid != "" && onSession != nil && sid != notifiedSession {
+			notifiedSession = sid
+			onSession(sid)
+		}
+	}
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -43,9 +54,11 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 		ev.decodeMessage()
 		if ev.SessionID != "" {
 			res.SessionID = ev.SessionID
+			notifySession(res.SessionID)
 		}
 		if ev.ThreadID != "" {
 			res.SessionID = ev.ThreadID
+			notifySession(res.SessionID)
 		}
 
 		switch ev.Type {

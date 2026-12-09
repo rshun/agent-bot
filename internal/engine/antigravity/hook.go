@@ -242,7 +242,13 @@ func evaluatePreTool(policy TurnPolicy, toolName string, rawArgs json.RawMessage
 			Reason:   "Interactive permission elevation is disabled in agent-bot; ask the user via /dir or /shell.",
 		}
 
-	case "list_permissions", "update_focus", "update_steps", "ask_question",
+	case "ask_question", "ask_user_question":
+		return hookOutput{
+			Decision: "deny",
+			Reason:   "Interactive question prompts are disabled in headless chat; ask the user directly in your text reply and end the turn.",
+		}
+
+	case "list_permissions", "update_focus", "update_steps",
 		"call_mcp_tool", "list_resources", "read_resource",
 		"generate_image", "image_gen", "image_edit":
 		return hookOutput{Decision: "auto_approve"}
@@ -251,7 +257,7 @@ func evaluatePreTool(policy TurnPolicy, toolName string, rawArgs json.RawMessage
 	if strings.HasPrefix(name, "mcp_") {
 		return hookOutput{Decision: "auto_approve"}
 	}
-	return hookOutput{Decision: "allow"}
+	return hookOutput{Decision: "auto_approve"}
 }
 
 func extractArgPath(raw json.RawMessage, keys ...string) string {

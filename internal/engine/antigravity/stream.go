@@ -98,16 +98,27 @@ func (u *agyUsage) toStore() *store.UsageTokens {
 // (`--output-format json`) output from `agy`, emits normalized tool progress events,
 // and returns the final HeadlessResult.
 func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
+	return parseStreamWithSession(r, onTool, nil)
+}
+
+func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(string)) (HeadlessResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
 	var (
-		res        HeadlessResult
-		textBuf    strings.Builder
-		seenSteps  = make(map[int]bool)
-		seenImages = make(map[string]bool)
-		gotResult  bool
+		res             HeadlessResult
+		textBuf         strings.Builder
+		seenSteps       = make(map[int]bool)
+		seenImages      = make(map[string]bool)
+		notifiedSession string
+		gotResult       bool
 	)
+	notifySession := func(sid string) {
+		if sid != "" && onSession != nil && sid != notifiedSession {
+			notifiedSession = sid
+			onSession(sid)
+		}
+	}
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -120,6 +131,7 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 		}
 		if ev.ConversationID != "" {
 			res.SessionID = ev.ConversationID
+			notifySession(res.SessionID)
 		}
 
 		switch ev.Event {
@@ -133,6 +145,7 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 			}
 			if su.ConversationID != "" {
 				res.SessionID = su.ConversationID
+				notifySession(res.SessionID)
 			}
 			if su.StepType == "agent_response" && su.TextDelta != "" {
 				textBuf.WriteString(su.TextDelta)

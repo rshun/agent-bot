@@ -641,6 +641,7 @@ func (s *Service) waitOtherLanesIdle(ctx context.Context, excludeKey string, max
 				busy++
 			}
 		}
+		busy += s.activeBgCount()
 		return busy
 	}
 

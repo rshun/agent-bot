@@ -130,6 +130,8 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 func (b *Bot) registerCommands() error {
 	cfg := tgbotapi.NewSetMyCommands(
 		tgbotapi.BotCommand{Command: "status", Description: "查看运行状态与 MCP 概览"},
+		tgbotapi.BotCommand{Command: "bg", Description: "后台异步运行长耗时任务（跑完自动推送）"},
+		tgbotapi.BotCommand{Command: "continue", Description: "继续上一轮未完成或超时的任务"},
 		tgbotapi.BotCommand{Command: "stop", Description: "停止当前正在执行的任务"},
 		tgbotapi.BotCommand{Command: "new", Description: "归档当前会话并开启新话题"},
 		tgbotapi.BotCommand{Command: "sessions", Description: "查看或切换历史会话"},

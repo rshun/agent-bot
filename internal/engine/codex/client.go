@@ -32,6 +32,7 @@ type Client struct {
 	DefaultModel string
 	ModelsList   []string
 	Timeout      time.Duration
+	IdleTimeout  time.Duration
 	MaxTurns     int
 	HTTP         *http.Client
 	// InboxDir holds temporary inbound image and schema files passed to Codex CLI.
@@ -101,16 +102,17 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 
 	timeout := c.Timeout
 	if timeout <= 0 {
-		timeout = 10 * time.Minute
+		timeout = 45 * time.Minute
 	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	wd := engine.NewActivityWatchdog(ctx, timeout, c.IdleTimeout)
+	defer wd.Stop()
+	runCtx := wd.Context()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), args...)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}
-	cmd.Env = append(envWithoutUpdate(), opts.Env...)
+	cmd.Env = engine.AppendNonInteractiveEnv(append(envWithoutUpdate(), opts.Env...))
 	cmd.Stdin = strings.NewReader(opts.Prompt)
 
 	stdout, err := cmd.StdoutPipe()
@@ -118,37 +120,62 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 		return HeadlessResult{}, &RunError{Message: "Failed to attach to Codex CLI stdout."}
 	}
 	var stderr limitedBuffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = wd.WrapWriter(&stderr)
 
 	if err := cmd.Start(); err != nil {
 		return HeadlessResult{}, &RunError{Message: "Failed to launch Codex CLI."}
 	}
 
 	var notifiedSession string
+	notifySession := func(sid string) {
+		if sid != "" && opts.OnSession != nil && sid != notifiedSession {
+			notifiedSession = sid
+			opts.OnSession(sid)
+		}
+	}
 	onTool := opts.OnTool
-	res, streamErr := ParseStream(stdout, func(tu ToolUse) {
+	res, streamErr := parseStreamWithSession(wd.WrapReader(stdout), func(tu ToolUse) {
+		wd.Touch()
 		if onTool != nil {
 			onTool(tu)
 		}
-	})
-	if res.SessionID != "" && opts.OnSession != nil && res.SessionID != notifiedSession {
-		notifiedSession = res.SessionID
-		opts.OnSession(res.SessionID)
-	}
+	}, notifySession)
+	notifySession(res.SessionID)
 	waitErr := cmd.Wait()
 
-	if runCtx.Err() == context.DeadlineExceeded {
+	partial := strings.TrimSpace(res.Text)
+	sid := res.SessionID
+	if partial == "" || sid == "" {
+		var re *RunError
+		if errors.As(streamErr, &re) {
+			if sid == "" {
+				sid = re.SessionID
+			}
+			if partial == "" {
+				partial = strings.TrimSpace(re.PartialText)
+			}
+		}
+	}
+	notifySession(sid)
+
+	if cause := wd.Cause(); cause != engine.TimeoutNone || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		msg := "Codex CLI timed out."
+		if cause == engine.TimeoutIdle {
+			msg = "Codex CLI idle timed out."
+		}
 		return HeadlessResult{}, &RunError{
-			Message:     "Codex CLI timed out.",
-			SessionID:   res.SessionID,
-			PartialText: strings.TrimSpace(res.Text),
+			Message:      msg,
+			SessionID:    sid,
+			PartialText:  partial,
+			TimedOut:     true,
+			IdleTimedOut: cause == engine.TimeoutIdle,
 		}
 	}
 	if runCtx.Err() == context.Canceled {
 		return HeadlessResult{}, &RunError{
 			Message:     "Request stopped.",
-			SessionID:   res.SessionID,
-			PartialText: strings.TrimSpace(res.Text),
+			SessionID:   sid,
+			PartialText: partial,
 		}
 	}
 	if streamErr != nil {

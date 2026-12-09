@@ -96,16 +96,21 @@ func (e *eventErrObj) text() string {
 // ParseStream consumes NDJSON (`opencode run --format json`) from r, emits normalized
 // tool progress events, accumulates token usage across steps, and returns HeadlessResult.
 func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
+	return parseStreamWithSession(r, onTool, nil)
+}
+
+func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(string)) (HeadlessResult, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
 	var (
-		res           HeadlessResult
-		textParts     []string
-		seenPartIDs   = make(map[string]int)
-		seenToolCalls = make(map[string]bool)
-		seenImages    = make(map[string]bool)
-		toolSeq       int
+		res             HeadlessResult
+		textParts       []string
+		seenPartIDs     = make(map[string]int)
+		seenToolCalls   = make(map[string]bool)
+		seenImages      = make(map[string]bool)
+		notifiedSession string
+		toolSeq         int
 
 		hasUsage   bool
 		inTokens   int64
@@ -113,6 +118,12 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 		reasTokens int64
 		cachedRead int64
 	)
+	notifySession := func(sid string) {
+		if sid != "" && onSession != nil && sid != notifiedSession {
+			notifiedSession = sid
+			onSession(sid)
+		}
+	}
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -125,8 +136,10 @@ func ParseStream(r io.Reader, onTool func(ToolUse)) (HeadlessResult, error) {
 		}
 		if ev.SessionID != "" {
 			res.SessionID = ev.SessionID
+			notifySession(res.SessionID)
 		} else if ev.Part.SessionID != "" {
 			res.SessionID = ev.Part.SessionID
+			notifySession(res.SessionID)
 		}
 
 		switch ev.Type {

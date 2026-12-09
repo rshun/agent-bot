@@ -99,6 +99,13 @@ type Service struct {
 	ShowProgress bool
 	// ProgressInterval is the shortest gap between edits of a progress message; 0 means 3 seconds.
 	ProgressInterval time.Duration
+	// AutoProgressDelay automatically opens a progress status message when a turn exceeds this duration
+	// even if ShowProgress is false (0 disables automatic delayed progress).
+	AutoProgressDelay time.Duration
+	// ProgressHeartbeat periodically refreshes the progress message with elapsed time while a long tool runs.
+	ProgressHeartbeat time.Duration
+	// MaxBgTasksPerChat caps concurrent `/bg` background tasks per chat (defaults to 3).
+	MaxBgTasksPerChat int
 	// ImageLoadTimeout bounds downloading the pictures of one message; 0 means 3 minutes.
 	ImageLoadTimeout time.Duration
 	// Upgrader inspects, verifies, stages, and commits agent-bot binary updates.
@@ -117,6 +124,8 @@ type Service struct {
 	Now func() time.Time
 
 	mu                sync.Mutex
+	bgMu              sync.Mutex
+	bgRuns            map[int64]*activeBgRun
 	upgradeMu         sync.Mutex
 	upgrading         atomic.Bool
 	lanes             map[string]*lane
@@ -183,6 +192,9 @@ func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.
 	}
 	if oversizeFiles(in.Files) || oversizeFiles(in.Voices) {
 		s.send(ctx, out, in.ChatID, fileTooLargeText)
+		return
+	}
+	if s.tryHandleBackgroundInbound(ctx, in, out) {
 		return
 	}
 	lane := s.lane(in.Platform, in.ChatID)
@@ -341,8 +353,9 @@ func (s *Service) dispatch(it item) {
 	}
 	view := s.startProgress(ctx, it)
 	reply, quiet, files, buttons, err := s.answerWithButtons(ctx, it.in, it.out, view.onTool(ctx))
+	startedProgress := view != nil && view.CloseAndStarted()
 	if stoppedByUser() {
-		if view != nil {
+		if startedProgress {
 			_ = view.Delete(baseCtx)
 		}
 		return
@@ -359,7 +372,7 @@ func (s *Service) dispatch(it item) {
 	if strings.TrimSpace(reply) == "" {
 		if quiet {
 			// The turn only reacted: the reaction is the answer, so the progress message goes away.
-			if view != nil {
+			if startedProgress {
 				_ = view.Delete(baseCtx)
 			}
 			return
@@ -368,14 +381,14 @@ func (s *Service) dispatch(it item) {
 	}
 	if len(buttons) > 0 {
 		if br, ok := it.out.(platform.ButtonReplier); ok {
-			if view != nil {
+			if startedProgress {
 				_ = view.Delete(baseCtx)
 			}
 			s.sendWithButtons(baseCtx, br, it.out, it.in.ChatID, reply, buttons)
 			return
 		}
 	}
-	if view != nil {
+	if startedProgress {
 		// Finish falls back to new messages itself and logs its own failure; do not resend.
 		_ = view.Finish(baseCtx, reply)
 		return
@@ -459,11 +472,16 @@ func (s *Service) answerWithButtons(ctx context.Context, in platform.Inbound, ou
 	if failure != "" {
 		return failure, false, nil, nil, nil
 	}
-	text, quiet, files, err = s.chatWithExtra(ctx, in, out, images, uploaded, extraReadDirs, memNote, onTool)
+	var continuable bool
+	text, quiet, files, continuable, err = s.chatWithExtraState(ctx, in, out, images, uploaded, extraReadDirs, memNote, onTool)
 	if err == nil {
 		files = s.maybeAppendVoiceReply(ctx, in, out, text, quiet, hadInboundVoice, files)
 	}
-	return text, quiet, files, nil, err
+	var btns [][]platform.Button
+	if err == nil && continuable && !in.IsGroup {
+		btns = continueTurnButtons()
+	}
+	return text, quiet, files, btns, err
 }
 
 func (s *Service) command(ctx context.Context, in platform.Inbound, out platform.Replier, cmd, arg string, onTool func(engine.ToolUse)) (string, []actions.File, [][]platform.Button, error) {
@@ -475,6 +493,11 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 		return text, nil, btns, err
 	case "/stop", "/cancel":
 		return "当前没有正在执行的任务。", nil, nil, nil
+	case "/bg":
+		text, btns, err := s.bgCommand(ctx, in, out, arg)
+		return text, nil, btns, err
+	case "/continue":
+		return s.continueCommand(ctx, in, out, arg, onTool)
 	case "/new":
 		text, btns, err := s.newTopicCommand(ctx, in, arg)
 		return text, nil, btns, err
@@ -609,7 +632,34 @@ func (s *Service) chat(ctx context.Context, in platform.Inbound, out platform.Re
 	return s.chatWithExtra(ctx, in, out, images, uploaded, nil, memNote, onTool)
 }
 
+func (s *Service) continueCommand(ctx context.Context, in platform.Inbound, out platform.Replier, arg string, onTool func(engine.ToolUse)) (string, []actions.File, [][]platform.Button, error) {
+	if s.Store != nil {
+		if chat, err := s.Store.Chat(ctx, in.Platform, in.ChatID); err == nil && strings.TrimSpace(chat.SessionID) == "" {
+			return "当前没有可继续的会话上下文，请直接发送你的任务指令（或发 `/bg` 查看后台任务）。", nil, nil, nil
+		}
+	}
+	contIn := in
+	contIn.Text = "继续"
+	if extra := strings.TrimSpace(arg); extra != "" {
+		contIn.Text = "继续：" + extra
+	}
+	text, quiet, files, continuable, err := s.chatWithExtraState(ctx, contIn, out, nil, nil, nil, "", onTool)
+	if err == nil {
+		files = s.maybeAppendVoiceReply(ctx, contIn, out, text, quiet, false, files)
+	}
+	var btns [][]platform.Button
+	if err == nil && continuable && !in.IsGroup {
+		btns = continueTurnButtons()
+	}
+	return text, files, btns, err
+}
+
 func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, err error) {
+	reply, quiet, files, _, err = s.chatWithExtraState(ctx, in, out, images, uploaded, extraReadDirs, memNote, onTool)
+	return reply, quiet, files, err
+}
+
+func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, continuable bool, err error) {
 	var notes []string
 	if !in.IsGroup {
 		notes = s.applyGrants(ctx, in.Text)
@@ -622,7 +672,7 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 	}
 	res, err := s.chatTurnWithExtra(ctx, in, out, images, uploaded, extraReadDirs, onTool, !in.IsGroup)
 	if err != nil {
-		return "", false, nil, err
+		return "", false, nil, false, err
 	}
 	// The single place that decides whether the turn produced anything to show. It runs
 	// before notes and the reminder are added around the reply, so they cannot hide an empty answer.
@@ -638,7 +688,7 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 		if mentionsPath(in.Text) && s.needsReset(ctx, in) {
 			notes = append(notes, resetReminder)
 		}
-		return strings.Join(notes, "\n"), true, res.files, nil
+		return strings.Join(notes, "\n"), true, res.files, res.continuable, nil
 	}
 	reply = res.text
 	if empty {
@@ -660,7 +710,7 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 	if mentionsPath(in.Text) && s.needsReset(ctx, in) {
 		reply += "\n\n" + resetReminder
 	}
-	return reply, false, res.files, nil
+	return reply, false, res.files, res.continuable, nil
 }
 
 // needsReset is kept as false now that existing sessions also receive file tools directly.
@@ -673,12 +723,13 @@ const rebuiltNotice = "之前的上下文已经失效，这是新的一段对话
 
 // chatResult is the outcome of one chat turn.
 type chatResult struct {
-	text       string
-	reacted    bool           // Codex put a reaction on the user's message
-	files      []actions.File // files Codex asked to send, in call order
-	rebuilt    bool           // the answer came from a new session after the old one went missing
-	healedFrom string         // previous unavailable/deprecated model before auto-healing
-	healedTo   string         // replacement model persisted by auto-healing
+	text        string
+	reacted     bool           // Codex put a reaction on the user's message
+	files       []actions.File // files Codex asked to send, in call order
+	rebuilt     bool           // the answer came from a new session after the old one went missing
+	continuable bool           // the turn paused on max-turns or timeout with its session preserved
+	healedFrom  string         // previous unavailable/deprecated model before auto-healing
+	healedTo    string         // replacement model persisted by auto-healing
 }
 
 func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, onTool func(engine.ToolUse)) (chatResult, error) {
@@ -797,14 +848,16 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		return attachHeal(res), nil
 	}
 	if err != nil {
-		if engine.IsMaxTurns(err) {
+		if isContinuableStop(err) {
+			saveCtx := context.WithoutCancel(ctx)
 			if normalizedSandbox != chat.Sandbox {
-				_ = s.Store.StartSession(ctx, in.Platform, in.ChatID, res.sessionID, normalizedSandbox)
+				_ = s.Store.StartSession(saveCtx, in.Platform, in.ChatID, res.sessionID, normalizedSandbox)
 			} else {
-				_ = s.Store.SetSession(ctx, in.Platform, in.ChatID, res.sessionID)
+				_ = s.Store.SetSession(saveCtx, in.Platform, in.ChatID, res.sessionID)
 			}
-			s.recordSessionTurn(ctx, in, res.sessionID, chat.Model, opts.Sandbox)
+			s.recordSessionTurn(saveCtx, in, res.sessionID, chat.Model, opts.Sandbox)
 			res.text = engine.UserFacingFor(err, s.engineName())
+			res.continuable = true
 			return attachHeal(res.chatResult), nil
 		}
 		return chatResult{}, err
@@ -829,6 +882,18 @@ func (s *Service) startSession(ctx context.Context, in platform.Inbound, out pla
 	opts.SessionID = sessionID
 	opts.NewSession = true
 	profile := s.newSessionOptions(ctx, &opts)
+	saveCtx := context.WithoutCancel(ctx)
+	origOnSession := opts.OnSession
+	opts.OnSession = func(liveID string) {
+		liveID = strings.TrimSpace(liveID)
+		if liveID != "" && s.Store != nil {
+			_ = s.Store.StartSession(saveCtx, in.Platform, in.ChatID, liveID, profile)
+			s.recordSessionTurn(saveCtx, in, liveID, opts.Model, profile)
+		}
+		if origOnSession != nil {
+			origOnSession(liveID)
+		}
+	}
 	res, err := s.reply(ctx, in, out, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 		opts.Sandbox = ""
@@ -836,10 +901,11 @@ func (s *Service) startSession(ctx context.Context, in platform.Inbound, out pla
 		res, err = s.reply(ctx, in, out, opts)
 	}
 	if err != nil {
-		if engine.IsMaxTurns(err) {
-			_ = s.Store.StartSession(ctx, in.Platform, in.ChatID, res.sessionID, profile)
-			s.recordSessionTurn(ctx, in, res.sessionID, opts.Model, profile)
+		if isContinuableStop(err) {
+			_ = s.Store.StartSession(saveCtx, in.Platform, in.ChatID, res.sessionID, profile)
+			s.recordSessionTurn(saveCtx, in, res.sessionID, opts.Model, profile)
 			res.text = engine.UserFacingFor(err, s.engineName())
+			res.continuable = true
 			return res.chatResult, nil
 		}
 		return chatResult{}, err
@@ -865,8 +931,29 @@ func (s *Service) reply(ctx context.Context, in platform.Inbound, out platform.R
 	defer end()
 	var unsafeMedia atomic.Bool
 	opts.OnTool = wrapToolSafetyMonitor(opts.OnTool, opts.ImageGen, &unsafeMedia)
+	var liveSession atomic.Value
+	prevOnSession := opts.OnSession
+	opts.OnSession = func(sid string) {
+		if trimmed := strings.TrimSpace(sid); trimmed != "" {
+			liveSession.Store(trimmed)
+		}
+		if prevOnSession != nil {
+			prevOnSession(sid)
+		}
+	}
 	result, err := s.Engine.Reply(ctx, withTurn(opts, turn, env))
-	sessionID := result.SessionID
+	sessionID := strings.TrimSpace(result.SessionID)
+	if sessionID == "" {
+		var re *engine.RunError
+		if errors.As(err, &re) && strings.TrimSpace(re.SessionID) != "" {
+			sessionID = strings.TrimSpace(re.SessionID)
+		}
+	}
+	if sessionID == "" {
+		if live, _ := liveSession.Load().(string); strings.TrimSpace(live) != "" {
+			sessionID = strings.TrimSpace(live)
+		}
+	}
 	if sessionID == "" {
 		sessionID = opts.SessionID
 	}
@@ -982,6 +1069,10 @@ func helpText(version string) string {
     在 TG 群组或 Discord 频道中开启/管理多 Agent 互聊与轮数上限（配合 /discuss 发起圆桌讨论）
 /stop
     立即中断当前正在执行的对话或群组讨论
+/continue [补充说明]
+    继续执行上一轮因耗时或工具轮数上限暂停的会话
+/bg [任务指令 | list | stop <编号> | continue <编号> | resume]
+    后台异步运行长耗时 Agent 任务（不阻塞当前聊天，跑完自动推送，支持引用回复继续交互）
 /new [备注]
     归档当前会话并开启新话题（长期记忆继续保留）
 /sessions
