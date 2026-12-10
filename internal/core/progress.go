@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,50 +14,44 @@ import (
 
 const (
 	progressStartText = "处理中…"
-	// progressDetailMax bounds the tool detail shown in the progress message.
-	progressDetailMax = 80
 	// defaultProgressInterval keeps edits well under the platforms' rate limits.
 	defaultProgressInterval = 3 * time.Second
 	// progressCloseTimeout bounds the final edit or delete, which must outlive a cancelled turn.
 	progressCloseTimeout = 10 * time.Second
 )
 
-// progressKeys are the tool input fields that carry something worth showing, in priority order.
-var progressKeys = []string{"command", "CommandLine", "query", "prompt", "Prompt", "text", "url", "Url", "target_file", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchDirectory", "SearchPath", "filePath", "path", "target_directory", "file_path", "tool_name", "ToolName"}
-
-// progressText turns a tool call into one short status line.
+// progressText turns a tool call into a generic high-level status label without exposing
+// concrete commands, search queries, file paths, URLs, or internal tool/MCP names.
 func progressText(t engine.ToolUse) string {
-	var label string
 	switch t.Name {
 	case "web_search", "search_web", "websearch":
-		label = "正在搜索"
+		return "正在搜索"
 	case "web_fetch", "read_url_content", "webfetch":
-		label = "正在打开网页"
+		return "正在打开网页"
 	case "image_gen", "generate_image":
-		label = "正在生成图片"
+		return "正在生成图片"
 	case "image_edit":
-		label = "正在修改图片"
+		return "正在修改图片"
 	case "read_file", "list_dir", "grep", "Read", "Glob", "Grep", "view_file", "find_by_name", "grep_search", "read", "glob":
-		label = "正在读取"
+		return "正在读取"
 	case "write", "search_replace", "Write", "Edit", "write_to_file", "replace_file_content", "multi_replace_file_content", "write_file", "edit_file", "edit", "patch":
-		label = "正在写入"
+		return "正在写入"
 	case "run_terminal_cmd", "run_terminal_command", "Bash", "run_command", "bash", "shell":
-		label = "正在执行命令"
+		return "正在执行命令"
 	case "mcp__agentbot__pronounce", "agentbot__pronounce", "mcp__codexbot__pronounce", "codexbot__pronounce", "grokbot__pronounce":
-		return withDetail("正在合成标准读音", toolDetail(t.Input))
+		return "正在合成标准读音"
 	case "mcp__agentbot__send_web_image", "agentbot__send_web_image", "mcp__codexbot__send_web_image", "codexbot__send_web_image", "grokbot__send_web_image":
 		return "正在下载并校验图片"
 	case "use_tool":
 		if special := mcpProgressText(t.Input); special != "" {
 			return special
 		}
-		label = "正在调用工具"
+		return "正在调用工具"
 	case "search_tool":
 		return "正在查找工具"
 	default:
-		return withDetail("正在处理", oneLine(t.Name))
+		return "正在处理"
 	}
-	return withDetail(label, toolDetail(t.Input))
 }
 
 func mcpProgressText(input json.RawMessage) string {
@@ -66,61 +59,18 @@ func mcpProgressText(input json.RawMessage) string {
 		return ""
 	}
 	var call struct {
-		ToolName  string          `json:"tool_name"`
-		ToolInput json.RawMessage `json:"tool_input"`
+		ToolName string `json:"tool_name"`
 	}
 	if json.Unmarshal(input, &call) != nil {
 		return ""
 	}
 	switch call.ToolName {
 	case "agentbot__pronounce", "codexbot__pronounce", "grokbot__pronounce":
-		return withDetail("正在合成标准读音", toolDetail(call.ToolInput))
+		return "正在合成标准读音"
 	case "agentbot__send_web_image", "codexbot__send_web_image", "grokbot__send_web_image":
 		return "正在下载并校验图片"
 	}
 	return ""
-}
-
-func withDetail(label, detail string) string {
-	if detail == "" {
-		return label
-	}
-	return label + "：" + detail
-}
-
-// toolDetail returns the first usable string field of a tool input, on one line and cut short.
-func toolDetail(input json.RawMessage) string {
-	if len(input) == 0 {
-		return ""
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(input, &fields); err != nil {
-		return ""
-	}
-	for _, key := range progressKeys {
-		raw, ok := fields[key]
-		if !ok {
-			continue
-		}
-		var value string
-		if err := json.Unmarshal(raw, &value); err != nil {
-			continue
-		}
-		if value = oneLine(value); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-// oneLine collapses all whitespace runs to single spaces and cuts the result to progressDetailMax characters.
-func oneLine(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	runes := []rune(s)
-	if len(runes) > progressDetailMax {
-		return string(runes[:progressDetailMax])
-	}
-	return s
 }
 
 // progressView drives one editable progress message, rate-limits its edits,

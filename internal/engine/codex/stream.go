@@ -29,12 +29,27 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 	var (
 		res             HeadlessResult
 		lastAssistant   string
+		postToolText    string
 		agentMessages   []string
 		seenItems       = make(map[string]bool)
+		seenResetItems  = make(map[string]bool)
 		seenImages      = make(map[string]bool)
 		notifiedSession string
 		gotFinal        bool
 	)
+	markWorkTool := func(id string, tu ToolUse) {
+		if engine.IsBotActionToolCall(tu) {
+			return
+		}
+		if id != "" {
+			if seenResetItems[id] {
+				return
+			}
+			seenResetItems[id] = true
+		}
+		agentMessages = nil
+		postToolText = ""
+	}
 	notifySession := func(sid string) {
 		if sid != "" && onSession != nil && sid != notifiedSession {
 			notifiedSession = sid
@@ -74,41 +89,75 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			item := ev.Item
 			switch item.Type {
 			case "command_execution":
+				inp, _ := json.Marshal(map[string]string{"command": item.Command})
+				tu := ToolUse{Name: "Bash", Input: inp}
+				if item.ID != "" || ev.Type == "item.started" {
+					markWorkTool(item.ID, tu)
+				}
 				if onTool != nil && item.ID != "" && !seenItems[item.ID] {
 					seenItems[item.ID] = true
-					inp, _ := json.Marshal(map[string]string{"command": item.Command})
-					onTool(ToolUse{Name: "Bash", Input: inp})
+					onTool(tu)
 				} else if onTool != nil && item.ID == "" && ev.Type == "item.started" {
-					inp, _ := json.Marshal(map[string]string{"command": item.Command})
-					onTool(ToolUse{Name: "Bash", Input: inp})
+					onTool(tu)
 				}
 			case "mcp_tool_call":
+				name := item.Tool
+				if item.Server != "" && item.Tool != "" && !strings.Contains(item.Tool, "__") {
+					name = "mcp__" + item.Server + "__" + item.Tool
+				}
+				inp := item.Arguments
+				if len(inp) == 0 {
+					inp = json.RawMessage(`{}`)
+				}
+				tu := ToolUse{Name: name, Input: inp}
+				if item.ID != "" || ev.Type == "item.started" {
+					markWorkTool(item.ID, tu)
+				}
 				if onTool != nil && (item.ID == "" || !seenItems[item.ID]) {
 					if item.ID != "" {
 						seenItems[item.ID] = true
 					}
-					name := item.Tool
-					if item.Server != "" && item.Tool != "" && !strings.Contains(item.Tool, "__") {
-						name = "mcp__" + item.Server + "__" + item.Tool
-					}
-					inp := item.Arguments
-					if len(inp) == 0 {
-						inp = json.RawMessage(`{}`)
-					}
-					onTool(ToolUse{Name: name, Input: inp})
+					onTool(tu)
 				}
 			case "web_search", "web_search_call":
+				inp, _ := json.Marshal(map[string]string{"query": item.Query})
+				tu := ToolUse{Name: "web_search", Input: inp}
+				if item.ID != "" || ev.Type == "item.started" {
+					markWorkTool(item.ID, tu)
+				}
 				if onTool != nil && (item.ID == "" || !seenItems[item.ID]) {
 					if item.ID != "" {
 						seenItems[item.ID] = true
 					}
-					inp, _ := json.Marshal(map[string]string{"query": item.Query})
-					onTool(ToolUse{Name: "web_search", Input: inp})
+					onTool(tu)
+				}
+			case "file_change":
+				tu := ToolUse{Name: "Edit", Input: json.RawMessage(`{}`)}
+				if item.ID != "" || ev.Type == "item.started" {
+					markWorkTool(item.ID, tu)
+				}
+				if onTool != nil && (item.ID == "" || !seenItems[item.ID]) {
+					if item.ID != "" {
+						seenItems[item.ID] = true
+					}
+					onTool(tu)
 				}
 			case "agent_message":
-				if ev.Type == "item.completed" && strings.TrimSpace(item.Text) != "" {
-					agentMessages = append(agentMessages, strings.TrimSpace(item.Text))
-					lastAssistant = strings.TrimSpace(item.Text)
+				if ev.Type == "item.completed" {
+					txt := strings.TrimSpace(item.Text)
+					if txt != "" {
+						lastAssistant = txt
+						if !strings.EqualFold(strings.TrimSpace(item.Phase), "commentary") {
+							agentMessages = append(agentMessages, txt)
+							postToolText = txt
+						}
+					}
+				}
+			case "reasoning", "user_message":
+				// Ignore internal reasoning summaries and echoed user messages.
+			default:
+				if item.ID != "" || ev.Type == "item.started" {
+					markWorkTool(item.ID, ToolUse{Name: item.Type})
 				}
 			}
 
@@ -140,11 +189,18 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 				continue
 			}
 			var textParts []string
+			hasWorkTool := false
 			for _, c := range ev.MessageBody.Content {
 				switch c.Type {
-				case "tool_use":
-					if onTool != nil && c.Name != "" {
-						onTool(ToolUse{Name: c.Name, Input: c.Input})
+				case "tool_use", "server_tool_use":
+					if c.Name != "" {
+						tu := ToolUse{Name: c.Name, Input: c.Input}
+						if !engine.IsBotActionToolCall(tu) {
+							hasWorkTool = true
+						}
+						if onTool != nil {
+							onTool(tu)
+						}
 					}
 				case "text":
 					if c.Text != "" {
@@ -153,7 +209,14 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 				}
 			}
 			if len(textParts) > 0 {
-				lastAssistant = strings.Join(textParts, "")
+				joined := strings.Join(textParts, "")
+				lastAssistant = joined
+				if !hasWorkTool {
+					postToolText = joined
+				}
+			}
+			if hasWorkTool {
+				postToolText = ""
 			}
 
 		case "user":
@@ -211,8 +274,8 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			PartialText: strings.TrimSpace(lastAssistant),
 		}
 	}
-	if !gotFinal && lastAssistant != "" {
-		res.Text = lastAssistant
+	if !gotFinal && postToolText != "" {
+		res.Text = postToolText
 	}
 	return res, nil
 }
@@ -256,6 +319,7 @@ func isTransientStreamNotice(msg string) bool {
 type codexItem struct {
 	ID        string          `json:"id"`
 	Type      string          `json:"type"`
+	Phase     string          `json:"phase"`
 	Text      string          `json:"text"`
 	Command   string          `json:"command"`
 	Server    string          `json:"server"`

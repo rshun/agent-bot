@@ -23,40 +23,38 @@ func toolUse(name, input string) engpkg.ToolUse {
 func TestProgressTextOneLine(t *testing.T) {
 	long := toolUse("web_search", `{"query":"a\nb`+strings.Repeat("字", 200)+`"}`)
 	got := progressText(long)
-	if !strings.HasPrefix(got, "正在搜索：") || strings.ContainsAny(got, "\r\n") {
+	if got != "正在搜索" || strings.Contains(got, "：") || strings.ContainsAny(got, "\r\n") {
 		t.Fatalf("%q", got)
-	}
-	if n := len([]rune(got)); n > len([]rune("正在搜索："))+80 {
-		t.Fatalf("too long: %d", n)
 	}
 
 	cases := []struct {
 		tu   engpkg.ToolUse
 		want string
 	}{
-		{toolUse("web_search", `{"query":"go news"}`), "正在搜索：go news"},
-		{toolUse("web_fetch", `{"url":"https://example.com/a"}`), "正在打开网页：https://example.com/a"},
-		{toolUse("read_file", `{"target_file":"/tmp/a.txt"}`), "正在读取：/tmp/a.txt"},
-		{toolUse("list_dir", `{"target_directory":"/tmp"}`), "正在读取：/tmp"},
-		{toolUse("grep", `{"pattern":"x","path":"/src"}`), "正在读取：/src"},
-		{toolUse("write", `{"file_path":"/tmp/b.txt","contents":"x"}`), "正在写入：/tmp/b.txt"},
-		{toolUse("search_replace", `{"file_path":"/tmp/c.txt"}`), "正在写入：/tmp/c.txt"},
-		{toolUse("image_gen", `{"prompt":"cyberpunk city","aspect_ratio":"2:3"}`), "正在生成图片：cyberpunk city"},
-		{toolUse("generate_image", `{"Prompt":"sunrise over ocean"}`), "正在生成图片：sunrise over ocean"},
-		{toolUse("run_command", `{"CommandLine":"go test ./..."}`), "正在执行命令：go test ./..."},
-		{toolUse("view_file", `{"AbsolutePath":"/tmp/readme.md"}`), "正在读取：/tmp/readme.md"},
-		{toolUse("write_to_file", `{"TargetFile":"/tmp/out.txt"}`), "正在写入：/tmp/out.txt"},
-		{toolUse("search_web", `{"query":"antigravity cli"}`), "正在搜索：antigravity cli"},
-		{toolUse("bash", `{"command":"opencode --version"}`), "正在执行命令：opencode --version"},
-		{toolUse("edit", `{"filePath":"/srv/app/main.go"}`), "正在写入：/srv/app/main.go"},
-		{toolUse("webfetch", `{"url":"https://opencode.ai/docs"}`), "正在打开网页：https://opencode.ai/docs"},
-		{toolUse("image_edit", `{"prompt":"make it night"}`), "正在修改图片：make it night"},
-		{toolUse("use_tool", `{"tool_name":"codexbot__pronounce","tool_input":{"text":"entrepreneur"}}`), "正在合成标准读音：entrepreneur"},
+		{toolUse("web_search", `{"query":"go news"}`), "正在搜索"},
+		{toolUse("web_fetch", `{"url":"https://example.com/a"}`), "正在打开网页"},
+		{toolUse("read_file", `{"target_file":"/tmp/a.txt"}`), "正在读取"},
+		{toolUse("list_dir", `{"target_directory":"/tmp"}`), "正在读取"},
+		{toolUse("grep", `{"pattern":"x","path":"/src"}`), "正在读取"},
+		{toolUse("write", `{"file_path":"/tmp/b.txt","contents":"x"}`), "正在写入"},
+		{toolUse("search_replace", `{"file_path":"/tmp/c.txt"}`), "正在写入"},
+		{toolUse("image_gen", `{"prompt":"cyberpunk city","aspect_ratio":"2:3"}`), "正在生成图片"},
+		{toolUse("generate_image", `{"Prompt":"sunrise over ocean"}`), "正在生成图片"},
+		{toolUse("run_command", `{"CommandLine":"go test ./..."}`), "正在执行命令"},
+		{toolUse("view_file", `{"AbsolutePath":"/tmp/readme.md"}`), "正在读取"},
+		{toolUse("write_to_file", `{"TargetFile":"/tmp/out.txt"}`), "正在写入"},
+		{toolUse("search_web", `{"query":"antigravity cli"}`), "正在搜索"},
+		{toolUse("bash", `{"command":"opencode --version"}`), "正在执行命令"},
+		{toolUse("edit", `{"filePath":"/srv/app/main.go"}`), "正在写入"},
+		{toolUse("webfetch", `{"url":"https://opencode.ai/docs"}`), "正在打开网页"},
+		{toolUse("image_edit", `{"prompt":"make it night"}`), "正在修改图片"},
+		{toolUse("use_tool", `{"tool_name":"codexbot__pronounce","tool_input":{"text":"entrepreneur"}}`), "正在合成标准读音"},
 		{toolUse("use_tool", `{"tool_name":"codexbot__send_web_image","tool_input":{"url":"https://example.com/a.jpg"}}`), "正在下载并校验图片"},
-		{toolUse("use_tool", `{"tool_name":"mcp_x"}`), "正在调用工具：mcp_x"},
+		{toolUse("use_tool", `{"tool_name":"mcp_x"}`), "正在调用工具"},
 		{toolUse("search_tool", `{"query":"calendar"}`), "正在查找工具"},
-		{toolUse("mystery", `{"query":"x"}`), "正在处理：mystery"},
-		// A missing or unusable input degrades to the label.
+		{toolUse("rag-mcp__search_knowledge", `{"query":"internal architecture"}`), "正在处理"},
+		{toolUse("mystery", `{"query":"x"}`), "正在处理"},
+		// A missing or unusable input also renders the same generic label.
 		{toolUse("web_search", `{}`), "正在搜索"},
 		{toolUse("web_fetch", ``), "正在打开网页"},
 		{toolUse("read_file", `{"path":42}`), "正在读取"},
@@ -200,7 +198,7 @@ func TestChatUsesProgressMessage(t *testing.T) {
 	got := ev.waitFor(t, 4)
 	time.Sleep(50 * time.Millisecond)
 	got = ev.snapshot()
-	want := []string{"receipt", "start:处理中…", "update:正在搜索：go news", "finish:pong"}
+	want := []string{"receipt", "start:处理中…", "update:正在搜索", "finish:pong"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("got %#v, want %#v", got, want)
 	}
@@ -221,7 +219,7 @@ func TestChatPassesOnToolOnResumedSession(t *testing.T) {
 	ev := &progressEvents{}
 	handleHello(svc, fakeProgressOut{ev: ev}, "hello")
 	got := ev.waitFor(t, 4)
-	if got[2] != "update:正在打开网页：https://example.com" || got[3] != "finish:pong" {
+	if got[2] != "update:正在打开网页" || got[3] != "finish:pong" {
 		t.Fatalf("%#v", got)
 	}
 }

@@ -339,6 +339,9 @@ func extForMIME(mime string) string {
 
 func systemPromptFor(opts ReplyOptions) string {
 	var parts []string
+	if opts.JSONSchema == "" {
+		parts = append(parts, "Do not show or narrate internal retrieval steps, tool or MCP names, search queries, internal file paths, or shell commands you executed, and do not paste raw command or tool outputs unless the user explicitly asks for those details; give the final answer or conclusion directly.")
+	}
 	if opts.ScheduledTask {
 		parts = append(parts, "You are executing an automated scheduled task. If the task checks a condition, schedule, file, or threshold (for example, checking whether a file exists, whether today is a trading day, or whether new records/anomalies exist) and everything is normal with no output or result needed, reply with exactly [[NO_REPLY]] and do not send any files or images. When the task produces content/results or encounters an error/anomaly to report, reply normally.")
 	}

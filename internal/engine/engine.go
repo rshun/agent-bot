@@ -25,6 +25,43 @@ func IsReservedMCPName(name string) bool {
 		strings.EqualFold(n, "codexbot")
 }
 
+// IsBotActionTool reports whether toolName belongs to the internal bot-managed chat action MCP
+// channel (such as react, send_file, pronounce, send_web_image, or propose_actions).
+func IsBotActionTool(toolName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	for _, prefix := range []string{
+		"agentbot__", "mcp__agentbot__", "agentbot_", "mcp_agentbot_",
+		"codexbot__", "mcp__codexbot__", "codexbot_", "mcp_codexbot_",
+		"grokbot__", "mcp__grokbot__", "grokbot_", "mcp_grokbot_",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBotActionToolCall reports whether tu invokes an internal bot-managed chat action tool,
+// handling both direct tool names and wrapper calls (use_tool / call_mcp_tool).
+func IsBotActionToolCall(tu ToolUse) bool {
+	if IsBotActionTool(tu.Name) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(tu.Name))
+	if (lower == "use_tool" || lower == "call_mcp_tool") && len(tu.Input) > 0 {
+		var wrapper struct {
+			ToolName   string `json:"tool_name"`
+			ServerName string `json:"ServerName"`
+		}
+		if json.Unmarshal(tu.Input, &wrapper) == nil {
+			if IsBotActionTool(wrapper.ToolName) || IsReservedMCPName(wrapper.ServerName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Engine is the core AI subscription CLI surface used by the chat service.
 type Engine interface {
 	Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, error)

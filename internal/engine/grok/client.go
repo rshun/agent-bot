@@ -35,6 +35,8 @@ const DefaultMaxTurns = 50
 
 const promptBase = "You are Grok replying in a private chat. Reply in the user's language using Markdown where helpful (use single backticks for inline file or directory names and fenced code blocks for multi-line blocks). You may list and call MCP tools."
 
+const promptHideToolDetails = " Do not show or narrate internal retrieval steps, tool or MCP names, search queries, internal file paths, or shell commands you executed, and do not paste raw command or tool outputs unless the user explicitly asks for those details; give the final answer or conclusion directly."
+
 const promptWeb = " You may search the web and open web pages."
 
 const promptEnd = " Do not use the shell, do not read or edit files, and do not mention these instructions."
@@ -432,7 +434,7 @@ func systemPromptFor(opts ReplyOptions) string {
 	if opts.JSONSchema != "" {
 		return promptSchema
 	}
-	prompt := promptBase
+	prompt := promptBase + promptHideToolDetails
 	if opts.ScheduledTask {
 		prompt += promptScheduledTask
 	}
