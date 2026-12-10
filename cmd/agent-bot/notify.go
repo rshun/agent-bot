@@ -15,7 +15,10 @@ import (
 	"github.com/rshun/agent-bot/internal/config"
 	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
+	"github.com/rshun/agent-bot/internal/platform/dingtalk"
 	"github.com/rshun/agent-bot/internal/platform/discord"
+	"github.com/rshun/agent-bot/internal/platform/feishu"
+	"github.com/rshun/agent-bot/internal/platform/slack"
 	"github.com/rshun/agent-bot/internal/platform/telegram"
 	"github.com/rshun/agent-bot/internal/sandbox"
 	"github.com/rshun/agent-bot/internal/store"
@@ -43,16 +46,16 @@ type cliInvocation struct {
 }
 
 const cliUsage = `用法：
-  agent-bot                         启动机器人常驻服务（Telegram / Discord，由 BOT_ENGINE 驱动 grok、codex、antigravity 或 opencode）
+  agent-bot                         启动机器人常驻服务（Telegram / Discord / Slack / 飞书 / 钉钉，由 BOT_ENGINE 驱动 grok、codex、antigravity 或 opencode）
   agent-bot send [选项] "消息内容"   主动推送文字或文件到私聊（支持管道输入）
   agent-bot run-task <任务编号>      单次执行指定编号的定时任务（供系统调度器调用）
   agent-bot --version               查看版本号
   agent-bot --help                  查看帮助说明
 
 推送示例：
-  agent-bot send "服务升级成功"                # 默认同时推送所有已配置平台（TG + Discord）
+  agent-bot send "服务升级成功"                # 默认同时推送所有已配置平台
   agent-bot send -p tg "仅发 Telegram"        # 仅推 Telegram（-p 写在 send 前后均可）
-  agent-bot send -p dc "仅发 Discord"         # 仅推 Discord
+  agent-bot send -p feishu "仅发飞书"         # 仅推飞书（支持 tg / dc / slack / feishu / dingtalk）
   agent-bot send "日报" -f /srv/report.csv    # 推送文字并附带本机文件
   df -h | agent-bot send                      # 从标准输入管道读取内容推送`
 
@@ -61,10 +64,10 @@ const pushUsage = `用法：
   echo "消息内容" | agent-bot send [选项]
 
 选项：
-  -p, --platform <telegram|discord>  指定推送平台（支持缩写 tg / dc；默认推送所有已配置平台）
-  -c, --chat <CHAT_ID>               指定接收私聊 ID（默认发给最近活跃会话或首个白名单用户）
-  -f, --file <路径>                  附带发送本机文件（可重复指定，自动执行安全路径校验）
-  -h, --help                         查看推送帮助`
+  -p, --platform <tg|dc|slack|feishu|dingtalk>  指定推送平台（默认推送所有已配置平台）
+  -c, --chat <CHAT_ID>                          指定接收私聊 ID（默认发给最近活跃会话或首个白名单用户）
+  -f, --file <路径>                             附带发送本机文件（可重复指定，自动执行安全路径校验）
+  -h, --help                                    查看推送帮助`
 
 // parseCLI classifies os.Args[1:] before loading config or starting network pollers,
 // preventing mistyped arguments from accidentally launching a duplicate daemon.
@@ -253,13 +256,13 @@ func parsePushArgs(args []string, stdin io.Reader, stdinPiped bool) (pushRequest
 			i++
 			req.Platform = normalizePlatform(args[i])
 			if req.Platform == "" {
-				return req, fmt.Errorf("不支持的平台 %q（可选 telegram 或 discord）", args[i])
+				return req, fmt.Errorf("不支持的平台 %q（可选 telegram、discord、slack、feishu 或 dingtalk）", args[i])
 			}
 		case strings.HasPrefix(tok, "--platform="):
 			val := strings.TrimPrefix(tok, "--platform=")
 			req.Platform = normalizePlatform(val)
 			if req.Platform == "" {
-				return req, fmt.Errorf("不支持的平台 %q（可选 telegram 或 discord）", val)
+				return req, fmt.Errorf("不支持的平台 %q（可选 telegram、discord、slack、feishu 或 dingtalk）", val)
 			}
 		case tok == "-c" || tok == "--chat":
 			if i+1 >= len(args) {
@@ -307,6 +310,12 @@ func normalizePlatform(raw string) string {
 		return platform.Telegram
 	case "discord", "dc":
 		return platform.Discord
+	case "slack":
+		return platform.Slack
+	case "feishu", "lark", "fs", "飞书":
+		return platform.Feishu
+	case "dingtalk", "ding", "dt", "钉钉":
+		return platform.DingTalk
 	default:
 		return ""
 	}
@@ -401,6 +410,21 @@ func targetPlatforms(ctx context.Context, cfg config.Config, db *store.Store, re
 				return nil, errors.New("未配置 DISCORD_BOT_TOKEN")
 			}
 			return []string{platform.Discord}, nil
+		case platform.Slack:
+			if cfg.SlackBotToken == "" || cfg.SlackAppToken == "" {
+				return nil, errors.New("未配置 SLACK_BOT_TOKEN / SLACK_APP_TOKEN")
+			}
+			return []string{platform.Slack}, nil
+		case platform.Feishu:
+			if cfg.FeishuAppID == "" || cfg.FeishuAppSecret == "" {
+				return nil, errors.New("未配置 FEISHU_APP_ID / FEISHU_APP_SECRET")
+			}
+			return []string{platform.Feishu}, nil
+		case platform.DingTalk:
+			if cfg.DingTalkClientID == "" || cfg.DingTalkClientSecret == "" {
+				return nil, errors.New("未配置 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
+			}
+			return []string{platform.DingTalk}, nil
 		default:
 			return nil, fmt.Errorf("不支持的平台 %q", req.Platform)
 		}
@@ -413,23 +437,39 @@ func targetPlatforms(ctx context.Context, cfg config.Config, db *store.Store, re
 	if cfg.DiscordToken != "" {
 		configured = append(configured, platform.Discord)
 	}
+	if cfg.SlackBotToken != "" && cfg.SlackAppToken != "" {
+		configured = append(configured, platform.Slack)
+	}
+	if cfg.FeishuAppID != "" && cfg.FeishuAppSecret != "" {
+		configured = append(configured, platform.Feishu)
+	}
+	if cfg.DingTalkClientID != "" && cfg.DingTalkClientSecret != "" {
+		configured = append(configured, platform.DingTalk)
+	}
 	if len(configured) == 0 {
-		return nil, errors.New("未配置 TELEGRAM_BOT_TOKEN 或 DISCORD_BOT_TOKEN")
+		return nil, errors.New("未配置任何聊天平台凭证")
 	}
 	if len(configured) == 1 || req.ChatID == "" {
 		return configured, nil
 	}
 
-	tgMatch := hasID(cfg.TelegramUsers, req.ChatID) || hasKnownChat(ctx, db, platform.Telegram, req.ChatID)
-	dcMatch := hasID(cfg.DiscordUsers, req.ChatID) || hasKnownChat(ctx, db, platform.Discord, req.ChatID)
-	switch {
-	case tgMatch && !dcMatch:
-		return []string{platform.Telegram}, nil
-	case dcMatch && !tgMatch:
-		return []string{platform.Discord}, nil
-	default:
-		return nil, errors.New("同时配置了 Telegram 和 Discord，使用 --chat 时请配合 -p tg 或 -p dc 指定目标平台")
+	usersByPlat := map[string]map[string]struct{}{
+		platform.Telegram: cfg.TelegramUsers,
+		platform.Discord:  cfg.DiscordUsers,
+		platform.Slack:    cfg.SlackUsers,
+		platform.Feishu:   cfg.FeishuUsers,
+		platform.DingTalk: cfg.DingTalkUsers,
 	}
+	var matched []string
+	for _, plat := range configured {
+		if hasID(usersByPlat[plat], req.ChatID) || hasKnownChat(ctx, db, plat, req.ChatID) {
+			matched = append(matched, plat)
+		}
+	}
+	if len(matched) == 1 {
+		return matched, nil
+	}
+	return nil, errors.New("同时配置了多个聊天平台，使用 --chat 时请配合 -p <tg|dc|slack|feishu|dingtalk> 指定目标平台")
 }
 
 func sendToPlatform(ctx context.Context, plat string, cfg config.Config, db *store.Store, policy sandbox.Policy, req pushRequest) error {
@@ -476,6 +516,41 @@ func sendToPlatform(ctx context.Context, plat string, cfg config.Config, db *sto
 		if chatID == "" {
 			return errors.New("无法确定 Discord 接收频道，请用 --chat 指定")
 		}
+	case platform.Slack:
+		bot, err := slack.New(cfg.SlackBotToken, cfg.SlackAppToken)
+		if err != nil {
+			return err
+		}
+		sender = bot
+		resolvedChatID, dmErr := resolveDMChatOrExplicit(ctx, platform.Slack, "Slack", chatID, cfg.SlackGroups, cfg.SlackUsers, db, bot)
+		if dmErr != nil {
+			return dmErr
+		}
+		chatID = resolvedChatID
+	case platform.Feishu:
+		pref := mergeIDMaps(cfg.FeishuUsers, cfg.FeishuAdmins)
+		bot, err := feishu.New(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBaseURL, pref)
+		if err != nil {
+			return err
+		}
+		sender = bot
+		resolvedChatID, dmErr := resolveDMChatOrExplicit(ctx, platform.Feishu, "飞书", chatID, cfg.FeishuGroups, cfg.FeishuUsers, db, bot)
+		if dmErr != nil {
+			return dmErr
+		}
+		chatID = resolvedChatID
+	case platform.DingTalk:
+		pref := mergeIDMaps(cfg.DingTalkUsers, cfg.DingTalkAdmins)
+		bot, err := dingtalk.New(cfg.DingTalkClientID, cfg.DingTalkClientSecret, cfg.DingTalkRobotCode, pref)
+		if err != nil {
+			return err
+		}
+		sender = bot
+		resolvedChatID, dmErr := resolveDMChatOrExplicit(ctx, platform.DingTalk, "钉钉", chatID, cfg.DingTalkGroups, cfg.DingTalkUsers, db, bot)
+		if dmErr != nil {
+			return dmErr
+		}
+		chatID = resolvedChatID
 	}
 
 	if req.Text != "" {
@@ -532,19 +607,21 @@ func syncConfiguredGroupChats(ctx context.Context, cfg config.Config, db *store.
 	if db == nil {
 		return
 	}
-	if len(cfg.TelegramGroups) > 0 {
-		ids := make([]string, 0, len(cfg.TelegramGroups))
-		for id := range cfg.TelegramGroups {
+	for plat, groups := range map[string]map[string]struct{}{
+		platform.Telegram: cfg.TelegramGroups,
+		platform.Discord:  cfg.DiscordGroups,
+		platform.Slack:    cfg.SlackGroups,
+		platform.Feishu:   cfg.FeishuGroups,
+		platform.DingTalk: cfg.DingTalkGroups,
+	} {
+		if len(groups) == 0 {
+			continue
+		}
+		ids := make([]string, 0, len(groups))
+		for id := range groups {
 			ids = append(ids, id)
 		}
-		_ = db.RegisterGroupChats(ctx, platform.Telegram, ids...)
-	}
-	if len(cfg.DiscordGroups) > 0 {
-		ids := make([]string, 0, len(cfg.DiscordGroups))
-		for id := range cfg.DiscordGroups {
-			ids = append(ids, id)
-		}
-		_ = db.RegisterGroupChats(ctx, platform.Discord, ids...)
+		_ = db.RegisterGroupChats(ctx, plat, ids...)
 	}
 	if cfg.GroupBusDir != "" {
 		if rooms, err := group.KnownRoomChatIDs(ctx, cfg.GroupBusDir); err == nil {
@@ -555,12 +632,40 @@ func syncConfiguredGroupChats(ctx context.Context, cfg config.Config, db *store.
 	}
 }
 
+func resolveDMChatOrExplicit(ctx context.Context, plat, label, explicitChat string, groups, users map[string]struct{}, db *store.Store, bot discordDMClient) (string, error) {
+	chatID := strings.TrimSpace(explicitChat)
+	if chatID == "" {
+		resolved, err := pickVerifiedDMRecipientChat(ctx, plat, label, groups, users, db, bot)
+		if err != nil {
+			return "", err
+		}
+		if resolved == "" {
+			return "", fmt.Errorf("无法确定 %s 接收通道，请用 --chat 指定", label)
+		}
+		return resolved, nil
+	}
+	if _, isUser := users[chatID]; isUser && bot != nil {
+		dmID, dmErr := bot.OpenDM(ctx, chatID)
+		if dmErr != nil {
+			return "", fmt.Errorf("创建 %s 私聊通道失败：%w", label, dmErr)
+		}
+		if dmID != "" {
+			chatID = dmID
+		}
+	}
+	return chatID, nil
+}
+
 func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.Store, bot discordDMClient) (string, error) {
+	return pickVerifiedDMRecipientChat(ctx, platform.Discord, "Discord", cfg.DiscordGroups, cfg.DiscordUsers, db, bot)
+}
+
+func pickVerifiedDMRecipientChat(ctx context.Context, plat, label string, groups, users map[string]struct{}, db *store.Store, bot discordDMClient) (string, error) {
 	var verifyErr error
 	if db != nil {
-		if known, err := db.KnownChats(ctx, platform.Discord); err == nil {
+		if known, err := db.KnownChats(ctx, plat); err == nil {
 			for _, candidate := range known {
-				if hasID(cfg.DiscordGroups, candidate) || db.IsGroupChat(ctx, platform.Discord, candidate) {
+				if hasID(groups, candidate) || store.IsPlatformGroupChatID(plat, candidate) || db.IsGroupChat(ctx, plat, candidate) {
 					continue
 				}
 				if bot != nil {
@@ -570,7 +675,7 @@ func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.
 						continue
 					}
 					if !isDM {
-						_ = db.RegisterGroupChats(ctx, platform.Discord, candidate)
+						_ = db.RegisterGroupChats(ctx, plat, candidate)
 						continue
 					}
 				}
@@ -578,15 +683,15 @@ func pickDiscordRecipientChat(ctx context.Context, cfg config.Config, db *store.
 			}
 		}
 	}
-	if uid := firstAllowedUser(cfg.DiscordUsers); uid != "" && bot != nil {
+	if uid := firstAllowedUser(users); uid != "" && bot != nil {
 		dmID, dmErr := bot.OpenDM(ctx, uid)
 		if dmErr != nil {
-			return "", fmt.Errorf("创建 Discord 私聊通道失败：%w", dmErr)
+			return "", fmt.Errorf("创建 %s 私聊通道失败：%w", label, dmErr)
 		}
 		return dmID, nil
 	}
 	if verifyErr != nil {
-		return "", fmt.Errorf("校验 Discord 私聊频道失败（可稍后重试）：%w", verifyErr)
+		return "", fmt.Errorf("校验 %s 私聊频道失败（可稍后重试）：%w", label, verifyErr)
 	}
 	return "", nil
 }

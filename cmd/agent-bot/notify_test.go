@@ -319,3 +319,58 @@ func TestPushRecipientsIgnorePollutedGroupChatsAndHealStore(t *testing.T) {
 		t.Fatal("expected polluted Discord guild channels to be healed as group chats in bot.db")
 	}
 }
+
+func TestFivePlatformNormalizationAndTargetRouting(t *testing.T) {
+	cases := map[string]string{
+		"tg":       platform.Telegram,
+		"dc":       platform.Discord,
+		"slack":    platform.Slack,
+		"feishu":   platform.Feishu,
+		"lark":     platform.Feishu,
+		"fs":       platform.Feishu,
+		"飞书":       platform.Feishu,
+		"dingtalk": platform.DingTalk,
+		"dt":       platform.DingTalk,
+		"钉钉":       platform.DingTalk,
+	}
+	for raw, want := range cases {
+		if got := normalizePlatform(raw); got != want {
+			t.Fatalf("normalizePlatform(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	ctx := context.Background()
+	cfg := config.Config{
+		TelegramToken:        "tg-placeholder",
+		DiscordToken:         "dc-placeholder",
+		SlackBotToken:        "xoxb-placeholder",
+		SlackAppToken:        "xapp-placeholder",
+		FeishuAppID:          "cli-placeholder",
+		FeishuAppSecret:      "fs-placeholder",
+		DingTalkClientID:     "dt-id-placeholder",
+		DingTalkClientSecret: "dt-sec-placeholder",
+		TelegramUsers:        map[string]struct{}{"10001": {}},
+		DiscordUsers:         map[string]struct{}{"20002": {}},
+		SlackUsers:           map[string]struct{}{"U01SLACK": {}},
+		FeishuUsers:          map[string]struct{}{"ou_feishu1": {}},
+		DingTalkUsers:        map[string]struct{}{"staff_ding1": {}},
+	}
+
+	allPlats, err := targetPlatforms(ctx, cfg, nil, pushRequest{Text: "broadcast"})
+	wantAll := []string{platform.Telegram, platform.Discord, platform.Slack, platform.Feishu, platform.DingTalk}
+	if err != nil || !reflect.DeepEqual(allPlats, wantAll) {
+		t.Fatalf("all platforms got %v, want %v (err=%v)", allPlats, wantAll, err)
+	}
+
+	// Auto-infer platform from --chat matching a configured Slack/Feishu/DingTalk user ID.
+	for chatID, wantPlat := range map[string]string{
+		"U01SLACK":    platform.Slack,
+		"ou_feishu1":  platform.Feishu,
+		"staff_ding1": platform.DingTalk,
+	} {
+		got, err := targetPlatforms(ctx, cfg, nil, pushRequest{ChatID: chatID, Text: "hi"})
+		if err != nil || !reflect.DeepEqual(got, []string{wantPlat}) {
+			t.Fatalf("--chat %s inferred %v err=%v, want [%s]", chatID, got, err, wantPlat)
+		}
+	}
+}

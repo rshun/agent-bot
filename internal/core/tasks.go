@@ -24,22 +24,22 @@ import (
 
 const taskUsage = `用法：
 /task 每天早上九点总结科技新闻
-    用一句话创建定时任务（默认全平台推送；可说「只推TG」「只推Discord」或加 -p tg / -p dc 仅推单平台）
-/task cron [-p tg|dc] 30 9 1 * * 汇总上月账单
+    用一句话创建定时任务（默认全平台推送；可说「只推TG」「只推飞书」「只推钉钉」「只推Slack」「只推Discord」或加 -p tg|dc|slack|feishu|dingtalk 仅推单平台）
+/task cron [-p tg|dc|slack|feishu|dingtalk] 30 9 1 * * 汇总上月账单
     直接用标准 5 段 Cron 表达式创建定时任务
-/task 取消明天的定时任务 / 暂停定时任务 / 把任务1改成只推TG
+/task 取消明天的定时任务 / 暂停定时任务 / 把任务1改成只推飞书
     用自然语言跳过下次、暂停、恢复、删除、改时间或切换推送平台
 /task list
     查看定时任务
 /task run 编号
     立即试跑一次定时任务
-/task platform 编号 <tg|dc|all>
-    设置任务仅推送单平台（tg / dc）或恢复全平台推送（all）
+/task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
+    设置任务仅推送单平台或恢复全平台推送（all）
 /task pause 编号 / /task resume 编号 / /task skip 编号
     暂停、恢复或跳过下次定时任务
 /task del 编号
     删除定时任务
-/task script [-p tg|dc] 59 7 * * 1-5 /home/codex/bin/job.py 工作日早餐下单
+/task script [-p tg|dc|slack|feishu|dingtalk] 59 7 * * 1-5 /home/codex/bin/job.py 工作日早餐下单
     创建脚本任务：到点直接运行本机脚本（不调用 Codex、不占会话），脚本须放在 SCRIPT_DIRS 目录内
 /task bind 编号 /home/codex/bin/job.py
     把已有定时任务改为运行脚本（保留原时间）；/task unbind 编号 恢复为 Codex 指令任务`
@@ -981,11 +981,11 @@ func (s *Service) taskSetPlatform(ctx context.Context, rawID, rawPlatform string
 		if t.TargetPlatform != "" {
 			cur = "仅推送 " + fullPlatformName(t.TargetPlatform)
 		}
-		return fmt.Sprintf("#%d（%s）当前设置：%s。\n用法：`/task platform %d <tg|dc|all>`", id, t.Summary, cur, id), nil
+		return fmt.Sprintf("#%d（%s）当前设置：%s。\n用法：`/task platform %d <tg|dc|slack|feishu|dingtalk|all>`", id, t.Summary, cur, id), nil
 	}
 	targetPlat, valid := parseTaskTargetPlatform(rawPlatform)
 	if !valid {
-		return fmt.Sprintf("不支持的平台 %q（可选 tg / telegram、dc / discord 或 all）。", rawPlatform), nil
+		return fmt.Sprintf("不支持的平台 %q（可选 tg / dc / slack / feishu / dingtalk 或 all）。", rawPlatform), nil
 	}
 	if msg := s.checkTargetPlatform(targetPlat); msg != "" {
 		return msg, nil
@@ -1005,7 +1005,13 @@ func parseTaskTargetPlatform(raw string) (string, bool) {
 		return platform.Telegram, true
 	case "discord", "dc":
 		return platform.Discord, true
-	case "all", "both", "全平台", "双端", "双平台", "全部":
+	case "slack":
+		return platform.Slack, true
+	case "feishu", "lark", "fs", "飞书":
+		return platform.Feishu, true
+	case "dingtalk", "ding", "dt", "钉钉":
+		return platform.DingTalk, true
+	case "all", "both", "全平台", "双端", "双平台", "多平台", "全部":
 		return "", true
 	default:
 		return "", false
@@ -1014,7 +1020,7 @@ func parseTaskTargetPlatform(raw string) (string, bool) {
 
 func resolveParsedTargetPlatform(parsedTarget, existingTarget string) string {
 	switch parsedTarget {
-	case platform.Telegram, platform.Discord:
+	case platform.Telegram, platform.Discord, platform.Slack, platform.Feishu, platform.DingTalk:
 		return parsedTarget
 	case "all":
 		return ""
@@ -1058,19 +1064,19 @@ func trimLeadingPlatformFlag(arg string) (targetPlat string, hasFlag bool, rest 
 	switch {
 	case tok == "-p" || tok == "--platform":
 		if !hasTail {
-			return "", false, "", "参数 --platform 缺少值（可选 tg、dc 或 all）。"
+			return "", false, "", "参数 --platform 缺少值（可选 tg、dc、slack、feishu、dingtalk 或 all）。"
 		}
 		val, tail2, _ := cutFirstField(tail)
 		plat, ok := parseTaskTargetPlatform(val)
 		if !ok {
-			return "", false, "", fmt.Sprintf("不支持的平台 %q（可选 tg / telegram、dc / discord 或 all）。", val)
+			return "", false, "", fmt.Sprintf("不支持的平台 %q（可选 tg / dc / slack / feishu / dingtalk 或 all）。", val)
 		}
 		return plat, true, tail2, ""
 	case strings.HasPrefix(tok, "--platform=") || strings.HasPrefix(tok, "-p="):
 		_, val, _ := strings.Cut(tok, "=")
 		plat, ok := parseTaskTargetPlatform(val)
 		if !ok {
-			return "", false, "", fmt.Sprintf("不支持的平台 %q（可选 tg / telegram、dc / discord 或 all）。", val)
+			return "", false, "", fmt.Sprintf("不支持的平台 %q（可选 tg / dc / slack / feishu / dingtalk 或 all）。", val)
 		}
 		return plat, true, tail, ""
 	default:
@@ -1212,8 +1218,14 @@ func (s *Service) taskTargets(ctx context.Context, t store.Task) []taskTarget {
 		}
 		return []taskTarget{{Platform: t.TargetPlatform, ChatID: chatID, Sender: sender}}
 	}
-	order := []string{platform.Telegram, platform.Discord}
-	seen := map[string]bool{platform.Telegram: true, platform.Discord: true}
+	order := []string{platform.Telegram, platform.Discord, platform.Slack, platform.Feishu, platform.DingTalk}
+	seen := map[string]bool{
+		platform.Telegram: true,
+		platform.Discord:  true,
+		platform.Slack:    true,
+		platform.Feishu:   true,
+		platform.DingTalk: true,
+	}
 	var extras []string
 	for plat := range s.Senders {
 		if !seen[plat] {

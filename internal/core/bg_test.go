@@ -114,8 +114,8 @@ func TestForegroundTimeoutPreservesSessionPartialTextAndContinue(t *testing.T) {
 func TestDelayedAutoProgressAndHeartbeat(t *testing.T) {
 	svc, engine := testService(t)
 	svc.ShowProgress = false
-	svc.AutoProgressDelay = 35 * time.Millisecond
-	svc.ProgressHeartbeat = 35 * time.Millisecond
+	svc.AutoProgressDelay = 120 * time.Millisecond
+	svc.ProgressHeartbeat = 60 * time.Millisecond
 
 	// 1. Fast turn finishes before AutoProgressDelay -> no progress message created.
 	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
@@ -135,7 +135,7 @@ func TestDelayedAutoProgressAndHeartbeat(t *testing.T) {
 		if opts.OnTool != nil {
 			opts.OnTool(toolUse("run_command", `{"CommandLine":"make build"}`))
 		}
-		time.Sleep(110 * time.Millisecond)
+		time.Sleep(240 * time.Millisecond)
 		return engpkg.HeadlessResult{Text: "slow-done", SessionID: opts.SessionID}, nil
 	}
 	slowEv := &progressEvents{}

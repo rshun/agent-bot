@@ -1076,7 +1076,7 @@ func helpText(version string) string {
 /new [备注]
     归档当前会话并开启新话题（长期记忆继续保留）
 /sessions
-    查看 TG / Discord 跨平台历史会话（支持一键按钮或 /sessions 编号 跨平台接力）
+    查看多平台（TG / Discord / Slack / 飞书 / 钉钉）历史会话（支持一键按钮或 /sessions 编号 跨平台接力）
 /mcp
     查看、诊断或增删改 MCP 服务（/mcp doctor、/mcp add、/mcp del）
 /model [模型名]
@@ -1090,12 +1090,12 @@ func helpText(version string) string {
 /shell
     查看或开关服务器命令执行权限（/shell on、/shell off）
 /memory
-    查看或管理长期记忆（TG / Discord 自动同步，执行 /reset 后仍会保留）
+    查看或管理长期记忆（多平台自动同步，执行 /reset 后仍会保留）
 /task 一句话
-    创建或管理定时任务（默认全平台推送，可说「只推TG」「只推Discord」或加 -p tg / -p dc 单平台推送）
+    创建或管理定时任务（默认全平台推送，可说「只推TG」「只推飞书」「只推钉钉」「只推Slack」「只推Discord」或加 -p tg|dc|slack|feishu|dingtalk 单平台推送）
 /task list
     查看定时任务（附一键试跑/暂停/恢复/删除按钮）
-/task platform 编号 <tg|dc|all>
+/task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
     设置定时任务仅推送单平台或恢复全平台推送
 /task run 编号
     立即试跑一次定时任务（不影响正常排期）

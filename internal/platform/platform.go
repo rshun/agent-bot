@@ -9,9 +9,12 @@ import (
 )
 
 const (
-	// Telegram and Discord are the platform names stored with each chat.
+	// Canonical platform identifiers stored with each chat, session, and task.
 	Telegram = "telegram"
 	Discord  = "discord"
+	Slack    = "slack"
+	Feishu   = "feishu"
+	DingTalk = "dingtalk"
 )
 
 // Inbound is one user message from Telegram or Discord.

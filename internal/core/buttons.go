@@ -17,6 +17,12 @@ func shortPlatformName(plat string) string {
 		return "TG"
 	case platform.Discord:
 		return "Discord"
+	case platform.Slack:
+		return "Slack"
+	case platform.Feishu:
+		return "飞书"
+	case platform.DingTalk:
+		return "钉钉"
 	default:
 		return plat
 	}
@@ -28,6 +34,12 @@ func fullPlatformName(plat string) string {
 		return "Telegram"
 	case platform.Discord:
 		return "Discord"
+	case platform.Slack:
+		return "Slack"
+	case platform.Feishu:
+		return "飞书"
+	case platform.DingTalk:
+		return "钉钉"
 	default:
 		return plat
 	}

@@ -25,14 +25,67 @@ func clearEngineEnvs(t *testing.T) {
 
 func TestLoadRequiresOnePlatform(t *testing.T) {
 	clearEngineEnvs(t)
-	t.Setenv("TELEGRAM_BOT_TOKEN", "")
-	t.Setenv("DISCORD_BOT_TOKEN", "")
-	t.Setenv("ALLOWED_USER_IDS", "")
-	t.Setenv("ALLOWED_USER_ID", "")
-	t.Setenv("DISCORD_ALLOWED_USER_IDS", "")
-	t.Setenv("DISCORD_ALLOWED_USER_ID", "")
+	for _, k := range []string{
+		"TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN",
+		"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN",
+		"FEISHU_APP_ID", "FEISHU_APP_SECRET",
+		"DINGTALK_CLIENT_ID", "DINGTALK_APP_KEY", "DINGTALK_CLIENT_SECRET", "DINGTALK_APP_SECRET",
+		"ALLOWED_USER_IDS", "ALLOWED_USER_ID",
+		"DISCORD_ALLOWED_USER_IDS", "DISCORD_ALLOWED_USER_ID",
+	} {
+		t.Setenv(k, "")
+	}
 	if _, err := Load(); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestLoadSlackFeishuDingTalkStandaloneAndCombined(t *testing.T) {
+	clearEngineEnvs(t)
+	for _, k := range []string{
+		"TELEGRAM_BOT_TOKEN", "DISCORD_BOT_TOKEN",
+		"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USER_IDS", "SLACK_ADMIN_USER_IDS", "SLACK_ALLOWED_GROUP_IDS",
+		"FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BASE_URL", "FEISHU_ALLOWED_USER_IDS", "FEISHU_ADMIN_USER_IDS", "FEISHU_ALLOWED_GROUP_IDS",
+		"DINGTALK_CLIENT_ID", "DINGTALK_APP_KEY", "DINGTALK_CLIENT_SECRET", "DINGTALK_APP_SECRET", "DINGTALK_ROBOT_CODE", "DINGTALK_ALLOWED_USER_IDS", "DINGTALK_ADMIN_USER_IDS", "DINGTALK_ALLOWED_GROUP_IDS",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// Half-configured credentials fail closed.
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb-placeholder")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when SLACK_APP_TOKEN is missing")
+	}
+	t.Setenv("SLACK_APP_TOKEN", "xapp-placeholder")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when SLACK_ALLOWED_USER_IDS is missing")
+	}
+
+	t.Setenv("SLACK_ALLOWED_USER_IDS", "U01ABC,U02DEF")
+	t.Setenv("SLACK_ADMIN_USER_IDS", "U01ABC")
+	t.Setenv("SLACK_ALLOWED_GROUP_IDS", "C01CHAN")
+	t.Setenv("FEISHU_APP_ID", "cli_placeholder")
+	t.Setenv("FEISHU_APP_SECRET", "feishu_secret_placeholder")
+	t.Setenv("FEISHU_BASE_URL", "https://open.larksuite.com/")
+	t.Setenv("FEISHU_ALLOWED_USER_IDS", "ou_12345,user_abc")
+	t.Setenv("FEISHU_ALLOWED_GROUP_IDS", "oc_group1")
+	t.Setenv("DINGTALK_APP_KEY", "ding_key_placeholder")
+	t.Setenv("DINGTALK_APP_SECRET", "ding_secret_placeholder")
+	t.Setenv("DINGTALK_ALLOWED_USER_IDS", "staff_001,$:LWCP_v1:$abc")
+	t.Setenv("DINGTALK_ALLOWED_GROUP_IDS", "cidGroup123==")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SlackBotToken != "xoxb-placeholder" || cfg.SlackAppToken != "xapp-placeholder" || len(cfg.SlackUsers) != 2 {
+		t.Fatalf("unexpected Slack config: %#v", cfg)
+	}
+	if cfg.FeishuAppID != "cli_placeholder" || cfg.FeishuBaseURL != "https://open.larksuite.com" || len(cfg.FeishuUsers) != 2 {
+		t.Fatalf("unexpected Feishu config: %#v", cfg)
+	}
+	if cfg.DingTalkClientID != "ding_key_placeholder" || cfg.DingTalkRobotCode != "ding_key_placeholder" || len(cfg.DingTalkUsers) != 2 {
+		t.Fatalf("unexpected DingTalk config: %#v", cfg)
 	}
 }
 

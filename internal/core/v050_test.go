@@ -422,3 +422,74 @@ func TestModelButtonsPagination(t *testing.T) {
 		t.Fatalf("expected all 10 models across 5 rows, got %#v", btns)
 	}
 }
+
+func TestSlackFeishuDingTalkSessionHandoffAndTaskRouting(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "data"), "gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	eng := &memoryTestEngine{}
+	slackOut := &buttonCaptureOut{}
+	feishuOut := &buttonCaptureOut{}
+	dingOut := &buttonCaptureOut{}
+	svc := &Service{
+		Store:  st,
+		Engine: eng,
+		Now:    func() time.Time { return time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC) },
+		AllowedUsers: map[string]map[string]struct{}{
+			platform.Slack:    {"U01USER": {}},
+			platform.Feishu:   {"ou_user1": {}},
+			platform.DingTalk: {"staff_01": {}},
+		},
+		Senders: map[string]platform.Replier{
+			platform.Slack:    slackOut,
+			platform.Feishu:   feishuOut,
+			platform.DingTalk: dingOut,
+		},
+	}
+
+	// 1. Start session on Feishu -> view & hand off on Slack -> view & hand off on DingTalk!
+	svc.Handle(context.Background(), platform.Inbound{
+		Platform: platform.Feishu, ChatID: "oc_p2p_1", UserID: "ou_user1", Text: "整理季度架构复盘", TextMessage: true,
+	}, feishuOut)
+	waitIdle(t, svc, platform.Feishu, "oc_p2p_1")
+
+	svc.Handle(context.Background(), platform.Inbound{
+		Platform: platform.Slack, ChatID: "D01DM", UserID: "U01USER", Text: "/sessions", TextMessage: true,
+	}, slackOut)
+	waitIdle(t, svc, platform.Slack, "D01DM")
+	listTxt, _ := slackOut.last()
+	if !strings.Contains(listTxt, "[来自 飞书] 整理季度架构复盘") {
+		t.Fatalf("expected Feishu session in Slack /sessions, got:\n%s", listTxt)
+	}
+
+	svc.Handle(context.Background(), platform.Inbound{
+		Platform: platform.DingTalk, ChatID: "dm:staff_01", UserID: "staff_01", Text: "/sessions 1", TextMessage: true,
+	}, dingOut)
+	waitIdle(t, svc, platform.DingTalk, "dm:staff_01")
+	handoffTxt, _ := dingOut.last()
+	if !strings.Contains(handoffTxt, "跨平台接力自 飞书") {
+		t.Fatalf("expected handoff notice on DingTalk, got:\n%s", handoffTxt)
+	}
+
+	// 2. Create cron task scoped to Feishu (`-p feishu`), then switch it to DingTalk (`/task platform 1 dingtalk`).
+	svc.Handle(context.Background(), platform.Inbound{
+		Platform: platform.Slack, ChatID: "D01DM", UserID: "U01USER", Text: "/task cron -p feishu 0 9 * * * 每日巡检", TextMessage: true,
+	}, slackOut)
+	waitIdle(t, svc, platform.Slack, "D01DM")
+	createTxt, _ := slackOut.last()
+	if !strings.Contains(createTxt, "仅推送 飞书") {
+		t.Fatalf("expected Feishu-only task creation reply, got:\n%s", createTxt)
+	}
+
+	svc.Handle(context.Background(), platform.Inbound{
+		Platform: platform.Slack, ChatID: "D01DM", UserID: "U01USER", Text: "/task platform 1 钉钉", TextMessage: true,
+	}, slackOut)
+	waitIdle(t, svc, platform.Slack, "D01DM")
+	platTxt, _ := slackOut.last()
+	if !strings.Contains(platTxt, "仅推送 钉钉") {
+		t.Fatalf("expected DingTalk platform switch reply, got:\n%s", platTxt)
+	}
+}

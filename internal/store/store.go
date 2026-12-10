@@ -290,10 +290,24 @@ func (s *Store) migrate() error {
 }
 
 // IsPlatformGroupChatID reports whether chatID is unambiguously a group/channel ID by platform syntax
-// (for example, Telegram group, supergroup, and channel IDs are negative integers).
+// (for example, Telegram group IDs are negative integers, Slack channel/group IDs start with C or G,
+// and DingTalk group openConversationIds start with cid).
 func IsPlatformGroupChatID(platform, chatID string) bool {
-	return strings.EqualFold(strings.TrimSpace(platform), "telegram") &&
-		strings.HasPrefix(strings.TrimSpace(chatID), "-")
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	id := strings.TrimSpace(chatID)
+	if id == "" {
+		return false
+	}
+	switch plat {
+	case "telegram":
+		return strings.HasPrefix(id, "-")
+	case "slack":
+		return (strings.HasPrefix(id, "C") || strings.HasPrefix(id, "G")) && len(id) >= 6
+	case "dingtalk":
+		return strings.HasPrefix(id, "cid")
+	default:
+		return false
+	}
 }
 
 func (s *Store) backfillGroupChats() error {

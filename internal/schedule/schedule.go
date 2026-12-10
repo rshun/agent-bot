@@ -77,7 +77,7 @@ const Schema = `{"type":"object","additionalProperties":false,` +
 	`"every_minutes":{"type":"integer","description":"interval: repeat interval in minutes (>= 1); 0 otherwise"},` +
 	`"date_file":{"type":"string","description":"dates: absolute path to a file of YYYY-MM-DD or YYYYMMDD dates; empty string otherwise"},` +
 	`"cron":{"type":"string","description":"cron: standard 5-field cron expression (min hour dom month dow); empty string otherwise"},` +
-	`"target_platform":{"type":"string","enum":["","all","telegram","discord"],"description":"target delivery platform: \"telegram\" or \"discord\" when user asks to push only to one platform, \"all\" when explicitly requesting all/both platforms, or \"\" when not mentioned"},` +
+	`"target_platform":{"type":"string","enum":["","all","telegram","discord","slack","feishu","dingtalk"],"description":"target delivery platform: \"telegram\", \"discord\", \"slack\", \"feishu\", or \"dingtalk\" when user asks to push only to one platform, \"all\" when explicitly requesting all platforms, or \"\" when not mentioned"},` +
 	`"prompt":{"type":"string","description":"instruction to execute when the task runs; empty string if not applicable"},` +
 	`"summary":{"type":"string","description":"short Chinese summary of the schedule and task; empty string if not applicable"},` +
 	`"error":{"type":"string","description":"short Chinese error message if the schedule is invalid or missing; empty string otherwise"}}}`
@@ -120,12 +120,12 @@ Turn the scheduling request below into JSON (fill unused string fields with "", 
   - kind "interval": set "every_minutes".
   - kind "dates": when the request says to run according to dates in a file, set "date_file" to the file path and "time" to HH:MM (or "times" if multiple times per day; default "09:00" if no time of day is specified).
   - kind "cron": when the user provides a 5-field cron expression or a recurring schedule where all hours share the same minute pattern (e.g. "每小时整点", "工作日9点到15点每小时"), set "cron" to a standard 5-field cron expression "min hour dom month dow".
-  - "target_platform": leave "" by default (pushes to all configured platforms). Set to "telegram" (TG) or "discord" (DC) ONLY if the user asks to push to a single platform (e.g. "只推TG", "仅发Discord", "不要发Discord", or "只推当前平台"/"只发这里" resolved from Current chat platform); set to "all" if explicitly requesting all/both platforms.
+  - "target_platform": leave "" by default (pushes to all configured platforms). Set to "telegram" (TG), "discord" (DC), "slack", "feishu" (飞书/Lark), or "dingtalk" (钉钉) ONLY if the user asks to push to a single platform (e.g. "只推TG", "仅发Discord", "只发飞书", "仅推钉钉", "只发Slack", or "只推当前平台"/"只发这里" resolved from Current chat platform); set to "all" if explicitly requesting all platforms.
   - "prompt": what Codex should do each time the task runs, as an instruction in the user's language, without the schedule or platform routing instruction.
   - "summary": one short Chinese line such as "每天 09:00：总结科技新闻" or "每天 06:01/11:02/16:03：发送测试消息".
 - To manage an existing task in natural language:
   - "action" = "run": immediately run/test an existing task once right now without changing its schedule (e.g. "现在试跑一下定时任务", "请试运行一下任务2", "运行一下#2", "马上执行一次任务1", "跑一下抽单词那个任务").
-  - "action" = "update": change an existing task's schedule/time, prompt, and/or target platform (e.g. "把定时任务改到每天 10:00", "把任务2改成每个工作日 09:30", "把任务1改成只推送TG", "把任务1改成全平台推送"); fill the new schedule fields ("kind", "at"/"time"/"times"/"weekdays"/"month_days"/"every_minutes"/"date_file"/"cron") and set "summary" when changing the schedule, or leave "kind" as "" when ONLY changing "target_platform" or "prompt" ("target_platform" = "telegram" / "discord" / "all", or "" if unchanged).
+  - "action" = "update": change an existing task's schedule/time, prompt, and/or target platform (e.g. "把定时任务改到每天 10:00", "把任务2改成每个工作日 09:30", "把任务1改成只推送TG", "把任务1改成只推飞书", "把任务1改成全平台推送"); fill the new schedule fields ("kind", "at"/"time"/"times"/"weekdays"/"month_days"/"every_minutes"/"date_file"/"cron") and set "summary" when changing the schedule, or leave "kind" as "" when ONLY changing "target_platform" or "prompt" ("target_platform" = "telegram" / "discord" / "slack" / "feishu" / "dingtalk" / "all", or "" if unchanged).
   - "action" = "skip": cancel/skip only the next run (e.g. "取消明天的定时任务", "明天不用执行了", "跳过下次"), keeping future runs.
   - "action" = "pause": pause an active task until resumed (e.g. "暂停定时任务", "先停一下任务2").
   - "action" = "resume": resume a paused task (e.g. "恢复定时任务", "恢复任务2").

@@ -25,7 +25,10 @@ import (
 	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
+	"github.com/rshun/agent-bot/internal/platform/dingtalk"
 	"github.com/rshun/agent-bot/internal/platform/discord"
+	"github.com/rshun/agent-bot/internal/platform/feishu"
+	"github.com/rshun/agent-bot/internal/platform/slack"
 	"github.com/rshun/agent-bot/internal/platform/telegram"
 	"github.com/rshun/agent-bot/internal/sandbox"
 	"github.com/rshun/agent-bot/internal/schedule"
@@ -89,7 +92,7 @@ func main() {
 
 	exeDirs := executableDirs()
 	var loadedEnv string
-	if os.Getenv("TELEGRAM_BOT_TOKEN") == "" && os.Getenv("DISCORD_BOT_TOKEN") == "" {
+	if !hasAnyPlatformTokenEnv() {
 		loadedEnv = config.LoadEnvFile(envCandidatePaths(os.Getenv("BOT_ENV_FILE"), exeDirs)...)
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -445,6 +448,77 @@ func main() {
 			return bot.Run(ctx, svc.Handle)
 		}})
 	}
+	if cfg.SlackBotToken != "" {
+		bot, err := slack.New(cfg.SlackBotToken, cfg.SlackAppToken)
+		if err != nil {
+			slog.Error("slack", "err", err)
+			os.Exit(1)
+		}
+		svc.AllowedUsers[platform.Slack] = cfg.SlackUsers
+		if len(cfg.SlackAdmins) > 0 {
+			svc.AdminUsers[platform.Slack] = cfg.SlackAdmins
+		}
+		if len(cfg.SlackGroups) > 0 {
+			svc.AllowedGroups[platform.Slack] = cfg.SlackGroups
+		}
+		svc.BotProfiles[platform.Slack] = group.PeerInfo{
+			BotUsername: bot.Username(),
+			BotUserID:   bot.UserID(),
+		}
+		svc.Senders[platform.Slack] = bot
+		logArgs = append(logArgs, "slack", bot.Username())
+		runners = append(runners, runner{name: "slack", run: func(ctx context.Context) error {
+			return bot.Run(ctx, svc.Handle)
+		}})
+	}
+	if cfg.FeishuAppID != "" {
+		pref := mergeIDMaps(cfg.FeishuUsers, cfg.FeishuAdmins)
+		bot, err := feishu.New(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBaseURL, pref)
+		if err != nil {
+			slog.Error("feishu", "err", err)
+			os.Exit(1)
+		}
+		svc.AllowedUsers[platform.Feishu] = cfg.FeishuUsers
+		if len(cfg.FeishuAdmins) > 0 {
+			svc.AdminUsers[platform.Feishu] = cfg.FeishuAdmins
+		}
+		if len(cfg.FeishuGroups) > 0 {
+			svc.AllowedGroups[platform.Feishu] = cfg.FeishuGroups
+		}
+		svc.BotProfiles[platform.Feishu] = group.PeerInfo{
+			BotUsername: bot.Username(),
+			BotUserID:   bot.UserID(),
+		}
+		svc.Senders[platform.Feishu] = bot
+		logArgs = append(logArgs, "feishu", cfg.FeishuAppID)
+		runners = append(runners, runner{name: "feishu", run: func(ctx context.Context) error {
+			return bot.Run(ctx, svc.Handle)
+		}})
+	}
+	if cfg.DingTalkClientID != "" {
+		pref := mergeIDMaps(cfg.DingTalkUsers, cfg.DingTalkAdmins)
+		bot, err := dingtalk.New(cfg.DingTalkClientID, cfg.DingTalkClientSecret, cfg.DingTalkRobotCode, pref)
+		if err != nil {
+			slog.Error("dingtalk", "err", err)
+			os.Exit(1)
+		}
+		svc.AllowedUsers[platform.DingTalk] = cfg.DingTalkUsers
+		if len(cfg.DingTalkAdmins) > 0 {
+			svc.AdminUsers[platform.DingTalk] = cfg.DingTalkAdmins
+		}
+		if len(cfg.DingTalkGroups) > 0 {
+			svc.AllowedGroups[platform.DingTalk] = cfg.DingTalkGroups
+		}
+		svc.BotProfiles[platform.DingTalk] = group.PeerInfo{
+			BotUsername: bot.Username(),
+			BotUserID:   bot.UserID(),
+		}
+		svc.Senders[platform.DingTalk] = bot
+		logArgs = append(logArgs, "dingtalk", cfg.DingTalkRobotCode)
+		runners = append(runners, runner{name: "dingtalk", run: func(ctx context.Context) error {
+			return bot.Run(ctx, svc.Handle)
+		}})
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -540,6 +614,32 @@ func main() {
 	if failed {
 		os.Exit(1)
 	}
+}
+
+func hasAnyPlatformTokenEnv() bool {
+	for _, k := range []string{
+		"TELEGRAM_BOT_TOKEN",
+		"DISCORD_BOT_TOKEN",
+		"SLACK_BOT_TOKEN",
+		"FEISHU_APP_ID",
+		"DINGTALK_CLIENT_ID",
+		"DINGTALK_APP_KEY",
+	} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeIDMaps(maps ...map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, m := range maps {
+		for k := range m {
+			out[k] = struct{}{}
+		}
+	}
+	return out
 }
 
 func executableDirs() []string {
