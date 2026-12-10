@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-统一的 Telegram / Discord 私人 AI 助手网关，基于 Go 单二进制构建，内置 **Grok CLI**、**Codex CLI**、**Antigravity CLI (`agy`)** 与 **OpenCode CLI (`opencode`)** 四引擎驱动（`BOT_ENGINE=grok|codex|antigravity|opencode`）。
+统一的 **Telegram / Discord / Slack / 飞书 (Feishu/Lark) / 钉钉 (DingTalk)** 私人 AI 助手网关，基于 Go 单二进制构建，内置 **Grok CLI**、**Codex CLI**、**Antigravity CLI (`agy`)** 与 **OpenCode CLI (`opencode`)** 四引擎驱动（`BOT_ENGINE=grok|codex|antigravity|opencode`）。
 
 `agent-bot` 将原 `grok-bot` 与 `codex-bot` 的全部功能融合为同一套代码基线，并原生支持 Google Antigravity CLI 与 OpenCode CLI：公共能力（跨平台会话接力、长期记忆、多时段原生定时任务、本地受控脚本执行、MCP 管理、语音标准发音与多模态配图、SSRF 安全外链摘要、权限隔离与零特权自升级）只维护一份；底层 CLI 差异通过 `internal/engine` 多态接口隔离。
 
@@ -12,10 +12,10 @@
 
 - **四引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity|opencode`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`）、Google Antigravity CLI（`agy`），也可驱动开源多模型底座 OpenCode CLI（`opencode`，支持 DeepSeek、GLM、Kimi、Ollama 等 75+ 提供商），同时完整兼容 `GROK_*` / `CODEX_*` / `AGY_*` / `OPENCODE_*` 环境变量。
 - **默认模型自动跟随最新与下线自愈 (`DEFAULT_MODEL=auto`)**：当 `DEFAULT_MODEL`（或对应引擎旧变量）留空或设为 `auto` / `latest` 时，启动阶段自动通过短超时探测底层 CLI 当前最新默认模型（`Default -> Current -> Names[0]`）并同步至引擎与存储，探测失败平滑回退内置兜底值且不阻塞启动；存量私聊或群聊会话遇到旧模型下线/弃用报错时，自动拉取最新可用模型更新会话配置并重试一次（私聊附简短切换提示，群聊无感切换发言）。
-- **Telegram + Discord 双平台同步**：支持跨平台历史会话一键接力（`/sessions`）、跨平台共享长期记忆（`/memory`）、引用回复上下文感知、流式工具调用进度条与交互按钮。
+- **五平台免公网 IP 出站长连接同步**：同时支持 **Telegram**（Long Polling）、**Discord**（Gateway WebSocket）、**Slack**（Socket Mode：`SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN`）、**飞书 / Lark**（长连接模式：`FEISHU_APP_ID` + `FEISHU_APP_SECRET`）与 **钉钉**（Stream 模式：`DINGTALK_CLIENT_ID` + `DINGTALK_CLIENT_SECRET`），全程无需公网 IP、域名或反向代理；支持跨五平台历史会话一键接力（`/sessions`）、共享长期记忆（`/memory`）、引用回复上下文感知、实时进度更新与交互卡片/按钮。
 - **多模态与双向语音外教**：支持图片/文档上传理解、入站语音条识别（对接 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、发语音默认「文字+语音」双回与 `/tutor` 随身英语口语纠错外教模式，以及标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
 - **多 Agent 群聊圆桌互通 (`/group`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见的官方协议限制，支持 Grok、Codex、Antigravity、OpenCode 在同一 Telegram 群组或 Discord 服务器频道内按智能圆桌或 `@` 点名顺序互相接力讨论、自动静默跳过（`[[NO_REPLY]]`）与轮数上限熔断保护。
-- **系统原生定时任务与脚本推送**：自动对接 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler`，支持一日多时段（如 `每天 09:30, 15:00`）、单平台定向推送（`-p tg` / `-p dc`）及 `agent-bot send` 管道推送。
+- **系统原生定时任务与脚本推送**：自动对接 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler`，支持一日多时段（如 `每天 09:30, 15:00`）、单平台定向推送（`-p tg|dc|slack|feishu|dingtalk`）及 `agent-bot send` 管道推送。
 - **零特权安全自升级 (`/upgrade`)**：
   - 每个服务用户在各自目录拥有独立的二进制副本（如 `/home/grok/bin/agent-bot`、`/home/codex/bin/agent-bot` 与 `/home/antigravity/bin/agent-bot`），全程无需 `sudo` 或 `root` 权限。
   - 默认 `/upgrade` 先展示版本与写权限检查面板，提供带版本锁的确认按钮（`/upgrade confirm <bot|cli|all> <tag>`）；同时支持 `/upgrade run [all|bot|cli]` 直跑与 `/upgrade auto [on|off]` 每日定时自动升级。

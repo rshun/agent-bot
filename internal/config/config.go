@@ -27,14 +27,28 @@ const (
 // which systemd loads from /etc/agent-bot/%i.env.
 type Config struct {
 	// Engine selects the CLI backend: "grok", "codex", "antigravity", or "opencode".
-	Engine          string
-	TelegramToken   string
-	DiscordToken    string
-	TelegramUsers   map[string]struct{}
-	DiscordUsers    map[string]struct{}
-	TelegramAdmins  map[string]struct{}
-	DiscordAdmins   map[string]struct{}
-	DataDir          string
+	Engine               string
+	TelegramToken        string
+	DiscordToken         string
+	SlackBotToken        string
+	SlackAppToken        string
+	FeishuAppID          string
+	FeishuAppSecret      string
+	FeishuBaseURL        string
+	DingTalkClientID     string
+	DingTalkClientSecret string
+	DingTalkRobotCode    string
+	TelegramUsers        map[string]struct{}
+	DiscordUsers         map[string]struct{}
+	SlackUsers           map[string]struct{}
+	FeishuUsers          map[string]struct{}
+	DingTalkUsers        map[string]struct{}
+	TelegramAdmins       map[string]struct{}
+	DiscordAdmins        map[string]struct{}
+	SlackAdmins          map[string]struct{}
+	FeishuAdmins         map[string]struct{}
+	DingTalkAdmins       map[string]struct{}
+	DataDir              string
 	DefaultModel     string
 	AutoDefaultModel bool
 	CandidateModels  []string
@@ -77,6 +91,9 @@ type Config struct {
 	GroupBusDir         string
 	TelegramGroups      map[string]struct{}
 	DiscordGroups       map[string]struct{}
+	SlackGroups         map[string]struct{}
+	FeishuGroups        map[string]struct{}
+	DingTalkGroups      map[string]struct{}
 	DiscordEnableGroups bool
 	GroupMaxTurns       int
 	GroupMode           string
@@ -144,16 +161,49 @@ func Load() (Config, error) {
 	token := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	discordToken := strings.TrimSpace(os.Getenv("DISCORD_BOT_TOKEN"))
 	discordToken = strings.TrimPrefix(discordToken, "Bot ")
-	if token == "" && discordToken == "" {
-		return Config{}, fmt.Errorf("TELEGRAM_BOT_TOKEN or DISCORD_BOT_TOKEN is required")
+
+	slackBotToken := strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
+	slackAppToken := strings.TrimSpace(os.Getenv("SLACK_APP_TOKEN"))
+	if (slackBotToken == "") != (slackAppToken == "") {
+		return Config{}, fmt.Errorf("SLACK_BOT_TOKEN and SLACK_APP_TOKEN must both be set when enabling Slack Socket Mode")
+	}
+
+	feishuAppID := strings.TrimSpace(os.Getenv("FEISHU_APP_ID"))
+	feishuAppSecret := strings.TrimSpace(os.Getenv("FEISHU_APP_SECRET"))
+	if (feishuAppID == "") != (feishuAppSecret == "") {
+		return Config{}, fmt.Errorf("FEISHU_APP_ID and FEISHU_APP_SECRET must both be set when enabling Feishu")
+	}
+	feishuBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("FEISHU_BASE_URL")), "/")
+
+	dingTalkClientID := firstNonEmptyEnv("DINGTALK_CLIENT_ID", "DINGTALK_APP_KEY")
+	dingTalkClientSecret := firstNonEmptyEnv("DINGTALK_CLIENT_SECRET", "DINGTALK_APP_SECRET")
+	if (dingTalkClientID == "") != (dingTalkClientSecret == "") {
+		return Config{}, fmt.Errorf("DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET must both be set when enabling DingTalk")
+	}
+	dingTalkRobotCode := strings.TrimSpace(os.Getenv("DINGTALK_ROBOT_CODE"))
+	if dingTalkClientID != "" && dingTalkRobotCode == "" {
+		dingTalkRobotCode = dingTalkClientID
+	}
+
+	if token == "" && discordToken == "" && slackBotToken == "" && feishuAppID == "" && dingTalkClientID == "" {
+		return Config{}, fmt.Errorf("at least one chat platform must be configured (TELEGRAM_BOT_TOKEN, DISCORD_BOT_TOKEN, SLACK_BOT_TOKEN+SLACK_APP_TOKEN, FEISHU_APP_ID+FEISHU_APP_SECRET, or DINGTALK_CLIENT_ID+DINGTALK_CLIENT_SECRET)")
 	}
 
 	var allowed map[string]struct{}
 	var discordUsers map[string]struct{}
+	var slackUsers map[string]struct{}
+	var feishuUsers map[string]struct{}
+	var dingTalkUsers map[string]struct{}
 	var tgAdmins map[string]struct{}
 	var discordAdmins map[string]struct{}
+	var slackAdmins map[string]struct{}
+	var feishuAdmins map[string]struct{}
+	var dingTalkAdmins map[string]struct{}
 	var tgGroups map[string]struct{}
 	var discordGroups map[string]struct{}
+	var slackGroups map[string]struct{}
+	var feishuGroups map[string]struct{}
+	var dingTalkGroups map[string]struct{}
 	if token != "" {
 		rawUsers := firstNonEmptyEnv("ALLOWED_USER_IDS", "ALLOWED_USER_ID")
 		allowed, err = parseUsers(rawUsers, "ALLOWED_USER_IDS", "Telegram")
@@ -180,6 +230,51 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		discordGroups, err = parseOptionalGroupIDs(os.Getenv("DISCORD_ALLOWED_GROUP_IDS"), "DISCORD_ALLOWED_GROUP_IDS", "Discord")
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	if slackBotToken != "" {
+		rawUsers := firstNonEmptyEnv("SLACK_ALLOWED_USER_IDS", "SLACK_ALLOWED_USER_ID")
+		slackUsers, err = parseStringIDs(rawUsers, "SLACK_ALLOWED_USER_IDS", "Slack")
+		if err != nil {
+			return Config{}, err
+		}
+		slackAdmins, err = parseOptionalStringIDs(os.Getenv("SLACK_ADMIN_USER_IDS"), "SLACK_ADMIN_USER_IDS", "Slack")
+		if err != nil {
+			return Config{}, err
+		}
+		slackGroups, err = parseOptionalStringIDs(os.Getenv("SLACK_ALLOWED_GROUP_IDS"), "SLACK_ALLOWED_GROUP_IDS", "Slack")
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	if feishuAppID != "" {
+		rawUsers := firstNonEmptyEnv("FEISHU_ALLOWED_USER_IDS", "FEISHU_ALLOWED_USER_ID")
+		feishuUsers, err = parseStringIDs(rawUsers, "FEISHU_ALLOWED_USER_IDS", "Feishu")
+		if err != nil {
+			return Config{}, err
+		}
+		feishuAdmins, err = parseOptionalStringIDs(os.Getenv("FEISHU_ADMIN_USER_IDS"), "FEISHU_ADMIN_USER_IDS", "Feishu")
+		if err != nil {
+			return Config{}, err
+		}
+		feishuGroups, err = parseOptionalStringIDs(os.Getenv("FEISHU_ALLOWED_GROUP_IDS"), "FEISHU_ALLOWED_GROUP_IDS", "Feishu")
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	if dingTalkClientID != "" {
+		rawUsers := firstNonEmptyEnv("DINGTALK_ALLOWED_USER_IDS", "DINGTALK_ALLOWED_USER_ID")
+		dingTalkUsers, err = parseStringIDs(rawUsers, "DINGTALK_ALLOWED_USER_IDS", "DingTalk")
+		if err != nil {
+			return Config{}, err
+		}
+		dingTalkAdmins, err = parseOptionalStringIDs(os.Getenv("DINGTALK_ADMIN_USER_IDS"), "DINGTALK_ADMIN_USER_IDS", "DingTalk")
+		if err != nil {
+			return Config{}, err
+		}
+		dingTalkGroups, err = parseOptionalStringIDs(os.Getenv("DINGTALK_ALLOWED_GROUP_IDS"), "DINGTALK_ALLOWED_GROUP_IDS", "DingTalk")
 		if err != nil {
 			return Config{}, err
 		}
@@ -456,14 +551,28 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		Engine:              engineName,
-		TelegramToken:       token,
-		DiscordToken:        discordToken,
-		TelegramUsers:       allowed,
-		DiscordUsers:        discordUsers,
-		TelegramAdmins:      tgAdmins,
-		DiscordAdmins:       discordAdmins,
-		DataDir:             dataDir,
+		Engine:               engineName,
+		TelegramToken:        token,
+		DiscordToken:         discordToken,
+		SlackBotToken:        slackBotToken,
+		SlackAppToken:        slackAppToken,
+		FeishuAppID:          feishuAppID,
+		FeishuAppSecret:      feishuAppSecret,
+		FeishuBaseURL:        feishuBaseURL,
+		DingTalkClientID:     dingTalkClientID,
+		DingTalkClientSecret: dingTalkClientSecret,
+		DingTalkRobotCode:    dingTalkRobotCode,
+		TelegramUsers:        allowed,
+		DiscordUsers:         discordUsers,
+		SlackUsers:           slackUsers,
+		FeishuUsers:          feishuUsers,
+		DingTalkUsers:        dingTalkUsers,
+		TelegramAdmins:       tgAdmins,
+		DiscordAdmins:        discordAdmins,
+		SlackAdmins:          slackAdmins,
+		FeishuAdmins:         feishuAdmins,
+		DingTalkAdmins:       dingTalkAdmins,
+		DataDir:              dataDir,
 		DefaultModel:        model,
 		AutoDefaultModel:    autoDefaultModel,
 		CandidateModels:     models,
@@ -494,10 +603,13 @@ func Load() (Config, error) {
 		STTBaseURL:          sttBaseURL,
 		STTModel:            sttModel,
 		STTLanguage:         sttLang,
-		GroupBusDir:         groupBusDir,
-		TelegramGroups:      tgGroups,
-		DiscordGroups:       discordGroups,
-		DiscordEnableGroups: discordEnableGroups,
+		GroupBusDir:          groupBusDir,
+		TelegramGroups:       tgGroups,
+		DiscordGroups:        discordGroups,
+		SlackGroups:          slackGroups,
+		FeishuGroups:         feishuGroups,
+		DingTalkGroups:       dingTalkGroups,
+		DiscordEnableGroups:  discordEnableGroups,
 		GroupMaxTurns:       groupMaxTurns,
 		GroupMode:           groupMode,
 	}, nil
@@ -600,6 +712,43 @@ func parseUsers(raw, envName, platformName string) (map[string]struct{}, error) 
 		return nil, fmt.Errorf("%s is required", envName)
 	}
 	return out, nil
+}
+
+func parseOptionalStringIDs(raw, envName, platformName string) (map[string]struct{}, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseStringIDs(raw, envName, platformName)
+}
+
+func parseStringIDs(raw, envName, platformName string) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		if !validPlatformStringID(id) {
+			return nil, fmt.Errorf("%s contains %q, which is not a valid %s id", envName, id, platformName)
+		}
+		out[id] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s is required", envName)
+	}
+	return out, nil
+}
+
+func validPlatformStringID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == ',' {
+			return false
+		}
+	}
+	return true
 }
 
 func digits(s string) bool {
