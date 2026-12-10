@@ -151,7 +151,10 @@ func TestDelayedAutoProgressAndHeartbeat(t *testing.T) {
 	snap := slowEv.snapshot()
 	sawAutoStart := false
 	for _, e := range snap {
-		if strings.HasPrefix(e, "start:⏳") && strings.Contains(e, "make build") {
+		if strings.Contains(e, "make build") {
+			t.Fatalf("progress message leaked raw command detail: %#v", snap)
+		}
+		if strings.HasPrefix(e, "start:⏳") && strings.Contains(e, "正在执行命令") {
 			sawAutoStart = true
 		}
 	}
@@ -233,8 +236,8 @@ func TestBgTaskNonBlockingAutoPushQuoteReplyContinueAndStop(t *testing.T) {
 		Text: "/bg list", TextMessage: true,
 	}, out)
 	msgs, _ = out.waitCount(t, 3)
-	if !strings.Contains(msgs[2], "#1 [运行中") || !strings.Contains(msgs[2], "go list -m all") {
-		t.Fatalf("expected live activity in /bg list, got %q", msgs[2])
+	if !strings.Contains(msgs[2], "#1 [运行中") || !strings.Contains(msgs[2], "正在执行命令") || strings.Contains(msgs[2], "go list -m all") {
+		t.Fatalf("expected generic live activity without raw command in /bg list, got %q", msgs[2])
 	}
 
 	// 3. Release bg #1 -> automatically pushes result asking user for confirmation!

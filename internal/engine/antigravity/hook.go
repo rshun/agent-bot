@@ -121,7 +121,8 @@ func EnsureWorkspaceRules(workspaceDir string) error {
 		"- Never read, print, or expose bot secrets, `.env` files, `auth.json`, SSH keys, or `bot.db`.\n" +
 		"- Never suggest `/auth on` or `/search on`; those commands do not exist in agent-bot.\n" +
 		"- File writes require user authorization via `/dir add rw /absolute/path` (or saying \"允许写入 /absolute/path\").\n" +
-		"- Server shell execution requires `/shell on` (or saying \"开启命令执行\").\n"
+		"- Server shell execution requires `/shell on` (or saying \"开启命令执行\").\n" +
+		"- Do not show or narrate internal retrieval steps, tool/MCP names, search queries, internal file paths, or shell commands you executed, and do not paste raw command/tool outputs unless the user explicitly asks for those details; give the final answer directly.\n"
 	if string(current) == content {
 		return nil
 	}

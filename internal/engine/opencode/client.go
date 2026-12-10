@@ -454,6 +454,8 @@ func formatFullPrompt(opts ReplyOptions, imagePaths []string) string {
 		return strings.Join(ctxParts, "\n") + "\n\n" + opts.Prompt
 	}
 
+	ctxParts = append(ctxParts, "Do not show or narrate internal retrieval steps, tool or MCP names, search queries, internal file paths, or shell commands you executed, and do not paste raw command or tool outputs unless the user explicitly asks for those details; give the final answer or conclusion directly.")
+
 	if !opts.WebSearch {
 		ctxParts = append(ctxParts, "Web search is disabled for this bot instance. Do not call websearch or webfetch tools; answer from existing knowledge (web search is controlled by WEB_SEARCH=true in server config; there is no /search command).")
 	} else {

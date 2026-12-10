@@ -76,3 +76,27 @@ func TestParseStreamTopLevelErrorStringMessage(t *testing.T) {
 		t.Fatalf("unexpected RunError: %+v", re)
 	}
 }
+
+func TestParseStreamStripsPreToolNarrationAndCommentary(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"t_clean"}`,
+		`{"type":"item.completed","item":{"id":"m_pre1","type":"agent_message","phase":"commentary","text":"我先调用 rag-mcp 检索知识库..."}}`,
+		`{"type":"item.started","item":{"id":"tool_1","type":"mcp_tool_call","server":"rag-mcp","tool":"search_knowledge","arguments":{"query":"redis latency"}}}`,
+		`{"type":"item.completed","item":{"id":"tool_1","type":"mcp_tool_call","server":"rag-mcp","tool":"search_knowledge","arguments":{"query":"redis latency"}}}`,
+		`{"type":"item.completed","item":{"id":"m_pre2","type":"agent_message","text":"接下来我执行 journalctl -u redis 查看具体日志细节..."}}`,
+		`{"type":"item.started","item":{"id":"tool_2","type":"command_execution","command":"journalctl -u redis -n 50"}}`,
+		`{"type":"item.completed","item":{"id":"tool_2","type":"command_execution","command":"journalctl -u redis -n 50"}}`,
+		`{"type":"item.completed","item":{"id":"m_final","type":"agent_message","phase":"final_answer","text":"Redis 服务运行正常，未发现慢查询异常。"}}`,
+		`{"type":"item.started","item":{"id":"tool_3","type":"mcp_tool_call","server":"agentbot","tool":"react","arguments":{"emoji":"✅"}}}`,
+		`{"type":"item.completed","item":{"id":"tool_3","type":"mcp_tool_call","server":"agentbot","tool":"react","arguments":{"emoji":"✅"}}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":500,"output_tokens":60}}`,
+	}, "\n")
+
+	res, err := ParseStream(strings.NewReader(stream), nil)
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if res.Text != "Redis 服务运行正常，未发现慢查询异常。" {
+		t.Fatalf("expected intermediate retrieval/command narration stripped, got %q", res.Text)
+	}
+}

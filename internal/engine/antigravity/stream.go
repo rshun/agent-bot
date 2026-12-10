@@ -108,11 +108,18 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 	var (
 		res             HeadlessResult
 		textBuf         strings.Builder
+		allTextBuf      strings.Builder
 		seenSteps       = make(map[int]bool)
 		seenImages      = make(map[string]bool)
 		notifiedSession string
 		gotResult       bool
 	)
+	partialText := func() string {
+		if p := strings.TrimSpace(textBuf.String()); p != "" {
+			return p
+		}
+		return strings.TrimSpace(allTextBuf.String())
+	}
 	notifySession := func(sid string) {
 		if sid != "" && onSession != nil && sid != notifiedSession {
 			notifiedSession = sid
@@ -149,6 +156,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			}
 			if su.StepType == "agent_response" && su.TextDelta != "" {
 				textBuf.WriteString(su.TextDelta)
+				allTextBuf.WriteString(su.TextDelta)
 			}
 			if su.StepType == "tool" {
 				tName := strings.TrimSpace(su.ToolName)
@@ -159,9 +167,15 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 					}
 					params = su.ToolInfo.Parameters
 				}
-				if onTool != nil && tName != "" && !seenSteps[su.StepIndex] {
+				if tName != "" && !seenSteps[su.StepIndex] {
 					seenSteps[su.StepIndex] = true
-					onTool(normalizeToolUse(tName, params))
+					norm := normalizeToolUse(tName, params)
+					if !engine.IsBotActionToolCall(norm) {
+						textBuf.Reset()
+					}
+					if onTool != nil {
+						onTool(norm)
+					}
 				}
 				if su.ToolInfo != nil && strings.EqualFold(su.State, "DONE") {
 					if isImageGenTool(tName) && su.ToolInfo.Error == nil {
@@ -196,7 +210,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 				}
 				partial := strings.TrimSpace(rp.Response)
 				if partial == "" {
-					partial = strings.TrimSpace(textBuf.String())
+					partial = partialText()
 				}
 				return HeadlessResult{}, &RunError{
 					Message:     msg,
@@ -218,7 +232,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			return HeadlessResult{}, &RunError{
 				Message:     msg,
 				SessionID:   res.SessionID,
-				PartialText: strings.TrimSpace(textBuf.String()),
+				PartialText: partialText(),
 			}
 
 		case "":
@@ -250,7 +264,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 		return res, &RunError{
 			Message:     "Stream interrupted while reading Antigravity output.",
 			SessionID:   res.SessionID,
-			PartialText: strings.TrimSpace(textBuf.String()),
+			PartialText: partialText(),
 		}
 	}
 	if !gotResult && textBuf.Len() > 0 {

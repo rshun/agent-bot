@@ -58,3 +58,22 @@ func TestParseStreamErrorStatus(t *testing.T) {
 		t.Fatalf("unexpected RunError: %#v", err)
 	}
 }
+
+func TestParseStreamFallbackStripsPreToolNarration(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-clean"}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-clean","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"我先执行命令检查一下..."}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-clean","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ps aux"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-clean","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"进程状态正常。"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-clean","step_index":4,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"agentbot","ToolName":"react","Arguments":{"emoji":"👍"}}}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-clean","status":"SUCCESS","response":""}}`,
+	}, "\n")
+
+	res, err := ParseStream(strings.NewReader(ndjson), nil)
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if res.Text != "进程状态正常。" {
+		t.Fatalf("expected pre-tool narration stripped, got %q", res.Text)
+	}
+}

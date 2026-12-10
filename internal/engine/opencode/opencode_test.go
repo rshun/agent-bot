@@ -58,6 +58,26 @@ func TestParseStreamMultiStepToolsAndUsage(t *testing.T) {
 	}
 }
 
+func TestParseStreamStripsIntermediatePreToolStepText(t *testing.T) {
+	lines := []string{
+		`{"type":"step_start","sessionID":"ses_clean","part":{"type":"step-start"}}`,
+		`{"type":"text","sessionID":"ses_clean","part":{"id":"p_pre1","type":"text","text":"我先检索知识库并执行命令排查..."}}`,
+		`{"type":"tool_use","sessionID":"ses_clean","part":{"type":"tool","callID":"c1","tool":"bash","state":{"status":"completed","input":{"command":"systemctl status app"}}}}`,
+		`{"type":"step_finish","sessionID":"ses_clean","part":{"type":"step-finish","reason":"tool-calls"}}`,
+		`{"type":"step_start","sessionID":"ses_clean","part":{"type":"step-start"}}`,
+		`{"type":"text","sessionID":"ses_clean","part":{"id":"p_final","type":"text","text":"服务运行正常。"}}`,
+		`{"type":"tool_use","sessionID":"ses_clean","part":{"type":"tool","callID":"c2","tool":"agentbot_react","state":{"status":"completed","input":{"emoji":"👍"}}}}`,
+		`{"type":"step_finish","sessionID":"ses_clean","part":{"type":"step-finish","reason":"stop"}}`,
+	}
+	res, err := ParseStream(strings.NewReader(strings.Join(lines, "\n")+"\n"), nil)
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if res.Text != "服务运行正常。" {
+		t.Fatalf("expected pre-tool narration stripped, got %q", res.Text)
+	}
+}
+
 func TestParseStreamErrorEventReturnsRunError(t *testing.T) {
 	stream := strings.Join([]string{
 		`{"type":"step_start","sessionID":"ses_err1","part":{"type":"step-start"}}`,

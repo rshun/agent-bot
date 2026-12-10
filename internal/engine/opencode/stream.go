@@ -107,10 +107,13 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 		res             HeadlessResult
 		textParts       []string
 		seenPartIDs     = make(map[string]int)
+		allTextParts    []string
+		seenAllPartIDs  = make(map[string]int)
 		seenToolCalls   = make(map[string]bool)
 		seenImages      = make(map[string]bool)
 		notifiedSession string
 		toolSeq         int
+		stepHadWorkTool bool
 
 		hasUsage   bool
 		inTokens   int64
@@ -118,6 +121,12 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 		reasTokens int64
 		cachedRead int64
 	)
+	partialText := func() string {
+		if p := strings.TrimSpace(joinTextParts(textParts)); p != "" {
+			return p
+		}
+		return strings.TrimSpace(joinTextParts(allTextParts))
+	}
 	notifySession := func(sid string) {
 		if sid != "" && onSession != nil && sid != notifiedSession {
 			notifiedSession = sid
@@ -144,7 +153,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 
 		switch ev.Type {
 		case "step_start":
-			// SessionID already captured above.
+			stepHadWorkTool = false
 
 		case "text":
 			clean := ansiRE.ReplaceAllString(ev.Part.Text, "")
@@ -152,13 +161,25 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 				continue
 			}
 			if ev.Part.ID != "" {
-				if idx, exists := seenPartIDs[ev.Part.ID]; exists {
-					textParts[idx] = clean
-					continue
+				if idx, exists := seenAllPartIDs[ev.Part.ID]; exists {
+					allTextParts[idx] = clean
+				} else {
+					seenAllPartIDs[ev.Part.ID] = len(allTextParts)
+					allTextParts = append(allTextParts, clean)
 				}
-				seenPartIDs[ev.Part.ID] = len(textParts)
+			} else {
+				allTextParts = append(allTextParts, clean)
 			}
-			textParts = append(textParts, clean)
+			if !stepHadWorkTool {
+				if ev.Part.ID != "" {
+					if idx, exists := seenPartIDs[ev.Part.ID]; exists {
+						textParts[idx] = clean
+						continue
+					}
+					seenPartIDs[ev.Part.ID] = len(textParts)
+				}
+				textParts = append(textParts, clean)
+			}
 
 		case "tool_use":
 			tName := strings.TrimSpace(ev.Part.Tool)
@@ -177,9 +198,17 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 				toolSeq++
 				callKey = "seq-" + strconv.Itoa(toolSeq)
 			}
-			if onTool != nil && tName != "" && !seenToolCalls[callKey] {
+			if tName != "" && !seenToolCalls[callKey] {
 				seenToolCalls[callKey] = true
-				onTool(normalizeToolUse(tName, input))
+				norm := normalizeToolUse(tName, input)
+				if !engine.IsBotActionToolCall(norm) {
+					stepHadWorkTool = true
+					textParts = nil
+					clear(seenPartIDs)
+				}
+				if onTool != nil {
+					onTool(norm)
+				}
 			}
 			if (status == "completed" || status == "") && errText == "" && isImageGenTool(tName) {
 				for _, p := range extractGeneratedImages(outText) {
@@ -191,6 +220,11 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			}
 
 		case "step_finish":
+			if stepHadWorkTool {
+				textParts = nil
+				clear(seenPartIDs)
+				stepHadWorkTool = false
+			}
 			if ev.Part.Reason != "" {
 				res.StopReason = ev.Part.Reason
 			}
@@ -214,7 +248,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 			return HeadlessResult{}, &RunError{
 				Message:     msg,
 				SessionID:   res.SessionID,
-				PartialText: strings.TrimSpace(joinTextParts(textParts)),
+				PartialText: partialText(),
 			}
 		}
 	}
@@ -223,7 +257,7 @@ func parseStreamWithSession(r io.Reader, onTool func(ToolUse), onSession func(st
 		return HeadlessResult{}, &RunError{
 			Message:     "Failed to read OpenCode CLI event stream.",
 			SessionID:   res.SessionID,
-			PartialText: strings.TrimSpace(joinTextParts(textParts)),
+			PartialText: partialText(),
 		}
 	}
 
