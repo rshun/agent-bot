@@ -52,7 +52,7 @@ sudo bash deploy/install-user-bin.sh grok codex antigravity opencode
 Or build from source and install manually:
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=v1.0.0" -o agent-bot ./cmd/agent-bot
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=v0.7.0" -o agent-bot ./cmd/agent-bot
 
 sudo install -d -m 0755 -o grok -g grok /home/grok/bin
 sudo install -m 0755 -o grok -g grok ./agent-bot /home/grok/bin/agent-bot
