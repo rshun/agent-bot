@@ -341,6 +341,42 @@ func (b *Bus) RegisterPeer(ctx context.Context, platform, chatID string, peer Pe
 	return err
 }
 
+// UnregisterPeer removes an agent from a specific group room so it stops participating in future turns.
+func (b *Bus) UnregisterPeer(ctx context.Context, platform, chatID, agentID string) error {
+	agentID = strings.ToLower(strings.TrimSpace(agentID))
+	if b == nil || b.db == nil || platform == "" || chatID == "" || agentID == "" {
+		return nil
+	}
+	_, err := b.db.ExecContext(ctx, `
+		DELETE FROM group_peers WHERE platform = ? AND chat_id = ? AND agent_id = ?
+	`, platform, chatID, agentID)
+	return err
+}
+
+// RoomState loads the current room state without creating a new row when missing.
+func (b *Bus) RoomState(ctx context.Context, platform, chatID string) (RoomState, bool, error) {
+	if b == nil || b.db == nil {
+		return RoomState{}, false, nil
+	}
+	var (
+		st    RoomState
+		found bool
+	)
+	err := b.withRawTx(ctx, func(tx *txConn) error {
+		loaded, err := b.loadRoomTx(tx, platform, chatID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		st = loaded
+		found = true
+		return nil
+	})
+	return st, found, err
+}
+
 // Heartbeat refreshes all rooms where this agent is already registered plus the global "*" slot.
 func (b *Bus) Heartbeat(ctx context.Context, platform string, peer PeerInfo) error {
 	if err := b.RegisterPeer(ctx, platform, "*", peer); err != nil {

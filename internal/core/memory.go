@@ -58,11 +58,23 @@ var (
 	reMemoryPutInto = regexp.MustCompile(`^(?:请|帮我|麻烦)?把[「『"“]?(.+?)[」』"”]?(?:记入|加入|写入|存入|保存到|放进|放到|设为)(?:长期记忆|永久记忆)(?:里|中)?[。！!\s]*$`)
 )
 
-func (s *Service) chatMemories(ctx context.Context, _, _ string) []string {
+func isChatScopedMemoryPlatform(plat string) bool {
+	return plat == platform.Desktop
+}
+
+func (s *Service) chatMemories(ctx context.Context, plat, chatID string) []string {
 	if s.Store == nil {
 		return nil
 	}
-	list, err := s.Store.AllMemories(ctx)
+	var (
+		list []store.Memory
+		err  error
+	)
+	if isChatScopedMemoryPlatform(plat) {
+		list, err = s.Store.Memories(ctx, plat, chatID)
+	} else {
+		list, err = s.Store.AllMemories(ctx)
+	}
 	if err != nil {
 		slog.Error("load memories", "err", err)
 		return nil
@@ -116,7 +128,22 @@ func (s *Service) memoryCommand(ctx context.Context, in platform.Inbound, arg st
 	return r, nil, err
 }
 
-func (s *Service) memoryList(ctx context.Context, _ platform.Inbound) (string, [][]platform.Button, error) {
+func (s *Service) memoryList(ctx context.Context, in platform.Inbound) (string, [][]platform.Button, error) {
+	if isChatScopedMemoryPlatform(in.Platform) {
+		list, err := s.Store.Memories(ctx, in.Platform, in.ChatID)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(list) == 0 {
+			return "当前会话没有保存的长期记忆。\n可直接发送「长期记忆：内容」或 `/memory add 内容` 添加（仅在当前会话/要求内生效，执行 /reset 后仍会保留）。", nil, nil
+		}
+		var b strings.Builder
+		b.WriteString("长期记忆（仅当前会话/要求隔离生效，执行 /reset 后仍会保留）：\n")
+		for _, m := range list {
+			fmt.Fprintf(&b, "#%d %s\n", m.ID, m.Content)
+		}
+		return strings.TrimSpace(b.String()), memoryListButtons(list), nil
+	}
 	list, err := s.Store.AllMemories(ctx)
 	if err != nil {
 		return "", nil, err
@@ -140,6 +167,25 @@ func (s *Service) memoryAdd(ctx context.Context, in platform.Inbound, content st
 	if utf8.RuneCountInString(content) > maxMemoryRunes {
 		return fmt.Sprintf("单条长期记忆最多 %d 个字符，请精简后再试。", maxMemoryRunes), nil
 	}
+	if isChatScopedMemoryPlatform(in.Platform) {
+		existing, err := s.Store.Memories(ctx, in.Platform, in.ChatID)
+		if err != nil {
+			return "", err
+		}
+		for _, m := range existing {
+			if m.Content == content {
+				return fmt.Sprintf("长期记忆 #%d 已存在：%s（当前会话隔离生效，执行 /reset 后仍会保留）。", m.ID, content), nil
+			}
+		}
+		if len(existing) >= maxMemoriesPerChat {
+			return fmt.Sprintf("最多保存 %d 条长期记忆，请先用 `/memory del 编号` 删除一些。", maxMemoriesPerChat), nil
+		}
+		id, _, err := s.Store.AddMemory(ctx, in.Platform, in.ChatID, content)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已永久保存长期记忆 #%d：%s\n（仅当前会话/要求隔离生效，执行 /reset 清空上下文后仍会保留，可用 /memory 查看或删除。）", id, content), nil
+	}
 	existing, err := s.Store.AllMemories(ctx)
 	if err != nil {
 		return "", err
@@ -159,8 +205,17 @@ func (s *Service) memoryAdd(ctx context.Context, in platform.Inbound, content st
 	return fmt.Sprintf("已永久保存长期记忆 #%d：%s\n（TG / Discord 已同步生效，执行 /reset 清空上下文后仍会保留，可用 /memory 查看或删除。）", id, content), nil
 }
 
-func (s *Service) memoryDelete(ctx context.Context, _ platform.Inbound, id int64) (string, error) {
-	content, ok, err := s.Store.DeleteMemoryByID(ctx, id)
+func (s *Service) memoryDelete(ctx context.Context, in platform.Inbound, id int64) (string, error) {
+	var (
+		content string
+		ok      bool
+		err     error
+	)
+	if isChatScopedMemoryPlatform(in.Platform) {
+		content, ok, err = s.Store.DeleteMemory(ctx, in.Platform, in.ChatID, id)
+	} else {
+		content, ok, err = s.Store.DeleteMemoryByID(ctx, id)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -170,8 +225,16 @@ func (s *Service) memoryDelete(ctx context.Context, _ platform.Inbound, id int64
 	return fmt.Sprintf("已删除长期记忆 #%d：%s。", id, content), nil
 }
 
-func (s *Service) memoryClear(ctx context.Context, _ platform.Inbound) (string, error) {
-	n, err := s.Store.ClearAllMemories(ctx)
+func (s *Service) memoryClear(ctx context.Context, in platform.Inbound) (string, error) {
+	var (
+		n   int64
+		err error
+	)
+	if isChatScopedMemoryPlatform(in.Platform) {
+		n, err = s.Store.ClearMemories(ctx, in.Platform, in.ChatID)
+	} else {
+		n, err = s.Store.ClearAllMemories(ctx)
+	}
 	if err != nil {
 		return "", err
 	}

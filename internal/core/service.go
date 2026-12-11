@@ -99,6 +99,8 @@ type Service struct {
 	ShowProgress bool
 	// ProgressInterval is the shortest gap between edits of a progress message; 0 means 3 seconds.
 	ProgressInterval time.Duration
+	// PlatformProgressIntervals optionally overrides ProgressInterval per platform (0 disables throttling).
+	PlatformProgressIntervals map[string]time.Duration
 	// AutoProgressDelay automatically opens a progress status message when a turn exceeds this duration
 	// even if ShowProgress is false (0 disables automatic delayed progress).
 	AutoProgressDelay time.Duration
@@ -662,7 +664,7 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, continuable bool, err error) {
 	var notes []string
 	if !in.IsGroup {
-		notes = s.applyGrants(ctx, in.Text)
+		notes = s.applyGrantsForChat(ctx, in.Platform, in.ChatID, in.Text)
 	}
 	if memNote != "" {
 		notes = append([]string{memNote}, notes...)
@@ -754,6 +756,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		prompt = withReplyQuote(prompt, in.ReplyToText)
 		prompt = withTutorGuidance(prompt, s.voiceMode(ctx, in.Platform, in.ChatID))
 	}
+	prompt = s.withProjectContext(ctx, in.Platform, in.ChatID, prompt)
 
 	// The images and long-term memories stay in base so new, resumed, and rebuilt sessions all receive them.
 	base := engine.ReplyOptions{
@@ -812,7 +815,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	// codex refuses any custom sandbox profile, so run unsandboxed instead.
 	normalizedSandbox := normalizeSandboxProfile(chat.Sandbox)
 	opts.Sandbox = normalizedSandbox
-	if ready, profile, rw, _ := s.fileAccess(ctx); ready {
+	if ready, profile, rw, _ := s.fileAccessForChat(ctx, in.Platform, in.ChatID); ready {
 		if profile == "" {
 			opts.Sandbox = ""
 		}
@@ -881,7 +884,7 @@ func (s *Service) startSession(ctx context.Context, in platform.Inbound, out pla
 	}
 	opts.SessionID = sessionID
 	opts.NewSession = true
-	profile := s.newSessionOptions(ctx, &opts)
+	profile := s.newSessionOptionsForChat(ctx, in.Platform, in.ChatID, &opts)
 	saveCtx := context.WithoutCancel(ctx)
 	origOnSession := opts.OnSession
 	opts.OnSession = func(liveID string) {

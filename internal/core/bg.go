@@ -23,6 +23,24 @@ const (
 	bgHeaderPrefix           = "🧵 后台任务 #"
 )
 
+var (
+	// bgDeliveryTimeout bounds pre-turn setup and post-turn status persistence/result delivery.
+	// It is intentionally started fresh AFTER the engine turn completes so long-running tasks
+	// never inherit an expired delivery context.
+	bgDeliveryTimeout = 2 * time.Minute
+	bgOpTimeout       = 15 * time.Second
+)
+
+func newBgOpContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
 var reBgHeaderID = regexp.MustCompile(`🧵\s*后台任务\s*#(\d+)`)
 
 const bgUsage = `用法：
@@ -276,6 +294,8 @@ func (s *Service) bgList(ctx context.Context, plat, chatID string) (string, [][]
 			stateLabel = "已手动停止"
 		case item.Status == "failed":
 			stateLabel = "执行失败"
+		case item.Status == "running":
+			stateLabel = "状态残留（已不在运行）"
 		default:
 			stateLabel = item.Status
 		}
@@ -315,6 +335,13 @@ func (s *Service) bgStop(ctx context.Context, plat, chatID, rawTarget string) (s
 	}
 	run, active := s.isBgRunning(id)
 	if !active || run.platform != plat || run.chatID != chatID {
+		if !active && s.Store != nil {
+			if task, ok, getErr := s.Store.BgTaskByID(ctx, id); getErr == nil && ok &&
+				task.Platform == plat && task.ChatID == chatID && task.Status == "running" {
+				_ = s.Store.UpdateBgTaskStatus(ctx, id, "stopped", "已清理残留状态")
+				return fmt.Sprintf("后台任务 #%d 已不在运行，已清理残留状态。", id), nil, nil
+			}
+		}
 		return fmt.Sprintf("后台任务 #%d 当前不在运行中。", id), nil, nil
 	}
 	run.markStopped()
@@ -506,19 +533,19 @@ func (s *Service) launchBgRunner(parentCtx context.Context, task store.BgTask, o
 }
 
 func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task store.BgTask, out platform.Replier, images []engine.Image, extraReadDirs []string) {
-	deliveryCtx, deliveryCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer deliveryCancel()
+	setupCtx, setupCancel := newBgOpContext(ctx, bgDeliveryTimeout)
 
-	deliverOut, deliverChatID := s.resolveBgDeliveryTarget(deliveryCtx, task, out)
+	deliverOut, deliverChatID := s.resolveBgDeliveryTarget(setupCtx, task, out)
 	if deliverOut == nil || deliverChatID == "" {
-		_ = s.Store.UpdateBgTaskStatus(deliveryCtx, task.ID, "failed", "无法解析私聊接收通道")
+		_ = s.Store.UpdateBgTaskStatus(setupCtx, task.ID, "failed", "无法解析私聊接收通道")
+		setupCancel()
 		slog.Error("no delivery target for background task", "bg_task", task.ID, "platform", task.Platform)
 		return
 	}
 
 	model := strings.TrimSpace(task.Model)
 	if model == "" {
-		if chat, err := s.Store.Chat(deliveryCtx, task.Platform, deliverChatID); err == nil {
+		if chat, err := s.Store.Chat(setupCtx, task.Platform, deliverChatID); err == nil {
 			model = chat.Model
 		}
 	}
@@ -528,9 +555,10 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 	if isNew {
 		genID, err := newUUID()
 		if err != nil {
-			_ = s.Store.UpdateBgTaskStatus(deliveryCtx, task.ID, "failed", "初始化会话失败")
-			s.send(deliveryCtx, deliverOut, deliverChatID, fmt.Sprintf("%s%d 执行失败（%s）\n\n%s",
+			_ = s.Store.UpdateBgTaskStatus(setupCtx, task.ID, "failed", "初始化会话失败")
+			s.send(setupCtx, deliverOut, deliverChatID, fmt.Sprintf("%s%d 执行失败（%s）\n\n%s",
 				bgHeaderPrefix, task.ID, task.Summary, engine.UserFacingFor(err, s.engineName())))
+			setupCancel()
 			return
 		}
 		sessionID = genID
@@ -548,16 +576,16 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		ImageGen:   s.canGenerateImages(deliverOut),
 		Images:     images,
 		ReadDirs:   extraReadDirs,
-		Memories:   s.chatMemories(deliveryCtx, task.Platform, deliverChatID),
+		Memories:   s.chatMemories(setupCtx, task.Platform, deliverChatID),
 	}
 	var profile string
 	if isNew {
-		profile = s.newSessionOptions(deliveryCtx, &opts)
+		profile = s.newSessionOptionsForChat(setupCtx, task.Platform, deliverChatID, &opts)
 	} else {
 		profile = normalizeSandboxProfile(task.Sandbox)
 		opts.Sandbox = profile
-		opts.ShellTools = s.shellEnabled(deliveryCtx)
-		if ready, curProfile, rw, _ := s.fileAccess(deliveryCtx); ready {
+		opts.ShellTools = s.shellEnabled(setupCtx)
+		if ready, curProfile, rw, _ := s.fileAccessForChat(setupCtx, task.Platform, deliverChatID); ready {
 			if curProfile == "" {
 				opts.Sandbox = ""
 				profile = ""
@@ -566,6 +594,7 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 			opts.WriteDirs = rw
 		}
 	}
+	setupCancel()
 
 	var lastStoreAct time.Time
 	var actMu sync.Mutex
@@ -579,7 +608,9 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		}
 		actMu.Unlock()
 		if shouldPersist {
-			_ = s.Store.UpdateBgTaskActivity(deliveryCtx, task.ID, act)
+			opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
+			_ = s.Store.UpdateBgTaskActivity(opCtx, task.ID, act)
+			opCancel()
 		}
 	}
 	opts.OnSession = func(liveID string) {
@@ -588,8 +619,10 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 			return
 		}
 		persistedSid.Store(liveID)
-		_ = s.Store.UpdateBgTaskSession(deliveryCtx, task.ID, liveID, opts.Model, profile)
-		_, _ = s.Store.SaveSessionHistory(deliveryCtx, task.Platform, deliverChatID, liveID, fmt.Sprintf("[后台 #%d] %s", task.ID, task.Summary), opts.Model, profile, false)
+		opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
+		_ = s.Store.UpdateBgTaskSession(opCtx, task.ID, liveID, opts.Model, profile)
+		_, _ = s.Store.SaveSessionHistory(opCtx, task.Platform, deliverChatID, liveID, fmt.Sprintf("[后台 #%d] %s", task.ID, task.Summary), opts.Model, profile, false)
+		opCancel()
 	}
 
 	bgIn := platform.Inbound{
@@ -607,7 +640,10 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		res, err = s.reply(ctx, bgIn, deliverOut, opts)
 	}
 	if err != nil && isModelUnavailableError(err) {
-		if nextModel, ok := s.tryHealChatModel(deliveryCtx, task.Platform, deliverChatID, opts.Model); ok {
+		opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
+		nextModel, ok := s.tryHealChatModel(opCtx, task.Platform, deliverChatID, opts.Model)
+		opCancel()
+		if ok {
 			opts.Model = nextModel
 			res, err = s.reply(ctx, bgIn, deliverOut, opts)
 		}
@@ -616,7 +652,9 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		if freshID, idErr := newUUID(); idErr == nil {
 			opts.SessionID = freshID
 			opts.NewSession = true
-			profile = s.newSessionOptions(deliveryCtx, &opts)
+			opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
+			profile = s.newSessionOptionsForChat(opCtx, task.Platform, deliverChatID, &opts)
+			opCancel()
 			res, err = s.reply(ctx, bgIn, deliverOut, opts)
 		}
 	}
@@ -626,6 +664,11 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		// Stopped explicitly via `/bg stop` or daemon shutdown (handled by RecoverInterruptedBackgroundTasks on next boot if daemon died).
 		return
 	}
+
+	// Start a fresh delivery timeout AFTER the engine turn finishes so long-running tasks
+	// always persist their final status and deliver completion messages reliably.
+	deliveryCtx, deliveryCancel := newBgOpContext(ctx, bgDeliveryTimeout)
+	defer deliveryCancel()
 
 	finalSid := strings.TrimSpace(res.sessionID)
 	if finalSid == "" {

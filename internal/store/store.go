@@ -46,6 +46,26 @@ type Dir struct {
 	Mode string
 }
 
+// ChatContext binds a chat (e.g. desktop requirement) to a project workspace and shared background.
+type ChatContext struct {
+	Platform    string    `json:"platform"`
+	ChatID      string    `json:"chat_id"`
+	ProjectID   string    `json:"project_id"`
+	ProjectName string    `json:"project_name"`
+	WorkDir     string    `json:"work_dir"`
+	Background  string    `json:"background"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// DesktopEvent is one monotonically ordered event persisted for desktop catch-up/replay.
+type DesktopEvent struct {
+	SeqID     int64           `json:"seq_id"`
+	ChatID    string          `json:"chat_id,omitempty"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
 // Task is a scheduled prompt for one chat.
 type Task struct {
 	ID       int64
@@ -243,6 +263,37 @@ func (s *Store) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS bg_tasks_chat ON bg_tasks (platform, chat_id, id DESC);
 		CREATE INDEX IF NOT EXISTS bg_tasks_status ON bg_tasks (status, id ASC);
+		CREATE TABLE IF NOT EXISTS scoped_dirs (
+			platform TEXT NOT NULL,
+			scope_key TEXT NOT NULL,
+			path TEXT NOT NULL,
+			mode TEXT NOT NULL CHECK (mode IN ('ro', 'rw')),
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (platform, scope_key, path)
+		);
+		CREATE TABLE IF NOT EXISTS chat_contexts (
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			project_id TEXT NOT NULL DEFAULT '',
+			project_name TEXT NOT NULL DEFAULT '',
+			work_dir TEXT NOT NULL DEFAULT '',
+			background TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (platform, chat_id)
+		);
+		CREATE TABLE IF NOT EXISTS desktop_events (
+			seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			chat_id TEXT NOT NULL DEFAULT '',
+			event_type TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS desktop_events_chat_seq ON desktop_events (chat_id, seq_id);
+		CREATE TABLE IF NOT EXISTS desktop_idempotency (
+			idem_key TEXT PRIMARY KEY,
+			chat_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);
 	`)
 	if err != nil {
 		return err
@@ -305,6 +356,8 @@ func IsPlatformGroupChatID(platform, chatID string) bool {
 		return (strings.HasPrefix(id, "C") || strings.HasPrefix(id, "G")) && len(id) >= 6
 	case "dingtalk":
 		return strings.HasPrefix(id, "cid")
+	case "desktop":
+		return strings.HasPrefix(id, "grp:")
 	default:
 		return false
 	}
@@ -892,9 +945,9 @@ func (s *Store) ClearMemories(ctx context.Context, platform, chatID string) (int
 	return res.RowsAffected()
 }
 
-// AllMemories returns all persistent memories across platforms ordered by ID.
+// AllMemories returns all persistent memories across shared IM platforms (excluding chat-isolated desktop chats) ordered by ID.
 func (s *Store) AllMemories(ctx context.Context) ([]Memory, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, content FROM memories ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, content FROM memories WHERE platform <> 'desktop' ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -910,11 +963,11 @@ func (s *Store) AllMemories(ctx context.Context) ([]Memory, error) {
 	return out, rows.Err()
 }
 
-// AddGlobalMemory stores a persistent memory shared across platforms if not already present.
+// AddGlobalMemory stores a persistent memory shared across IM platforms (excluding desktop) if not already present.
 func (s *Store) AddGlobalMemory(ctx context.Context, platform, chatID, content string) (int64, bool, error) {
 	var existingID int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM memories WHERE content = ? ORDER BY id LIMIT 1`,
+		`SELECT id FROM memories WHERE platform <> 'desktop' AND content = ? ORDER BY id LIMIT 1`,
 		content,
 	).Scan(&existingID)
 	if err == nil {
@@ -934,17 +987,17 @@ func (s *Store) AddGlobalMemory(ctx context.Context, platform, chatID, content s
 	return id, true, err
 }
 
-// DeleteMemoryByID deletes a single memory by ID across platforms and returns its content if found.
+// DeleteMemoryByID deletes a single memory by ID across shared IM platforms (excluding desktop) and returns its content if found.
 func (s *Store) DeleteMemoryByID(ctx context.Context, id int64) (string, bool, error) {
 	var content string
-	err := s.db.QueryRowContext(ctx, `SELECT content FROM memories WHERE id = ?`, id).Scan(&content)
+	err := s.db.QueryRowContext(ctx, `SELECT content FROM memories WHERE id = ? AND platform <> 'desktop'`, id).Scan(&content)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE id = ?`, id)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE id = ? AND platform <> 'desktop'`, id)
 	if err != nil {
 		return "", false, err
 	}
@@ -952,9 +1005,9 @@ func (s *Store) DeleteMemoryByID(ctx context.Context, id int64) (string, bool, e
 	return content, n > 0, err
 }
 
-// ClearAllMemories deletes all persistent memories across platforms and returns the count removed.
+// ClearAllMemories deletes all persistent memories across shared IM platforms (excluding desktop) and returns the count removed.
 func (s *Store) ClearAllMemories(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM memories`)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM memories WHERE platform <> 'desktop'`)
 	if err != nil {
 		return 0, err
 	}
@@ -1226,6 +1279,221 @@ func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]T
 	return out, rows.Err()
 }
 
+// ScopedDirs returns directory grants scoped to (platform, scopeKey), ordered by path.
+func (s *Store) ScopedDirs(ctx context.Context, platform, scopeKey string) ([]Dir, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT path, mode FROM scoped_dirs WHERE platform = ? AND scope_key = ? ORDER BY path`,
+		platform, scopeKey,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Dir
+	for rows.Next() {
+		var d Dir
+		if err := rows.Scan(&d.Path, &d.Mode); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// PutScopedDir adds or updates a directory grant for (platform, scopeKey).
+func (s *Store) PutScopedDir(ctx context.Context, platform, scopeKey, path, mode string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scoped_dirs (platform, scope_key, path, mode, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (platform, scope_key, path) DO UPDATE SET mode = excluded.mode
+	`, platform, scopeKey, path, mode, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("save scoped dir: %w", err)
+	}
+	return nil
+}
+
+// ReplaceScopedDirs atomically replaces all directory grants for (platform, scopeKey).
+func (s *Store) ReplaceScopedDirs(ctx context.Context, platform, scopeKey string, paths []string, mode string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM scoped_dirs WHERE platform = ? AND scope_key = ?`, platform, scopeKey); err != nil {
+		return err
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, p := range paths {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO scoped_dirs (platform, scope_key, path, mode, created_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (platform, scope_key, path) DO UPDATE SET mode = excluded.mode
+		`, platform, scopeKey, p, mode, nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteScopedDir removes one scoped directory grant and reports whether it existed.
+func (s *Store) DeleteScopedDir(ctx context.Context, platform, scopeKey, path string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM scoped_dirs WHERE platform = ? AND scope_key = ? AND path = ?`, platform, scopeKey, path)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PutChatContext stores or updates project binding and shared background for one chat.
+func (s *Store) PutChatContext(ctx context.Context, cc ChatContext) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat_contexts (platform, chat_id, project_id, project_name, work_dir, background, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (platform, chat_id) DO UPDATE SET
+			project_id = excluded.project_id,
+			project_name = excluded.project_name,
+			work_dir = excluded.work_dir,
+			background = excluded.background,
+			updated_at = excluded.updated_at
+	`, cc.Platform, cc.ChatID, cc.ProjectID, cc.ProjectName, cc.WorkDir, cc.Background, nowStr)
+	return err
+}
+
+// ChatContext loads the project binding and shared background for one chat, if configured.
+func (s *Store) ChatContext(ctx context.Context, platform, chatID string) (ChatContext, bool, error) {
+	var cc ChatContext
+	var rawUpdated string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT platform, chat_id, project_id, project_name, work_dir, background, updated_at
+		FROM chat_contexts
+		WHERE platform = ? AND chat_id = ?
+	`, platform, chatID).Scan(&cc.Platform, &cc.ChatID, &cc.ProjectID, &cc.ProjectName, &cc.WorkDir, &cc.Background, &rawUpdated)
+	if err == sql.ErrNoRows {
+		return ChatContext{}, false, nil
+	}
+	if err != nil {
+		return ChatContext{}, false, err
+	}
+	if ts, parseErr := time.Parse(time.RFC3339Nano, rawUpdated); parseErr == nil {
+		cc.UpdatedAt = ts
+	}
+	return cc, true, nil
+}
+
+// DeleteChatContext removes the stored project binding for one chat.
+func (s *Store) DeleteChatContext(ctx context.Context, platform, chatID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM chat_contexts WHERE platform = ? AND chat_id = ?`, platform, chatID)
+	return err
+}
+
+// AppendDesktopEvent appends an ordered event to the desktop event log and returns it with its assigned seq_id.
+func (s *Store) AppendDesktopEvent(ctx context.Context, chatID, eventType string, payload json.RawMessage) (DesktopEvent, error) {
+	now := time.Now().UTC()
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO desktop_events (chat_id, event_type, payload_json, created_at)
+		VALUES (?, ?, ?, ?)
+	`, chatID, eventType, string(payload), now.Format(time.RFC3339Nano))
+	if err != nil {
+		return DesktopEvent{}, fmt.Errorf("append desktop event: %w", err)
+	}
+	seqID, err := res.LastInsertId()
+	if err != nil {
+		return DesktopEvent{}, err
+	}
+	return DesktopEvent{
+		SeqID:     seqID,
+		ChatID:    chatID,
+		Type:      eventType,
+		Payload:   payload,
+		CreatedAt: now,
+	}, nil
+}
+
+// ListDesktopEvents returns persisted desktop events with seq_id > afterSeq, optionally filtered by chatID.
+func (s *Store) ListDesktopEvents(ctx context.Context, afterSeq int64, chatID string, limit int) ([]DesktopEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(chatID) != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT seq_id, chat_id, event_type, payload_json, created_at
+			FROM desktop_events
+			WHERE seq_id > ? AND chat_id = ?
+			ORDER BY seq_id ASC
+			LIMIT ?
+		`, afterSeq, strings.TrimSpace(chatID), limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT seq_id, chat_id, event_type, payload_json, created_at
+			FROM desktop_events
+			WHERE seq_id > ?
+			ORDER BY seq_id ASC
+			LIMIT ?
+		`, afterSeq, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DesktopEvent
+	for rows.Next() {
+		var (
+			ev         DesktopEvent
+			rawPayload string
+			rawTime    string
+		)
+		if err := rows.Scan(&ev.SeqID, &ev.ChatID, &ev.Type, &rawPayload, &rawTime); err != nil {
+			return nil, err
+		}
+		ev.Payload = json.RawMessage(rawPayload)
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			ev.CreatedAt = ts
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// LatestDesktopSeq returns the highest persisted desktop event seq_id (0 when empty).
+func (s *Store) LatestDesktopSeq(ctx context.Context) (int64, error) {
+	var seq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq_id) FROM desktop_events`).Scan(&seq); err != nil {
+		return 0, err
+	}
+	if !seq.Valid {
+		return 0, nil
+	}
+	return seq.Int64, nil
+}
+
+// ClaimDesktopIdempotency atomically records an idempotency key and returns true on first use,
+// or false when the same key was already processed (preventing duplicate button/message execution).
+func (s *Store) ClaimDesktopIdempotency(ctx context.Context, key, chatID string) (bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return true, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO desktop_idempotency (idem_key, chat_id, created_at)
+		VALUES (?, ?, ?)
+	`, key, chatID, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // AddBgTask inserts a new background task record and returns its assigned ID.
 func (s *Store) AddBgTask(ctx context.Context, t BgTask) (int64, error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1334,4 +1602,219 @@ func (s *Store) queryBgTasks(ctx context.Context, clause string, args ...any) ([
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ScopedDirs returns directory grants scoped to (platform, scopeKey), ordered by path.
+func (s *Store) ScopedDirs(ctx context.Context, platform, scopeKey string) ([]Dir, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT path, mode FROM scoped_dirs WHERE platform = ? AND scope_key = ? ORDER BY path`,
+		platform, scopeKey,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Dir
+	for rows.Next() {
+		var d Dir
+		if err := rows.Scan(&d.Path, &d.Mode); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// PutScopedDir adds or updates a directory grant for (platform, scopeKey).
+func (s *Store) PutScopedDir(ctx context.Context, platform, scopeKey, path, mode string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scoped_dirs (platform, scope_key, path, mode, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (platform, scope_key, path) DO UPDATE SET mode = excluded.mode
+	`, platform, scopeKey, path, mode, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("save scoped dir: %w", err)
+	}
+	return nil
+}
+
+// ReplaceScopedDirs atomically replaces all directory grants for (platform, scopeKey).
+func (s *Store) ReplaceScopedDirs(ctx context.Context, platform, scopeKey string, paths []string, mode string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM scoped_dirs WHERE platform = ? AND scope_key = ?`, platform, scopeKey); err != nil {
+		return err
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, p := range paths {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO scoped_dirs (platform, scope_key, path, mode, created_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (platform, scope_key, path) DO UPDATE SET mode = excluded.mode
+		`, platform, scopeKey, p, mode, nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteScopedDir removes one scoped directory grant and reports whether it existed.
+func (s *Store) DeleteScopedDir(ctx context.Context, platform, scopeKey, path string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM scoped_dirs WHERE platform = ? AND scope_key = ? AND path = ?`, platform, scopeKey, path)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PutChatContext stores or updates project binding and shared background for one chat.
+func (s *Store) PutChatContext(ctx context.Context, cc ChatContext) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat_contexts (platform, chat_id, project_id, project_name, work_dir, background, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (platform, chat_id) DO UPDATE SET
+			project_id = excluded.project_id,
+			project_name = excluded.project_name,
+			work_dir = excluded.work_dir,
+			background = excluded.background,
+			updated_at = excluded.updated_at
+	`, cc.Platform, cc.ChatID, cc.ProjectID, cc.ProjectName, cc.WorkDir, cc.Background, nowStr)
+	return err
+}
+
+// ChatContext loads the project binding and shared background for one chat, if configured.
+func (s *Store) ChatContext(ctx context.Context, platform, chatID string) (ChatContext, bool, error) {
+	var cc ChatContext
+	var rawUpdated string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT platform, chat_id, project_id, project_name, work_dir, background, updated_at
+		FROM chat_contexts
+		WHERE platform = ? AND chat_id = ?
+	`, platform, chatID).Scan(&cc.Platform, &cc.ChatID, &cc.ProjectID, &cc.ProjectName, &cc.WorkDir, &cc.Background, &rawUpdated)
+	if err == sql.ErrNoRows {
+		return ChatContext{}, false, nil
+	}
+	if err != nil {
+		return ChatContext{}, false, err
+	}
+	if ts, parseErr := time.Parse(time.RFC3339Nano, rawUpdated); parseErr == nil {
+		cc.UpdatedAt = ts
+	}
+	return cc, true, nil
+}
+
+// DeleteChatContext removes the stored project binding for one chat.
+func (s *Store) DeleteChatContext(ctx context.Context, platform, chatID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM chat_contexts WHERE platform = ? AND chat_id = ?`, platform, chatID)
+	return err
+}
+
+// AppendDesktopEvent appends an ordered event to the desktop event log and returns it with its assigned seq_id.
+func (s *Store) AppendDesktopEvent(ctx context.Context, chatID, eventType string, payload json.RawMessage) (DesktopEvent, error) {
+	now := time.Now().UTC()
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO desktop_events (chat_id, event_type, payload_json, created_at)
+		VALUES (?, ?, ?, ?)
+	`, chatID, eventType, string(payload), now.Format(time.RFC3339Nano))
+	if err != nil {
+		return DesktopEvent{}, fmt.Errorf("append desktop event: %w", err)
+	}
+	seqID, err := res.LastInsertId()
+	if err != nil {
+		return DesktopEvent{}, err
+	}
+	return DesktopEvent{
+		SeqID:     seqID,
+		ChatID:    chatID,
+		Type:      eventType,
+		Payload:   payload,
+		CreatedAt: now,
+	}, nil
+}
+
+// ListDesktopEvents returns persisted desktop events with seq_id > afterSeq, optionally filtered by chatID.
+func (s *Store) ListDesktopEvents(ctx context.Context, afterSeq int64, chatID string, limit int) ([]DesktopEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(chatID) != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT seq_id, chat_id, event_type, payload_json, created_at
+			FROM desktop_events
+			WHERE seq_id > ? AND chat_id = ?
+			ORDER BY seq_id ASC
+			LIMIT ?
+		`, afterSeq, strings.TrimSpace(chatID), limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT seq_id, chat_id, event_type, payload_json, created_at
+			FROM desktop_events
+			WHERE seq_id > ?
+			ORDER BY seq_id ASC
+			LIMIT ?
+		`, afterSeq, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DesktopEvent
+	for rows.Next() {
+		var (
+			ev         DesktopEvent
+			rawPayload string
+			rawTime    string
+		)
+		if err := rows.Scan(&ev.SeqID, &ev.ChatID, &ev.Type, &rawPayload, &rawTime); err != nil {
+			return nil, err
+		}
+		ev.Payload = json.RawMessage(rawPayload)
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			ev.CreatedAt = ts
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// LatestDesktopSeq returns the highest persisted desktop event seq_id (0 when empty).
+func (s *Store) LatestDesktopSeq(ctx context.Context) (int64, error) {
+	var seq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq_id) FROM desktop_events`).Scan(&seq); err != nil {
+		return 0, err
+	}
+	if !seq.Valid {
+		return 0, nil
+	}
+	return seq.Int64, nil
+}
+
+// ClaimDesktopIdempotency atomically records an idempotency key and returns true on first use,
+// or false when the same key was already processed (preventing duplicate button/message execution).
+func (s *Store) ClaimDesktopIdempotency(ctx context.Context, key, chatID string) (bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return true, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO desktop_idempotency (idem_key, chat_id, created_at)
+		VALUES (?, ?, ?)
+	`, key, chatID, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
