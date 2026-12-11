@@ -700,18 +700,29 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 		}
 		if extMsgID != "" {
 			var existingID int64
-			var existingContent string
+			var existingContent, existingMentionsRaw string
 			err := tx.QueryRow(`
-				SELECT id, content FROM group_messages
+				SELECT id, content, mentions_json FROM group_messages
 				WHERE platform = ? AND chat_id = ? AND ext_msg_id = ?
-			`, platform, chatID, extMsgID).Scan(&existingID, &existingContent)
+			`, platform, chatID, extMsgID).Scan(&existingID, &existingContent, &existingMentionsRaw)
 			if err == nil {
-				// Upgrade placeholder or empty text if this instance transcribed a voice message.
+				var existingMentions []string
+				_ = json.Unmarshal([]byte(existingMentionsRaw), &existingMentions)
+				mergedMentions := normalizeMentions(existingContent, append(append([]string(nil), existingMentions...), mentions...))
+
+				// Upgrade placeholder/empty text (e.g. voice transcript) or merge per-bot @mention metadata.
 				if content != "" && (existingContent == "" || (strings.HasPrefix(existingContent, "（语音消息") && !strings.HasPrefix(content, "（语音消息"))) {
+					mergedMentions = normalizeMentions(content, append(mergedMentions, mentions...))
+					mBytes, _ := json.Marshal(mergedMentions)
 					_, _ = tx.Exec(`
 						UPDATE group_messages SET content = ?, mentions_json = ? WHERE id = ?
-					`, content, string(mentionsRaw), existingID)
+					`, content, string(mBytes), existingID)
 					existingContent = content
+				} else if len(mergedMentions) > len(existingMentions) {
+					mBytes, _ := json.Marshal(mergedMentions)
+					_, _ = tx.Exec(`
+						UPDATE group_messages SET mentions_json = ? WHERE id = ?
+					`, string(mBytes), existingID)
 				}
 				if forceDiscuss {
 					_, _ = tx.Exec(`UPDATE group_rooms SET round_force_all = 1 WHERE platform = ? AND chat_id = ?`, platform, chatID)
@@ -725,7 +736,7 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 					SenderID:   userID,
 					SenderName: senderName,
 					Content:    existingContent,
-					Mentions:   mentions,
+					Mentions:   mergedMentions,
 					CreatedAt:  time.UnixMilli(nowMS),
 				}
 				return nil
@@ -817,10 +828,11 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 			return nil
 		}
 
-		lastUserID, hasUser, err := loadLastUserMessageIDTx(tx, platform, chatID)
+		lastUserMsg, hasUser, err := loadLastUserMessageTx(tx, platform, chatID)
 		if err != nil || !hasUser {
 			return err
 		}
+		lastUserID := lastUserMsg.ID
 
 		lastSeenID, lastRepliedID, err := loadCursorTx(tx, platform, chatID, agentID)
 		if err != nil {
@@ -839,18 +851,35 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 			sort.Slice(peers, func(i, j int) bool { return peers[i].AgentID < peers[j].AgentID })
 		}
 
-		targets := resolveMentionedAgents(latest, peers)
-		if len(targets) > 0 {
-			if !containsString(targets, agentID) {
+		latestTargets := resolveMentionedAgents(latest, peers)
+		userTargets := resolveMentionedAgents(lastUserMsg, peers)
+		if len(latestTargets) > 0 {
+			if !containsString(latestTargets, agentID) {
 				return nil
 			}
 			// Deterministic ordering among co-mentioned agents: wait if an earlier mentioned peer hasn't evaluated latest.ID yet.
-			for _, otherID := range targets {
+			for _, otherID := range latestTargets {
 				if otherID == agentID {
 					break
 				}
 				_, otherReplied, cErr := loadCursorTx(tx, platform, chatID, otherID)
 				if cErr == nil && otherReplied < latest.ID {
+					return nil
+				}
+			}
+		} else if !room.RoundForceAll && len(userTargets) > 0 {
+			// When the user's latest message explicitly @mentioned specific bot(s), restrict this round
+			// strictly to those mentioned bot(s) even in roundtable mode (unless an agent reply above
+			// actively @mentioned another peer in latestTargets to hand off the baton).
+			if !containsString(userTargets, agentID) || lastRepliedID >= lastUserID {
+				return nil
+			}
+			for _, otherID := range userTargets {
+				if otherID == agentID {
+					break
+				}
+				_, otherReplied, cErr := loadCursorTx(tx, platform, chatID, otherID)
+				if cErr == nil && otherReplied < lastUserID {
 					return nil
 				}
 			}
@@ -1077,20 +1106,29 @@ func loadLatestMessageTx(tx *txConn, platform, chatID string) (Message, bool, er
 	return m, true, nil
 }
 
-func loadLastUserMessageIDTx(tx *txConn, platform, chatID string) (int64, bool, error) {
-	var id int64
+func loadLastUserMessageTx(tx *txConn, platform, chatID string) (Message, bool, error) {
+	var (
+		m    Message
+		mRaw string
+		ms   int64
+	)
 	err := tx.QueryRow(`
-		SELECT id FROM group_messages
+		SELECT id, ext_msg_id, sender_type, sender_id, sender_name, content, mentions_json, created_ms
+		FROM group_messages
 		WHERE platform = ? AND chat_id = ? AND sender_type = 'user'
 		ORDER BY id DESC LIMIT 1
-	`, platform, chatID).Scan(&id)
+	`, platform, chatID).Scan(&m.ID, &m.ExtMsgID, &m.SenderType, &m.SenderID, &m.SenderName, &m.Content, &mRaw, &ms)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return Message{}, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return Message{}, false, err
 	}
-	return id, true, nil
+	m.Platform = platform
+	m.ChatID = chatID
+	m.CreatedAt = time.UnixMilli(ms)
+	_ = json.Unmarshal([]byte(mRaw), &m.Mentions)
+	return m, true, nil
 }
 
 func loadCursorTx(tx *txConn, platform, chatID, agentID string) (lastSeen, lastReplied int64, err error) {
@@ -1231,6 +1269,9 @@ func matchesPeerToken(p PeerInfo, tok string) bool {
 		return true
 	}
 	if p.AgentID == "opencode" && tok == "oc" {
+		return true
+	}
+	if p.AgentID == "codex" && tok == "chatgpt" {
 		return true
 	}
 	return false

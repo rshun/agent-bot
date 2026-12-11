@@ -174,3 +174,113 @@ func TestKnownRoomChatIDsDoesNotCreateMissingDBAndListsAllRooms(t *testing.T) {
 		t.Fatalf("KnownRoomChatIDs = %#v, want %#v", got, want)
 	}
 }
+
+func TestRoundtableUserMentionRestrictsToNamedBotUnlessBatonHandedOff(t *testing.T) {
+	ctx := context.Background()
+	bus, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	const plat = "telegram"
+	const chatID = "-100123456#topic:9"
+
+	if _, err := bus.SetRoomEnabled(ctx, plat, chatID, true, ModeRoundtable, 6); err != nil {
+		t.Fatal(err)
+	}
+	_ = bus.RegisterPeer(ctx, plat, chatID, PeerInfo{AgentID: "antigravity", DisplayName: "Antigravity", BotUsername: "agy_bot"})
+	_ = bus.RegisterPeer(ctx, plat, chatID, PeerInfo{AgentID: "codex", DisplayName: "Codex", BotUsername: "rshun_bot"})
+	_ = bus.RegisterPeer(ctx, plat, chatID, PeerInfo{AgentID: "grok", DisplayName: "Grok", BotUsername: "grok_bot"})
+
+	// Case 1: User explicitly @mentions ONLY @rshun_bot (codex) in roundtable mode.
+	// Neither antigravity (even though "antigravity" < "codex") nor grok may speak — BEFORE or AFTER codex replies without @mention!
+	_, _, err = bus.RecordUserMessage(ctx, plat, chatID, "m1", "u1", "Alice", "@rshun_bot 帮我检查这段配置", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "antigravity", 30*time.Second); turn != nil {
+		t.Fatalf("unmentioned antigravity must not acquire turn when user @mentioned codex, got %+v", turn)
+	}
+	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); turn != nil {
+		t.Fatalf("unmentioned grok must not acquire turn when user @mentioned codex, got %+v", turn)
+	}
+
+	codexTurn, err := bus.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second)
+	if err != nil || codexTurn == nil {
+		t.Fatalf("expected mentioned codex to acquire turn, err=%v", err)
+	}
+	// Codex replies WITHOUT mentioning any other bot.
+	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "codex", codexTurn.LeaseToken, codexTurn.LatestID, "Codex", "配置检查完毕，没有任何问题。", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even in roundtable mode, neither antigravity nor grok may jump in after codex's non-handoff reply!
+	for _, peer := range []string{"antigravity", "codex", "grok"} {
+		if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, peer, 30*time.Second); turn != nil {
+			t.Fatalf("expected round to end after mentioned bot replied without handoff, but %s acquired turn %+v", peer, turn)
+		}
+	}
+
+	// Case 2: User @mentions @rshun_bot, and codex actively @grok_bot to hand off the baton -> grok speaks, antigravity still stays silent!
+	_, _, err = bus.RecordUserMessage(ctx, plat, chatID, "m2", "u1", "Alice", "@rshun_bot 先看实现，有需要可以叫别人", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexTurn2, err := bus.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second)
+	if err != nil || codexTurn2 == nil {
+		t.Fatalf("expected codex to acquire m2 turn, err=%v", err)
+	}
+	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "codex", codexTurn2.LeaseToken, codexTurn2.LatestID, "Codex", "代码实现没问题，@grok_bot 你来评估一下压测指标？", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmentioned antigravity still cannot jump in!
+	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "antigravity", 30*time.Second); turn != nil {
+		t.Fatalf("antigravity was neither mentioned by user nor handed baton, got %+v", turn)
+	}
+	grokTurn, err := bus.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second)
+	if err != nil || grokTurn == nil {
+		t.Fatalf("expected grok to acquire baton-handoff turn, err=%v", err)
+	}
+	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "grok", grokTurn.LeaseToken, grokTurn.LatestID, "Grok", "压测 QPS 足够，无需扩容。", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// After grok finishes without handing off further, nobody else (including antigravity and codex) speaks!
+	for _, peer := range []string{"antigravity", "codex", "grok"} {
+		if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, peer, 30*time.Second); turn != nil {
+			t.Fatalf("expected baton handoff round to settle cleanly, but %s acquired turn %+v", peer, turn)
+		}
+	}
+
+	// Case 3: User co-mentions TWO bots ("@grok_bot @agy_bot") -> both mentioned bots speak in deterministic order, while unmentioned codex stays silent!
+	// Also test cross-bot mention merging when the first bot to record extMsgID didn't carry platform mention metadata.
+	_, _, _ = bus.RecordUserMessage(ctx, plat, chatID, "m3", "u1", "Alice", "请两位看看", nil, false)
+	_, _, _ = bus.RecordUserMessage(ctx, plat, chatID, "m3", "u1", "Alice", "请两位看看", []string{"grok_bot", "agy_bot"}, false)
+
+	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second); turn != nil {
+		t.Fatalf("unmentioned codex must not speak on m3, got %+v", turn)
+	}
+	agyTurn, err := bus.TryAcquireTurn(ctx, plat, chatID, "antigravity", 30*time.Second)
+	if err != nil || agyTurn == nil {
+		t.Fatalf("expected antigravity (first of co-mentioned pair) to speak first, err=%v", err)
+	}
+	_, _, _ = bus.CompleteTurn(ctx, plat, chatID, "antigravity", agyTurn.LeaseToken, agyTurn.LatestID, "Antigravity", "前端侧没问题。", nil)
+
+	// Even though antigravity did not @grok_bot in its reply, grok_bot WAS co-mentioned by the user in m3 so grok gets its turn, while codex still stays silent!
+	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second); turn != nil {
+		t.Fatalf("unmentioned codex must still stay silent after antigravity's reply, got %+v", turn)
+	}
+	grokTurn2, err := bus.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second)
+	if err != nil || grokTurn2 == nil {
+		t.Fatalf("expected co-mentioned grok to get its turn after antigravity, err=%v", err)
+	}
+	_, _, _ = bus.CompleteTurn(ctx, plat, chatID, "grok", grokTurn2.LeaseToken, grokTurn2.LatestID, "Grok", "后端侧也没问题。", nil)
+
+	for _, peer := range []string{"antigravity", "codex", "grok"} {
+		if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, peer, 30*time.Second); turn != nil {
+			t.Fatalf("expected co-mention round to end cleanly, but %s acquired turn %+v", peer, turn)
+		}
+	}
+}

@@ -20,7 +20,7 @@ const groupUsageText = `多 Agent 群聊指令用法：
 /group on / /group off
     开启或暂停本群的多 Agent 聊天互通
 /group mode roundtable
-    智能圆桌模式（默认：未 @ 时依次发言、无新观点自动静默；有 @ 时点名优先）
+    智能圆桌模式（默认：未 @ 时依次发言、无新观点自动静默；有 @ 时本轮仅被点名 Agent 响应，除非其回复中主动 @ 同伴交棒）
 /group mode mention
     仅点名模式（平时仅被 @ 的 Agent 发言；发 /discuss 才全员圆桌）
 /group max <1..12>
@@ -530,7 +530,7 @@ func formatGroupStatusCard(header, chatID string, st group.RoomState, peers []gr
 	b.WriteString("👥 多 Agent 群聊控制台\n")
 	fmt.Fprintf(&b, "- 群组 ID：%s\n", chatID)
 	fmt.Fprintf(&b, "- 互通状态：%s\n", onOffText(st.Enabled))
-	modeDesc := "智能圆桌接力（roundtable：未 @ 时依次补充，有 @ 点名优先）"
+	modeDesc := "智能圆桌接力（roundtable：未 @ 时依次补充；有 @ 时仅被点名者响应，可 @ 同伴交棒）"
 	if st.Mode == group.ModeMention {
 		modeDesc = "仅点名触发（mention：仅 @某Bot 或发 /discuss 时发言）"
 	}
