@@ -245,6 +245,9 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 		return
 	}
 	in.Text = text
+	if s.tryHandleApprovalInbound(ctx, in, out) {
+		return
+	}
 
 	if s.GroupBus != nil {
 		_ = s.GroupBus.RegisterPeer(ctx, in.Platform, in.ChatID, s.myPeerInfo(in.Platform))
@@ -306,6 +309,7 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 				}
 				return
 			case "/reset", "/new":
+				s.clearSessionApprovals(in.Platform, in.ChatID)
 				if s.Store != nil {
 					_ = s.Store.ClearSession(ctx, in.Platform, in.ChatID)
 				}

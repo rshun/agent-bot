@@ -27,6 +27,7 @@ type ActivityWatchdog struct {
 	idleWindow time.Duration
 
 	lastActive atomic.Int64
+	suspended  atomic.Int32
 	cause      atomic.Int32
 	stopOnce   sync.Once
 	done       chan struct{}
@@ -73,6 +74,11 @@ func NewActivityWatchdog(parent context.Context, maxTimeout, idleTimeout time.Du
 				case <-baseCtx.Done():
 					return
 				case <-timer.C:
+					if w.suspended.Load() > 0 {
+						w.Touch()
+						timer.Reset(idleTimeout)
+						continue
+					}
 					elapsed := time.Since(time.Unix(0, w.lastActive.Load()))
 					if elapsed >= idleTimeout {
 						if w.cause.CompareAndSwap(int32(TimeoutNone), int32(TimeoutIdle)) {
@@ -102,6 +108,23 @@ func (w *ActivityWatchdog) Context() context.Context {
 func (w *ActivityWatchdog) Touch() {
 	if w != nil {
 		w.lastActive.Store(time.Now().UnixNano())
+	}
+}
+
+// SuspendIdle temporarily pauses idle-timeout enforcement while waiting on human
+// in-chat approval and returns an idempotent resume callback that resets the idle clock.
+func (w *ActivityWatchdog) SuspendIdle() func() {
+	if w == nil {
+		return func() {}
+	}
+	w.suspended.Add(1)
+	w.Touch()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.Touch()
+			w.suspended.Add(-1)
+		})
 	}
 }
 
@@ -172,6 +195,40 @@ var defaultNonInteractiveEnv = [][2]string{
 	{"DEBIAN_FRONTEND", "noninteractive"},
 	{"NPM_CONFIG_YES", "true"},
 	{"PIP_NO_INPUT", "1"},
+}
+
+// MergeEnv merges override KEY=VALUE entries onto base, replacing any prior entry
+// with the same key (matching PATH case-insensitively across platforms) so child
+// processes never see ambiguous duplicate environment keys.
+func MergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		out := make([]string, len(base))
+		copy(out, base)
+		return out
+	}
+	normKey := func(kv string) string {
+		k, _, _ := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if strings.EqualFold(k, "PATH") {
+			return "PATH"
+		}
+		return k
+	}
+	overrideSet := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		if k := normKey(kv); k != "" {
+			overrideSet[k] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		if overrideSet[normKey(kv)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, overrides...)
+	return out
 }
 
 // AppendNonInteractiveEnv appends standard headless environment defaults to env

@@ -37,11 +37,13 @@ type Turn struct {
 	CheckFile     func(path string) (File, error)
 	Pronounce     func(ctx context.Context, text, lang string) (File, string, error)
 	FetchWebImage func(ctx context.Context, url, caption string) (File, error)
+	Approve       func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
 	MaxFiles      int // 0 means 10
 
-	mu      sync.Mutex
-	reacted bool
-	files   []File
+	mu            sync.Mutex
+	reacted       bool
+	files         []File
+	idleSuspender func() func()
 }
 
 // Reacted reports whether a reaction was sent. It is safe to call after the turn ends.
@@ -167,10 +169,11 @@ func (s *Server) lookup(token string) *Turn {
 	return found
 }
 
-// Handler returns the HTTP handler serving /mcp.
+// Handler returns the HTTP handler serving /mcp and /approval/request.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.serveMCP)
+	mux.HandleFunc("/approval/request", s.serveApproval)
 	return mux
 }
 

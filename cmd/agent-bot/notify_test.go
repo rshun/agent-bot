@@ -72,6 +72,10 @@ func TestParseCLI(t *testing.T) {
 	if err != nil || inv.Mode != modeRunTask || inv.TaskID != 42 {
 		t.Fatalf("run-task: %#v, err=%v", inv, err)
 	}
+	inv, err = parseCLI([]string{"risk-shim", "git", "push", "origin", "feat/demo"})
+	if err != nil || inv.Mode != modeRiskShim || !reflect.DeepEqual(inv.ShimArgs, []string{"git", "push", "origin", "feat/demo"}) {
+		t.Fatalf("risk-shim: %#v, err=%v", inv, err)
+	}
 	inv, err = parseCLI([]string{"run-task", "42", "--data-dir", "/srv/data", "--env-file", "/srv/.env"})
 	if err != nil || inv.Mode != modeRunTask || inv.TaskID != 42 || inv.DataDir != "/srv/data" || inv.EnvFile != "/srv/.env" {
 		t.Fatalf("run-task flags after: %#v, err=%v", inv, err)

@@ -693,6 +693,7 @@ func (s *Service) importCommand(ctx context.Context, in platform.Inbound, arg st
 			if err := s.Store.ActivateSession(ctx, in.Platform, in.ChatID, saved); err != nil {
 				return "", err
 			}
+			s.clearSessionApprovals(in.Platform, in.ChatID)
 			_ = s.Store.DeleteSetting(ctx, importSeedSettingKey(in.Platform, in.ChatID))
 			s.recordAudit(ctx, in, saved.SessionID, "import", "session_import_native", title,
 				fmt.Sprintf("engine=%s session=%s", curEngine, saved.SessionID))
@@ -708,6 +709,7 @@ func (s *Service) importCommand(ctx context.Context, in platform.Inbound, arg st
 	if err := s.Store.ClearSession(ctx, in.Platform, in.ChatID); err != nil {
 		return "", err
 	}
+	s.clearSessionApprovals(in.Platform, in.ChatID)
 	targetModel := ""
 	if chat, err := s.Store.Chat(ctx, in.Platform, in.ChatID); err == nil {
 		targetModel = chat.Model
