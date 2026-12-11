@@ -314,7 +314,7 @@ func (c *Client) buildArgs(opts ReplyOptions) ([]string, string, func(), error) 
 		}
 		schemaPath := f.Name()
 		tempFiles = append(tempFiles, schemaPath)
-		if _, err := f.WriteString(opts.JSONSchema); err != nil {
+		if _, err := f.WriteString(sanitizeJSONSchema(opts.JSONSchema)); err != nil {
 			_ = f.Close()
 			cleanup()
 			return nil, "", func() {}, err
@@ -370,6 +370,79 @@ func (c *Client) buildArgs(opts ReplyOptions) ([]string, string, func(), error) 
 
 	fullPrompt := formatFullPrompt(opts, imagePaths)
 	return args, fullPrompt, cleanup, nil
+}
+
+// sanitizeJSONSchema recursively strips empty-string "" items from JSON Schema
+// enum arrays before passing --json-schema to Antigravity, because Gemini's
+// GenerateContentRequest API rejects empty enum entries with HTTP 400.
+// If removing "" leaves an enum array empty, the enum constraint is dropped.
+func sanitizeJSONSchema(raw string) string {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return raw
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return raw
+	}
+	cleaned, changed := sanitizeSchemaNode(root)
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(cleaned)
+	if err != nil {
+		return raw
+	}
+	return string(out)
+}
+
+func sanitizeSchemaNode(v any) (any, bool) {
+	switch node := v.(type) {
+	case map[string]any:
+		changed := false
+		if rawEnum, ok := node["enum"].([]any); ok {
+			filtered := make([]any, 0, len(rawEnum))
+			removed := len(rawEnum) == 0
+			for _, item := range rawEnum {
+				if s, isStr := item.(string); isStr && s == "" {
+					removed = true
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			if removed {
+				changed = true
+				if len(filtered) == 0 {
+					delete(node, "enum")
+				} else {
+					node["enum"] = filtered
+				}
+			}
+		}
+		for k, val := range node {
+			if k == "enum" {
+				continue
+			}
+			if cleanVal, subChanged := sanitizeSchemaNode(val); subChanged {
+				node[k] = cleanVal
+				changed = true
+			}
+		}
+		return node, changed
+	case []any:
+		changed := false
+		for i, elem := range node {
+			if cleanElem, subChanged := sanitizeSchemaNode(elem); subChanged {
+				node[i] = cleanElem
+				changed = true
+			}
+		}
+		return node, changed
+	default:
+		return v, false
+	}
 }
 
 func encodeStreamUserMessage(prompt string) ([]byte, error) {

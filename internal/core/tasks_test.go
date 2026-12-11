@@ -1,9 +1,15 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,11 +17,150 @@ import (
 	"time"
 
 	engpkg "github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/engine/antigravity"
 	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/schedule"
 	"github.com/rshun/agent-bot/internal/store"
 )
+
+func TestMain(m *testing.M) {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
+	if base == "agy" && os.Getenv("AGY_FAKE_CLI") == "1" {
+		runFakeAgyCLI(os.Args[1:])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func runFakeAgyCLI(args []string) {
+	var schemaPath string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--json-schema" {
+			schemaPath = args[i+1]
+			break
+		}
+	}
+	if schemaPath != "" {
+		rawSchema, err := os.ReadFile(schemaPath)
+		if err != nil {
+			emitFakeAgyError("read schema: " + err.Error())
+			os.Exit(1)
+		}
+		var doc any
+		if err := json.Unmarshal(rawSchema, &doc); err != nil {
+			emitFakeAgyError("invalid schema json: " + err.Error())
+			os.Exit(1)
+		}
+		if badPath := findEmptyEnumPath("$", doc); badPath != "" {
+			emitFakeAgyError("INVALID_ARGUMENT (code 400): " + badPath + ": cannot be empty")
+			os.Exit(1)
+		}
+	}
+
+	stdinBytes, _ := io.ReadAll(os.Stdin)
+	var envelope struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	_ = json.Unmarshal(bytes.TrimSpace(stdinBytes), &envelope)
+	prompt := envelope.Message.Content
+	reqText := prompt
+	if idx := strings.LastIndex(prompt, "\nRequest: "); idx >= 0 {
+		reqText = strings.TrimSpace(prompt[idx+len("\nRequest: "):])
+	}
+
+	var respJSON string
+	switch {
+	case strings.Contains(reqText, "只发飞书"):
+		respJSON = `{"action":"create","task_id":0,"kind":"daily","at":"","time":"09:00","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"feishu","prompt":"总结科技早报","summary":"每天 09:00：总结科技早报","error":""}`
+	case strings.Contains(reqText, "改成只推钉钉"):
+		respJSON = `{"action":"update","task_id":1,"kind":"none","at":"","time":"","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"dingtalk","prompt":"","summary":"","error":""}`
+	case strings.Contains(reqText, "每天晚上六点汇总日报"):
+		respJSON = `{"action":"create","task_id":0,"kind":"daily","at":"","time":"18:00","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"none","prompt":"汇总日报","summary":"每天 18:00：汇总日报","error":""}`
+	default:
+		respJSON = `{"action":"none","task_id":0,"kind":"none","at":"","time":"","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"none","prompt":"","summary":"","error":""}`
+	}
+
+	resLine, _ := json.Marshal(map[string]any{
+		"event": "result",
+		"result": map[string]any{
+			"conversation_id": "conv-agy-schedule",
+			"status":          "SUCCESS",
+			"response":        respJSON,
+		},
+	})
+	fmt.Println(`{"event":"init","conversation_id":"conv-agy-schedule"}`)
+	fmt.Println(string(resLine))
+	os.Exit(0)
+}
+
+func findEmptyEnumPath(path string, node any) string {
+	switch v := node.(type) {
+	case map[string]any:
+		if rawEnum, ok := v["enum"].([]any); ok {
+			if len(rawEnum) == 0 {
+				return path + ".enum"
+			}
+			for i, item := range rawEnum {
+				if s, isStr := item.(string); isStr && s == "" {
+					return fmt.Sprintf("%s.enum[%d]", path, i)
+				}
+			}
+		}
+		for k, child := range v {
+			if hit := findEmptyEnumPath(path+"."+k, child); hit != "" {
+				return hit
+			}
+		}
+	case []any:
+		for i, child := range v {
+			if hit := findEmptyEnumPath(fmt.Sprintf("%s[%d]", path, i), child); hit != "" {
+				return hit
+			}
+		}
+	}
+	return ""
+}
+
+func emitFakeAgyError(msg string) {
+	line, _ := json.Marshal(map[string]any{
+		"event": "result",
+		"result": map[string]any{
+			"conversation_id": "conv-err",
+			"status":          "ERROR",
+			"error":           msg,
+		},
+	})
+	fmt.Println(string(line))
+}
+
+func stageFakeAgyBinary(t *testing.T) string {
+	t.Helper()
+	name := "agy"
+	if runtime.GOOS == "windows" {
+		name = "agy.exe"
+	}
+	dst := filepath.Join(t.TempDir(), name)
+	src, err := os.Open(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
 
 var taskZone = time.FixedZone("CST", 8*3600)
 
@@ -1132,5 +1277,49 @@ func TestRunTaskByIDConcurrentAtomicClaim(t *testing.T) {
 	gotMsgs := sent.wait(t, 1)
 	if len(gotMsgs) != 1 {
 		t.Fatalf("expected 1 delivered message, got %#v", gotMsgs)
+	}
+}
+
+func TestNaturalTaskCreateAndModifyWithAntigravityEngine(t *testing.T) {
+	t.Setenv("AGY_FAKE_CLI", "1")
+	agyBin := stageFakeAgyBinary(t)
+
+	svc, _ := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+	svc.Engine = &antigravity.Client{
+		Bin:          agyBin,
+		DefaultModel: antigravity.DefaultModels[0],
+		InboxDir:     t.TempDir(),
+		Workspace:    t.TempDir(),
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Telegram: capture{&recorder{}},
+		platform.Feishu:   capture{&recorder{}},
+		platform.DingTalk: capture{&recorder{}},
+	}
+
+	// 1. Natural-language task creation targeting Feishu (no /task prefix).
+	rec := &recorder{}
+	say(svc, rec, "每天早上9点总结科技早报，只发飞书")
+	got := rec.wait(t, 1)
+	if !strings.Contains(got[0], "已创建 #1：每天 09:00：总结科技早报") || !strings.Contains(got[0], "仅推送 飞书") {
+		t.Fatalf("expected Feishu task created without 400 error, got %q", got[0])
+	}
+
+	// 2. Natural-language task modification switching target platform to DingTalk (kind="none").
+	say(svc, rec, "把任务1改成只推钉钉")
+	got = rec.wait(t, 2)
+	if !strings.Contains(got[1], "已设置 #1（每天 09:00：总结科技早报）仅推送 钉钉") {
+		t.Fatalf("expected DingTalk platform update with kind=none, got %q", got[1])
+	}
+
+	// 3. Natural-language task creation with default all-platform delivery (target_platform="none").
+	say(svc, rec, "每天晚上六点汇总日报")
+	got = rec.wait(t, 3)
+	if !strings.Contains(got[2], "已创建 #2：每天 18:00：汇总日报") || strings.Contains(got[2], "仅推送") {
+		t.Fatalf("expected all-platform task created with target_platform=none, got %q", got[2])
 	}
 }
