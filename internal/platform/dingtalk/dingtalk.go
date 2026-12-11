@@ -764,6 +764,7 @@ func markdownTitle(text string) string {
 }
 
 func (b *Bot) sendMarkdownWithWebhook(ctx context.Context, chatID, explicitWebhook, text string) error {
+	baseChatID, _ := platform.SplitScopedChatID(chatID)
 	chunks := platform.Split(text, chunkLimit)
 	for _, chunk := range chunks {
 		if ctx.Err() != nil {
@@ -772,7 +773,7 @@ func (b *Bot) sendMarkdownWithWebhook(ctx context.Context, chatID, explicitWebho
 		title := markdownTitle(chunk)
 		wh := strings.TrimSpace(explicitWebhook)
 		if wh == "" {
-			wh = b.activeWebhook(chatID)
+			wh = b.activeWebhook(baseChatID)
 		}
 		if wh != "" {
 			if err := b.postSessionWebhook(ctx, wh, title, chunk); err == nil {
@@ -783,7 +784,7 @@ func (b *Bot) sendMarkdownWithWebhook(ctx context.Context, chatID, explicitWebho
 			"title": title,
 			"text":  chunk,
 		})
-		if err := b.sendRobotMsgKey(ctx, chatID, "sampleMarkdown", string(paramBytes)); err != nil {
+		if err := b.sendRobotMsgKey(ctx, baseChatID, "sampleMarkdown", string(paramBytes)); err != nil {
 			return err
 		}
 	}
@@ -823,7 +824,7 @@ func (b *Bot) postSessionWebhook(ctx context.Context, whURL, title, mdText strin
 }
 
 func (b *Bot) sendRobotMsgKey(ctx context.Context, chatID, msgKey, msgParam string) error {
-	target := strings.TrimSpace(chatID)
+	target, _ := platform.SplitScopedChatID(chatID)
 	if target == "" {
 		return errors.New("empty dingtalk chat_id")
 	}
@@ -956,11 +957,11 @@ func (b *Bot) OpenDM(_ context.Context, userID string) (string, error) {
 
 // IsDMChannel reports whether chatID refers to a 1:1 DingTalk private chat rather than a group (`cid...`).
 func (b *Bot) IsDMChannel(_ context.Context, chatID string) (bool, error) {
-	id := strings.TrimSpace(chatID)
+	id, threadID := platform.SplitScopedChatID(chatID)
 	if id == "" {
 		return false, nil
 	}
-	if strings.HasPrefix(id, "cid") {
+	if threadID != "" || strings.HasPrefix(id, "cid") {
 		return false, nil
 	}
 	return true, nil

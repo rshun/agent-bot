@@ -48,8 +48,9 @@ func (b *Bot) React(ctx context.Context, in platform.Inbound, emoji string) erro
 	if err != nil {
 		return err
 	}
+	baseChatID, _ := platform.SplitScopedChatID(in.ChatID)
 	_, err = b.api.MakeRequest("setMessageReaction", tgbotapi.Params{
-		"chat_id":    in.ChatID,
+		"chat_id":    baseChatID,
 		"message_id": in.MessageID,
 		"reaction":   string(reaction),
 		"is_big":     "false",

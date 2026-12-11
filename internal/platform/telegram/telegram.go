@@ -16,20 +16,23 @@ const chunkLimit = 4000
 
 // Bot receives private Telegram text messages and sends replies.
 type Bot struct {
-	api *tgbotapi.BotAPI
+	api    *tgbotapi.BotAPI
+	topics *topicTracker
 }
 
 func New(token string) (*Bot, error) {
+	topics := newTopicTracker()
 	client := &safeHTTPClient{
-		base:  &http.Client{},
-		token: token,
+		base:   &http.Client{},
+		token:  token,
+		topics: topics,
 	}
 	api, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
 	if err != nil {
 		return nil, sanitizeErr(err, token)
 	}
 	api.Debug = false
-	return &Bot{api: api}, nil
+	return &Bot{api: api, topics: topics}, nil
 }
 
 func (b *Bot) Username() string {
@@ -79,31 +82,40 @@ func (b *Bot) Run(ctx context.Context, handler func(context.Context, platform.In
 			// when that part is not a picture.
 			in.Text = strings.TrimSpace(msg.Caption)
 		}
-		group.add(in, msg.MediaGroupID, &messageReply{Bot: b, messageID: msg.MessageID})
+		group.add(in, msg.MediaGroupID, &messageReply{Bot: b, messageID: msg.MessageID, threadID: in.ThreadID})
 	}
 	return ctx.Err()
 }
 
 func (b *Bot) Send(ctx context.Context, chatID, text string) error {
-	return b.send(ctx, chatID, text, 0)
+	return b.sendInThread(ctx, chatID, "", text, 0)
 }
 
 // messageReply keeps the triggering message with its queued reply.
 type messageReply struct {
 	*Bot
 	messageID int
+	threadID  string
 }
 
 func (r *messageReply) Send(ctx context.Context, chatID, text string) error {
-	return r.Bot.send(ctx, chatID, text, r.messageID)
+	return r.Bot.sendInThread(ctx, chatID, r.threadID, text, r.messageID)
+}
+
+func (r *messageReply) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	return r.Bot.sendFileInThread(ctx, chatID, r.threadID, replyTo, f)
 }
 
 func (b *Bot) send(ctx context.Context, chatID, text string, messageID int) error {
+	return b.sendInThread(ctx, chatID, "", text, messageID)
+}
+
+func (b *Bot) sendInThread(ctx context.Context, chatID, threadID, text string, messageID int) error {
 	for _, chunk := range platform.Split(text, chunkLimit) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := b.sendOne(chatID, chunk, messageID); err != nil {
+		if _, err := b.sendOneMarkupInThread(chatID, threadID, chunk, messageID, ""); err != nil {
 			return err
 		}
 	}
@@ -118,8 +130,9 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 	if in.MessageID == "" {
 		return nil
 	}
+	baseChatID, _ := platform.SplitScopedChatID(in.ChatID)
 	_, err := b.api.MakeRequest("setMessageReaction", tgbotapi.Params{
-		"chat_id":    in.ChatID,
+		"chat_id":    baseChatID,
 		"message_id": in.MessageID,
 		"reaction":   `[{"type":"emoji","emoji":"👀"}]`,
 		"is_big":     "false",

@@ -326,6 +326,7 @@ func (b *Bot) handleEventPayload(ctx context.Context, raw json.RawMessage, handl
 	in := platform.Inbound{
 		Platform:   platform.Slack,
 		ChatID:     ev.Channel,
+		ThreadID:   strings.TrimSpace(ev.ThreadTS),
 		MessageID:  ev.TS,
 		UserID:     ev.User,
 		SenderName: ev.Username,
@@ -498,6 +499,7 @@ func (b *Bot) handleInteractivePayload(ctx context.Context, raw json.RawMessage,
 		handler(ctx, platform.Inbound{
 			Platform:          platform.Slack,
 			ChatID:            chatID,
+			ThreadID:          threadTS,
 			MessageID:         msgTS,
 			UserID:            payload.User.ID,
 			SenderName:        senderName,
@@ -670,8 +672,12 @@ func clipRunes(s string, limit int) string {
 }
 
 func (b *Bot) postMessage(ctx context.Context, chatID, threadTS, text string, blocks []map[string]any) (string, error) {
+	baseChatID, scopedThread := platform.SplitScopedChatID(chatID)
+	if strings.TrimSpace(threadTS) == "" {
+		threadTS = scopedThread
+	}
 	body := map[string]any{
-		"channel": chatID,
+		"channel": baseChatID,
 		"text":    text,
 	}
 	if threadTS != "" {
@@ -695,8 +701,9 @@ func (b *Bot) postMessage(ctx context.Context, chatID, threadTS, text string, bl
 }
 
 func (b *Bot) updateMessage(ctx context.Context, chatID, ts, text string) error {
+	baseChatID, _ := platform.SplitScopedChatID(chatID)
 	body := map[string]any{
-		"channel": chatID,
+		"channel": baseChatID,
 		"ts":      ts,
 		"text":    text,
 		"blocks":  []any{},
@@ -715,8 +722,9 @@ func (b *Bot) updateMessage(ctx context.Context, chatID, ts, text string) error 
 }
 
 func (b *Bot) deleteMessage(ctx context.Context, chatID, ts string) error {
+	baseChatID, _ := platform.SplitScopedChatID(chatID)
 	body := map[string]any{
-		"channel": chatID,
+		"channel": baseChatID,
 		"ts":      ts,
 	}
 	var resp struct {
@@ -759,12 +767,13 @@ func (b *Bot) React(ctx context.Context, in platform.Inbound, emoji string) erro
 }
 
 func (b *Bot) addReaction(ctx context.Context, channelID, ts, name string) error {
+	baseChannelID, _ := platform.SplitScopedChatID(channelID)
 	var resp struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 	}
 	err := b.apiJSON(ctx, b.botToken, "reactions.add", map[string]any{
-		"channel":   channelID,
+		"channel":   baseChannelID,
 		"timestamp": ts,
 		"name":      name,
 	}, &resp)
@@ -910,11 +919,15 @@ func (b *Bot) sendFileInThread(ctx context.Context, chatID, threadTS string, f p
 		return fmt.Errorf("slack upload binary http %d", upResp.StatusCode)
 	}
 
+	baseChatID, scopedThread := platform.SplitScopedChatID(chatID)
+	if strings.TrimSpace(threadTS) == "" {
+		threadTS = scopedThread
+	}
 	completeBody := map[string]any{
 		"files": []map[string]any{
 			{"id": urlResp.FileID, "title": name},
 		},
-		"channel_id": chatID,
+		"channel_id": baseChatID,
 	}
 	if caption := strings.TrimSpace(f.Caption); caption != "" {
 		completeBody["initial_comment"] = caption
@@ -962,10 +975,14 @@ func (b *Bot) OpenDM(ctx context.Context, userID string) (string, error) {
 
 // IsDMChannel reports whether chatID is a 1:1 Slack direct-message channel.
 func (b *Bot) IsDMChannel(ctx context.Context, chatID string) (bool, error) {
-	chatID = strings.TrimSpace(chatID)
-	if chatID == "" {
+	baseID, threadTS := platform.SplitScopedChatID(chatID)
+	if baseID == "" {
 		return false, nil
 	}
+	if threadTS != "" && !strings.HasPrefix(baseID, "D") {
+		return false, nil
+	}
+	chatID = baseID
 	if strings.HasPrefix(chatID, "D") {
 		return true, nil
 	}

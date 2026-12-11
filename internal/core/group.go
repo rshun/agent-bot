@@ -91,8 +91,29 @@ func (s *Service) isPreAllowedGroup(plat, chatID string) bool {
 	if s.AllowedGroups == nil {
 		return false
 	}
-	_, ok := s.AllowedGroups[plat][chatID]
-	return ok
+	allowed := s.AllowedGroups[plat]
+	if len(allowed) == 0 {
+		return false
+	}
+	if _, ok := allowed[chatID]; ok {
+		return true
+	}
+	if base, _ := platform.SplitScopedChatID(chatID); base != "" && base != chatID {
+		if _, ok := allowed[base]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) isPreAllowedGroupFor(in platform.Inbound) bool {
+	if s.isPreAllowedGroup(in.Platform, in.ChatID) {
+		return true
+	}
+	if p := strings.TrimSpace(in.ParentChatID); p != "" && s.isPreAllowedGroup(in.Platform, p) {
+		return true
+	}
+	return false
 }
 
 func (s *Service) isGroupAdmin(in platform.Inbound) bool {
@@ -148,12 +169,32 @@ func (s *Service) claimSharedGroupCommand(ctx context.Context, in platform.Inbou
 }
 
 func (s *Service) localGroupEnabled(ctx context.Context, plat, chatID string) bool {
+	return s.localGroupEnabledWithParent(ctx, plat, chatID, "")
+}
+
+func (s *Service) localGroupEnabledWithParent(ctx context.Context, plat, chatID, parentChatID string) bool {
 	if s.Store != nil {
 		if v, ok, err := s.Store.Setting(ctx, "group_enabled:"+plat+":"+chatID); err == nil && ok {
 			return v == "on"
 		}
+		if base, _ := platform.SplitScopedChatID(chatID); base != "" && base != chatID {
+			if v, ok, err := s.Store.Setting(ctx, "group_enabled:"+plat+":"+base); err == nil && ok {
+				return v == "on"
+			}
+		}
+		if p := strings.TrimSpace(parentChatID); p != "" && p != chatID {
+			if v, ok, err := s.Store.Setting(ctx, "group_enabled:"+plat+":"+p); err == nil && ok {
+				return v == "on"
+			}
+		}
 	}
-	return s.isPreAllowedGroup(plat, chatID)
+	if s.isPreAllowedGroup(plat, chatID) {
+		return true
+	}
+	if p := strings.TrimSpace(parentChatID); p != "" && s.isPreAllowedGroup(plat, p) {
+		return true
+	}
+	return false
 }
 
 func (s *Service) setLocalGroupEnabled(ctx context.Context, plat, chatID string, enabled bool) error {
@@ -174,7 +215,13 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 		return
 	}
 	if s.Store != nil && in.ChatID != "" {
-		_ = s.Store.RegisterGroupChats(ctx, in.Platform, in.ChatID)
+		baseID := in.PhysicalChatID()
+		if baseID != "" && baseID != in.ChatID {
+			_ = s.Store.RegisterGroupChats(ctx, in.Platform, in.ChatID, baseID)
+		} else {
+			_ = s.Store.RegisterGroupChats(ctx, in.Platform, in.ChatID)
+		}
+		s.autoRegisterInboundDestination(ctx, in)
 	}
 	if s.upgrading.Load() {
 		return
@@ -198,7 +245,19 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 		return
 	}
 
-	room, err := s.GroupBus.EnsureRoom(ctx, in.Platform, in.ChatID, s.isPreAllowedGroup(in.Platform, in.ChatID), s.defaultGroupMode(), s.defaultGroupMaxTurns())
+	defaultEnabled := s.isPreAllowedGroupFor(in)
+	if !defaultEnabled {
+		parentID := in.PhysicalChatID()
+		if parentID == in.ChatID && strings.TrimSpace(in.ParentChatID) != "" {
+			parentID = strings.TrimSpace(in.ParentChatID)
+		}
+		if parentID != "" && parentID != in.ChatID {
+			if parentRoom, pErr := s.GroupBus.EnsureRoom(ctx, in.Platform, parentID, false, s.defaultGroupMode(), s.defaultGroupMaxTurns()); pErr == nil && parentRoom.Enabled {
+				defaultEnabled = true
+			}
+		}
+	}
+	room, err := s.GroupBus.EnsureRoom(ctx, in.Platform, in.ChatID, defaultEnabled, s.defaultGroupMode(), s.defaultGroupMaxTurns())
 	if err != nil {
 		slog.Error("ensure group room failed", "chat", in.ChatID, "err", err)
 		return
@@ -211,6 +270,13 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 			}
 			if cmd == "/group" {
 				s.handleGroupAdminCommand(ctx, in, out, targetBot, arg, room)
+				return
+			}
+			if cmd == "/dest" || (cmd == "/task" && isTaskDestSubcommand(arg)) {
+				if !s.claimSharedGroupCommand(ctx, in, targetBot) {
+					return
+				}
+				s.enqueuePrivateOrDirectCommand(ctx, in, out)
 				return
 			}
 			if !room.Enabled {
@@ -313,9 +379,13 @@ func (s *Service) handleGroupWithoutBus(ctx context.Context, in platform.Inbound
 				}
 				return
 			}
+			if cmd == "/dest" || (cmd == "/task" && isTaskDestSubcommand(arg)) {
+				s.enqueuePrivateOrDirectCommand(ctx, in, out)
+				return
+			}
 		}
 	}
-	if !s.localGroupEnabled(ctx, in.Platform, in.ChatID) {
+	if !s.localGroupEnabledWithParent(ctx, in.Platform, in.ChatID, in.ParentChatID) {
 		return
 	}
 	s.enqueuePrivateOrDirectCommand(ctx, in, out)

@@ -440,7 +440,30 @@ func (b *Bot) onMessage(_ *discordgo.Session, m *discordgo.MessageCreate) {
 	if !ok || b.handler == nil {
 		return
 	}
+	b.enrichThreadMeta(&in)
 	b.handler(b.context(), in, &messageReply{Bot: b, messageID: in.MessageID})
+}
+
+func (b *Bot) enrichThreadMeta(in *platform.Inbound) {
+	if b == nil || b.session == nil || in == nil || !in.IsGroup || in.ChatID == "" {
+		return
+	}
+	var ch *discordgo.Channel
+	if b.session.State != nil {
+		ch, _ = b.session.State.Channel(in.ChatID)
+	}
+	if ch == nil {
+		ch, _ = b.session.Channel(in.ChatID, discordgo.WithContext(b.context()))
+	}
+	if ch == nil {
+		return
+	}
+	if ch.IsThread() {
+		in.ParentChatID = strings.TrimSpace(ch.ParentID)
+		in.TopicName = strings.TrimSpace(ch.Name)
+	} else if strings.TrimSpace(ch.Name) != "" {
+		in.TopicName = strings.TrimSpace(ch.Name)
+	}
 }
 
 func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -473,6 +496,7 @@ func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate
 		Text:              commandText(i.ApplicationCommandData()),
 		TextMessage:       true,
 	}
+	b.enrichThreadMeta(&in)
 	var flags discordgo.MessageFlags
 	if !isGroup {
 		flags = discordgo.MessageFlagsEphemeral

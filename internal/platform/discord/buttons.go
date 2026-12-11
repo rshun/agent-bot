@@ -199,5 +199,6 @@ func (b *Bot) onComponentInteraction(s *discordgo.Session, i *discordgo.Interact
 		Text:              cmd,
 		TextMessage:       true,
 	}
+	b.enrichThreadMeta(&in)
 	b.handler(b.context(), in, &messageReply{Bot: b, messageID: msgID})
 }

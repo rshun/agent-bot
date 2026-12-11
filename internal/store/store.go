@@ -59,8 +59,34 @@ type Task struct {
 	Paused   bool
 	// Script is the absolute path of a local script run instead of a Codex prompt; empty for prompt tasks.
 	Script string
-	// TargetPlatform restricts delivery to one platform ("telegram" or "discord"); empty means all configured platforms.
+	// TargetPlatform restricts delivery to one platform ("telegram", "discord", "slack", "feishu", "dingtalk");
+	// empty means all configured platforms (when TargetChatID is also empty).
 	TargetPlatform string
+	// TargetChatID optionally pins delivery to a specific authorized group/channel or chat ID
+	// instead of private DMs. Empty means default private-DM delivery.
+	TargetChatID string
+	// TargetThreadID optionally pins delivery to a specific forum topic or thread inside TargetChatID.
+	TargetThreadID string
+	// TargetLabel stores a human-readable destination name (such as "技术" or "Amazon") for /task list.
+	TargetLabel string
+}
+
+// Destination maps a human-readable topic or group alias (such as "技术" or "Amazon")
+// to a concrete platform chat and optional topic/thread ID.
+type Destination struct {
+	Platform    string
+	Alias       string
+	DisplayName string
+	ChatID      string
+	ThreadID    string
+	UpdatedAt   time.Time
+}
+
+// NormalizeDestinationAlias normalizes a topic/group destination name for case-insensitive lookup.
+func NormalizeDestinationAlias(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimLeft(s, "#＃")
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 // Memory is one persistent user instruction or fact scoped to a chat.
@@ -243,6 +269,16 @@ func (s *Store) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS bg_tasks_chat ON bg_tasks (platform, chat_id, id DESC);
 		CREATE INDEX IF NOT EXISTS bg_tasks_status ON bg_tasks (status, id ASC);
+		CREATE TABLE IF NOT EXISTS destinations (
+			platform TEXT NOT NULL,
+			alias TEXT NOT NULL,
+			display_name TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			thread_id TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (platform, alias)
+		);
+		CREATE INDEX IF NOT EXISTS destinations_loc ON destinations (platform, chat_id, thread_id);
 	`)
 	if err != nil {
 		return err
@@ -274,6 +310,17 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	for _, col := range []string{"target_chat_id", "target_thread_id", "target_label"} {
+		hasCol, colErr := s.hasColumn("tasks", col)
+		if colErr != nil {
+			return colErr
+		}
+		if !hasCol {
+			if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
 	hasChatIsGroup, err := s.hasColumn("chats", "is_group")
 	if err != nil {
 		return err
@@ -297,6 +344,9 @@ func IsPlatformGroupChatID(platform, chatID string) bool {
 	id := strings.TrimSpace(chatID)
 	if id == "" {
 		return false
+	}
+	if strings.Contains(id, "#topic:") {
+		return true
 	}
 	switch plat {
 	case "telegram":
@@ -468,6 +518,27 @@ func (s *Store) SetModel(ctx context.Context, platform, chatID, model string) er
 	return s.upsert(ctx, platform, chatID, chat.SessionID, model, chat.Sandbox, chat.LastUsage, chat.IsGroup)
 }
 
+// SetModelAll updates the persisted default model and switches every existing private, group,
+// and topic conversation in chats to model, returning the number of updated conversation rows.
+func (s *Store) SetModelAll(ctx context.Context, model string) (int64, error) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return 0, fmt.Errorf("empty model name")
+	}
+	s.SetDefaultModel(model)
+	if err := s.PutSetting(ctx, "default_model", model); err != nil {
+		return 0, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE chats SET model = ?, updated_at = ?`,
+		model, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // SetSession updates the session ID and keeps the sandbox profile it was created with.
 func (s *Store) SetSession(ctx context.Context, platform, chatID, sessionID string) error {
 	chat, err := s.Chat(ctx, platform, chatID)
@@ -577,10 +648,11 @@ func (s *Store) DeleteDir(ctx context.Context, path string) (bool, error) {
 // AddTask stores a scheduled task and returns its id.
 func (s *Store) AddTask(ctx context.Context, t Task) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, target_platform)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, target_platform, target_chat_id, target_thread_id, target_label)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, t.Platform, t.ChatID, t.UserID, t.Spec, t.Prompt, t.Summary,
-		t.NextRun.UTC().Format(runLayout), time.Now().UTC().Format(time.RFC3339Nano), t.Script, t.TargetPlatform)
+		t.NextRun.UTC().Format(runLayout), time.Now().UTC().Format(time.RFC3339Nano),
+		t.Script, t.TargetPlatform, strings.TrimSpace(t.TargetChatID), strings.TrimSpace(t.TargetThreadID), strings.TrimSpace(t.TargetLabel))
 	if err != nil {
 		return 0, fmt.Errorf("save task: %w", err)
 	}
@@ -693,14 +765,133 @@ func (s *Store) SetTaskScript(ctx context.Context, id int64, script string) (boo
 	return n > 0, err
 }
 
-// SetTaskTargetPlatform restricts a task's delivery to a single platform (or clears it when empty for all-platform push).
+// SetTaskTargetPlatform restricts a task's delivery to a single platform (or clears it when empty for all-platform push)
+// and clears any group/topic destination pin when switching platform-level private routing.
 func (s *Store) SetTaskTargetPlatform(ctx context.Context, id int64, targetPlatform string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET target_platform = ? WHERE id = ?`, targetPlatform, id)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tasks SET target_platform = ?, target_chat_id = '', target_thread_id = '', target_label = '' WHERE id = ?`,
+		targetPlatform, id)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// SetTaskDestination updates a task's full delivery destination (platform + optional specific group/topic and label).
+func (s *Store) SetTaskDestination(ctx context.Context, id int64, targetPlatform, targetChatID, targetThreadID, targetLabel string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tasks SET target_platform = ?, target_chat_id = ?, target_thread_id = ?, target_label = ? WHERE id = ?`,
+		strings.TrimSpace(targetPlatform), strings.TrimSpace(targetChatID), strings.TrimSpace(targetThreadID), strings.TrimSpace(targetLabel), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PutDestination saves or updates a named topic/group delivery destination.
+func (s *Store) PutDestination(ctx context.Context, d Destination) error {
+	plat := strings.ToLower(strings.TrimSpace(d.Platform))
+	display := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(d.DisplayName), "#＃"))
+	if display == "" {
+		display = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(d.Alias), "#＃"))
+	}
+	alias := NormalizeDestinationAlias(d.Alias)
+	if alias == "" {
+		alias = NormalizeDestinationAlias(display)
+	}
+	chatID := strings.TrimSpace(d.ChatID)
+	threadID := strings.TrimSpace(d.ThreadID)
+	if plat == "" || alias == "" || chatID == "" {
+		return fmt.Errorf("invalid destination")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO destinations (platform, alias, display_name, chat_id, thread_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (platform, alias) DO UPDATE SET
+			display_name = excluded.display_name,
+			chat_id = excluded.chat_id,
+			thread_id = excluded.thread_id,
+			updated_at = excluded.updated_at
+	`, plat, alias, display, chatID, threadID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// Destinations lists all registered topic/group destinations ordered by platform and alias.
+func (s *Store) Destinations(ctx context.Context) ([]Destination, error) {
+	return s.queryDestinations(ctx, `ORDER BY platform, alias`)
+}
+
+// FindDestinations looks up destinations matching rawAlias (optionally filtered by platform).
+func (s *Store) FindDestinations(ctx context.Context, platformFilter, rawAlias string) ([]Destination, error) {
+	alias := NormalizeDestinationAlias(rawAlias)
+	if alias == "" {
+		return nil, nil
+	}
+	plat := strings.ToLower(strings.TrimSpace(platformFilter))
+	if plat != "" {
+		return s.queryDestinations(ctx, `WHERE platform = ? AND alias = ? ORDER BY updated_at DESC`, plat, alias)
+	}
+	return s.queryDestinations(ctx, `WHERE alias = ? ORDER BY updated_at DESC`, alias)
+}
+
+// DestinationByLocation returns the most recently updated destination registered for (platform, chatID, threadID).
+func (s *Store) DestinationByLocation(ctx context.Context, platform, chatID, threadID string) (Destination, bool, error) {
+	items, err := s.queryDestinations(ctx,
+		`WHERE platform = ? AND chat_id = ? AND thread_id = ? ORDER BY updated_at DESC LIMIT 1`,
+		strings.ToLower(strings.TrimSpace(platform)), strings.TrimSpace(chatID), strings.TrimSpace(threadID),
+	)
+	if err != nil || len(items) == 0 {
+		return Destination{}, false, err
+	}
+	return items[0], true, nil
+}
+
+// DeleteDestination removes a named destination on a platform (or across platforms when platformFilter is empty).
+func (s *Store) DeleteDestination(ctx context.Context, platformFilter, rawAlias string) (bool, error) {
+	alias := NormalizeDestinationAlias(rawAlias)
+	if alias == "" {
+		return false, nil
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if plat := strings.ToLower(strings.TrimSpace(platformFilter)); plat != "" {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM destinations WHERE platform = ? AND alias = ?`, plat, alias)
+	} else {
+		res, err = s.db.ExecContext(ctx, `DELETE FROM destinations WHERE alias = ?`, alias)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) queryDestinations(ctx context.Context, clause string, args ...any) ([]Destination, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT platform, alias, display_name, chat_id, thread_id, updated_at FROM destinations `+clause,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Destination
+	for rows.Next() {
+		var d Destination
+		var rawTime string
+		if err := rows.Scan(&d.Platform, &d.Alias, &d.DisplayName, &d.ChatID, &d.ThreadID, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			d.UpdatedAt = ts
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
 
 // Setting reads a persisted key-value setting.
@@ -1201,7 +1392,7 @@ func (s *Store) KnownChats(ctx context.Context, platform string) ([]string, erro
 
 func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, target_platform FROM tasks `+clause,
+		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, target_platform, target_chat_id, target_thread_id, target_label FROM tasks `+clause,
 		args...,
 	)
 	if err != nil {
@@ -1213,7 +1404,10 @@ func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]T
 		var t Task
 		var next string
 		var paused int
-		if err := rows.Scan(&t.ID, &t.Platform, &t.ChatID, &t.UserID, &t.Spec, &t.Prompt, &t.Summary, &next, &paused, &t.Script, &t.TargetPlatform); err != nil {
+		if err := rows.Scan(
+			&t.ID, &t.Platform, &t.ChatID, &t.UserID, &t.Spec, &t.Prompt, &t.Summary,
+			&next, &paused, &t.Script, &t.TargetPlatform, &t.TargetChatID, &t.TargetThreadID, &t.TargetLabel,
+		); err != nil {
 			return nil, err
 		}
 		t.Paused = paused != 0

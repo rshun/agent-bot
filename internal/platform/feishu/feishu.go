@@ -58,6 +58,10 @@ type Bot struct {
 	dedupMu   sync.Mutex
 	dedupRing []string
 	dedupSet  map[string]struct{}
+
+	threadMu   sync.RWMutex
+	msgThreads map[string]string
+	msgRing    []string
 }
 
 // Options configures optional overrides for Feishu / Lark.
@@ -460,7 +464,9 @@ type feishuMessageEvent struct {
 	} `json:"sender"`
 	Message struct {
 		MessageID   string          `json:"message_id"`
+		RootID      string          `json:"root_id"`
 		ParentID    string          `json:"parent_id"`
+		ThreadID    string          `json:"thread_id"`
 		ChatID      string          `json:"chat_id"`
 		ChatType    string          `json:"chat_type"`
 		MessageType string          `json:"message_type"`
@@ -505,12 +511,24 @@ func (b *Bot) handleReceiveMessage(ctx context.Context, raw json.RawMessage, han
 		return
 	}
 
+	isGroup := msg.ChatType != "p2p"
+	var topicThreadID string
+	if isGroup && strings.TrimSpace(msg.ThreadID) != "" {
+		if r := strings.TrimSpace(msg.RootID); r != "" {
+			topicThreadID = r
+		} else {
+			topicThreadID = strings.TrimSpace(msg.MessageID)
+		}
+		b.rememberMessageThread(msg.MessageID, topicThreadID)
+	}
+
 	in := platform.Inbound{
 		Platform:  platform.Feishu,
 		ChatID:    msg.ChatID,
+		ThreadID:  topicThreadID,
 		MessageID: msg.MessageID,
 		UserID:    uid,
-		IsGroup:   msg.ChatType != "p2p",
+		IsGroup:   isGroup,
 	}
 
 	var mentions []string
@@ -608,7 +626,7 @@ func (b *Bot) handleReceiveMessage(ctx context.Context, raw json.RawMessage, han
 	}
 
 	in.TextMessage = in.Text != "" || len(in.Images) > 0 || len(in.Files) > 0 || len(in.Voices) > 0
-	handler(ctx, in, &messageReplier{Bot: b, replyToID: msg.MessageID})
+	handler(ctx, in, &messageReplier{Bot: b, replyToID: msg.MessageID, inThread: topicThreadID != ""})
 }
 
 func (b *Bot) cleanFeishuText(raw string, mentions map[string]feishuMention) string {
@@ -830,21 +848,31 @@ func (b *Bot) handleCardJSON(ctx context.Context, raw []byte, handler func(conte
 		chat = uid
 	}
 	isGroup := false
-	if strings.HasPrefix(chat, "oc_") {
-		if isDM, err := b.IsDMChannel(ctx, chat); err == nil {
+	baseChat, _ := platform.SplitScopedChatID(chat)
+	if strings.HasPrefix(baseChat, "oc_") {
+		if isDM, err := b.IsDMChannel(ctx, baseChat); err == nil {
 			isGroup = !isDM
 		}
 	}
+	var cardThreadID string
+	if isGroup && msgID != "" {
+		cardThreadID = b.lookupMessageThread(msgID)
+	}
+	var out platform.Replier = b
+	if cardThreadID != "" {
+		out = &messageReplier{Bot: b, replyToID: cardThreadID, inThread: true}
+	}
 	handler(ctx, platform.Inbound{
 		Platform:          platform.Feishu,
-		ChatID:            chat,
+		ChatID:            baseChat,
+		ThreadID:          cardThreadID,
 		MessageID:         msgID,
 		UserID:            uid,
 		Text:              cmd,
 		TextMessage:       true,
 		IsGroup:           isGroup,
 		DirectBotCallback: true,
-	}, b)
+	}, out)
 }
 
 func (b *Bot) resourceLoader(messageID, fileKey, resType string, isImage bool) func(context.Context) ([]byte, error) {
@@ -972,6 +1000,10 @@ func (b *Bot) SendWithButtons(ctx context.Context, chatID, text string, rows [][
 }
 
 func (b *Bot) sendChunks(ctx context.Context, chatID, replyTo, text string, rows [][]platform.Button) error {
+	return b.sendChunksInThread(ctx, chatID, replyTo, false, text, rows)
+}
+
+func (b *Bot) sendChunksInThread(ctx context.Context, chatID, replyTo string, inThread bool, text string, rows [][]platform.Button) error {
 	chunks := platform.Split(text, chunkLimit)
 	if len(chunks) == 0 {
 		chunks = []string{" "}
@@ -989,13 +1021,13 @@ func (b *Bot) sendChunks(ctx context.Context, chatID, replyTo, text string, rows
 			return err
 		}
 		quote := ""
-		if i == 0 {
+		if i == 0 || inThread {
 			quote = replyTo
 		}
-		if _, err := b.sendRawMessage(ctx, chatID, quote, "interactive", cardStr); err != nil {
+		if _, err := b.sendRawMessageWithThread(ctx, chatID, quote, inThread, "interactive", cardStr); err != nil {
 			// Fallback to plain text if interactive cards are disabled on the app.
 			plainBytes, _ := json.Marshal(map[string]string{"text": chunk})
-			if _, plainErr := b.sendRawMessage(ctx, chatID, quote, "text", string(plainBytes)); plainErr != nil {
+			if _, plainErr := b.sendRawMessageWithThread(ctx, chatID, quote, inThread, "text", string(plainBytes)); plainErr != nil {
 				return err
 			}
 		}
@@ -1003,7 +1035,50 @@ func (b *Bot) sendChunks(ctx context.Context, chatID, replyTo, text string, rows
 	return nil
 }
 
+func (b *Bot) rememberMessageThread(messageID, rootThreadID string) {
+	messageID = strings.TrimSpace(messageID)
+	rootThreadID = strings.TrimSpace(rootThreadID)
+	if messageID == "" || rootThreadID == "" {
+		return
+	}
+	b.threadMu.Lock()
+	defer b.threadMu.Unlock()
+	if b.msgThreads == nil {
+		b.msgThreads = make(map[string]string, dedupCap)
+	}
+	if _, exists := b.msgThreads[messageID]; !exists {
+		if len(b.msgRing) >= dedupCap*2 {
+			evict := b.msgRing[0]
+			b.msgRing = b.msgRing[1:]
+			delete(b.msgThreads, evict)
+		}
+		b.msgRing = append(b.msgRing, messageID)
+	}
+	b.msgThreads[messageID] = rootThreadID
+}
+
+func (b *Bot) lookupMessageThread(messageID string) string {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return ""
+	}
+	b.threadMu.RLock()
+	defer b.threadMu.RUnlock()
+	return b.msgThreads[messageID]
+}
+
 func (b *Bot) sendRawMessage(ctx context.Context, chatID, replyTo, msgType, content string) (string, error) {
+	return b.sendRawMessageWithThread(ctx, chatID, replyTo, false, msgType, content)
+}
+
+func (b *Bot) sendRawMessageWithThread(ctx context.Context, chatID, replyTo string, replyInThread bool, msgType, content string) (string, error) {
+	baseChatID, scopedThread := platform.SplitScopedChatID(chatID)
+	if scopedThread != "" {
+		replyInThread = true
+		if replyTo == "" {
+			replyTo = scopedThread
+		}
+	}
 	var resp struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
@@ -1012,15 +1087,28 @@ func (b *Bot) sendRawMessage(ctx context.Context, chatID, replyTo, msgType, cont
 		} `json:"data"`
 	}
 	if replyTo != "" {
-		err := b.apiJSON(ctx, http.MethodPost, "/open-apis/im/v1/messages/"+url.PathEscape(replyTo)+"/reply", map[string]any{
+		payload := map[string]any{
 			"msg_type": msgType,
 			"content":  content,
-		}, &resp)
+		}
+		if replyInThread {
+			payload["reply_in_thread"] = true
+		}
+		err := b.apiJSON(ctx, http.MethodPost, "/open-apis/im/v1/messages/"+url.PathEscape(replyTo)+"/reply", payload, &resp)
 		if err == nil && resp.Code == 0 {
+			if scopedThread != "" {
+				b.rememberMessageThread(resp.Data.MessageID, scopedThread)
+			} else if replyInThread {
+				if root := b.lookupMessageThread(replyTo); root != "" {
+					b.rememberMessageThread(resp.Data.MessageID, root)
+				} else {
+					b.rememberMessageThread(resp.Data.MessageID, replyTo)
+				}
+			}
 			return resp.Data.MessageID, nil
 		}
 	}
-	idType, cleanID := receiveIDTypeFor(chatID)
+	idType, cleanID := receiveIDTypeFor(baseChatID)
 	path := "/open-apis/im/v1/messages?receive_id_type=" + url.QueryEscape(idType)
 	err := b.apiJSON(ctx, http.MethodPost, path, map[string]any{
 		"receive_id": cleanID,
@@ -1140,21 +1228,26 @@ func (b *Bot) StartProgress(ctx context.Context, in platform.Inbound, text strin
 }
 
 func (b *Bot) startProgressWithReply(ctx context.Context, chatID, replyTo, text string) (platform.ProgressHandle, error) {
+	return b.startProgressWithThread(ctx, chatID, replyTo, false, text)
+}
+
+func (b *Bot) startProgressWithThread(ctx context.Context, chatID, replyTo string, inThread bool, text string) (platform.ProgressHandle, error) {
 	cardStr, err := buildCardContent(text, nil)
 	if err != nil {
 		return nil, err
 	}
-	msgID, err := b.sendRawMessage(ctx, chatID, replyTo, "interactive", cardStr)
+	msgID, err := b.sendRawMessageWithThread(ctx, chatID, replyTo, inThread, "interactive", cardStr)
 	if err != nil {
 		return nil, err
 	}
-	return &progressHandle{bot: b, chatID: chatID, replyTo: replyTo, messageID: msgID}, nil
+	return &progressHandle{bot: b, chatID: chatID, replyTo: replyTo, inThread: inThread, messageID: msgID}, nil
 }
 
 type progressHandle struct {
 	bot       *Bot
 	chatID    string
 	replyTo   string
+	inThread  bool
 	messageID string
 }
 
@@ -1173,10 +1266,10 @@ func (h *progressHandle) Finish(ctx context.Context, text string) error {
 		return h.Delete(ctx)
 	}
 	if err := h.bot.patchCardMessage(ctx, h.messageID, chunks[0]); err != nil {
-		return h.bot.sendChunks(ctx, h.chatID, h.replyTo, text, nil)
+		return h.bot.sendChunksInThread(ctx, h.chatID, h.replyTo, h.inThread, text, nil)
 	}
 	for _, rest := range chunks[1:] {
-		if err := h.bot.sendChunks(ctx, h.chatID, "", rest, nil); err != nil {
+		if err := h.bot.sendChunksInThread(ctx, h.chatID, h.replyTo, h.inThread, rest, nil); err != nil {
 			return err
 		}
 	}
@@ -1189,6 +1282,10 @@ func (h *progressHandle) Delete(ctx context.Context) error {
 
 // SendFile uploads an image, audio clip, or document to Feishu and sends it to the target chat.
 func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	return b.sendFileWithThread(ctx, chatID, replyTo, false, f)
+}
+
+func (b *Bot) sendFileWithThread(ctx context.Context, chatID, replyTo string, inThread bool, f platform.OutFile) error {
 	rc, size, err := f.Open()
 	if err != nil {
 		return err
@@ -1212,11 +1309,11 @@ func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.O
 			return upErr
 		}
 		content, _ := json.Marshal(map[string]string{"image_key": imgKey})
-		if _, err := b.sendRawMessage(ctx, chatID, replyTo, "image", string(content)); err != nil {
+		if _, err := b.sendRawMessageWithThread(ctx, chatID, replyTo, inThread, "image", string(content)); err != nil {
 			return err
 		}
 		if capText := strings.TrimSpace(f.Caption); capText != "" {
-			_ = b.sendChunks(ctx, chatID, "", capText, nil)
+			_ = b.sendChunksInThread(ctx, chatID, replyTo, inThread, capText, nil)
 		}
 		return nil
 	}
@@ -1231,11 +1328,11 @@ func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.O
 		msgType = "audio"
 	}
 	content, _ := json.Marshal(map[string]string{"file_key": fileKey})
-	if _, err := b.sendRawMessage(ctx, chatID, replyTo, msgType, string(content)); err != nil {
+	if _, err := b.sendRawMessageWithThread(ctx, chatID, replyTo, inThread, msgType, string(content)); err != nil {
 		return err
 	}
 	if capText := strings.TrimSpace(f.Caption); capText != "" {
-		_ = b.sendChunks(ctx, chatID, "", capText, nil)
+		_ = b.sendChunksInThread(ctx, chatID, replyTo, inThread, capText, nil)
 	}
 	return nil
 }
@@ -1329,10 +1426,14 @@ func (b *Bot) OpenDM(_ context.Context, userID string) (string, error) {
 
 // IsDMChannel reports whether chatID refers to a 1:1 Feishu private conversation.
 func (b *Bot) IsDMChannel(ctx context.Context, chatID string) (bool, error) {
-	id := strings.TrimSpace(chatID)
-	if id == "" {
+	baseID, threadID := platform.SplitScopedChatID(chatID)
+	if baseID == "" {
 		return false, nil
 	}
+	if threadID != "" {
+		return false, nil
+	}
+	id := baseID
 	if strings.HasPrefix(id, "ou_") || strings.HasPrefix(id, "on_") || strings.HasPrefix(id, "user:") {
 		return true, nil
 	}
@@ -1428,18 +1529,26 @@ func (b *Bot) apiMultipart(ctx context.Context, path, contentType string, body i
 type messageReplier struct {
 	*Bot
 	replyToID string
+	inThread  bool
 }
 
 func (r *messageReplier) Send(ctx context.Context, chatID, text string) error {
-	return r.Bot.sendChunks(ctx, chatID, r.replyToID, text, nil)
+	return r.Bot.sendChunksInThread(ctx, chatID, r.replyToID, r.inThread, text, nil)
 }
 
 func (r *messageReplier) SendWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
-	return r.Bot.sendChunks(ctx, chatID, r.replyToID, text, rows)
+	return r.Bot.sendChunksInThread(ctx, chatID, r.replyToID, r.inThread, text, rows)
 }
 
 func (r *messageReplier) StartProgress(ctx context.Context, in platform.Inbound, text string) (platform.ProgressHandle, error) {
-	return r.Bot.startProgressWithReply(ctx, in.ChatID, r.replyToID, text)
+	return r.Bot.startProgressWithThread(ctx, in.ChatID, r.replyToID, r.inThread, text)
+}
+
+func (r *messageReplier) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	if replyTo == "" {
+		replyTo = r.replyToID
+	}
+	return r.Bot.sendFileWithThread(ctx, chatID, replyTo, r.inThread, f)
 }
 
 func (r *messageReplier) AsyncReplier() platform.Replier {

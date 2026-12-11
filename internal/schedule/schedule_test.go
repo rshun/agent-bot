@@ -219,6 +219,22 @@ func TestDecode(t *testing.T) {
 			}
 		})
 	}
+
+	for _, dc := range []struct {
+		raw      string
+		wantDest string
+	}{
+		{`{"kind":"daily","time":"09:00","target_destination":"#技术","prompt":"p","summary":"s"}`, "技术"},
+		{`{"kind":"daily","time":"09:00","target_destination":"Amazon","prompt":"p","summary":"s"}`, "Amazon"},
+		{`{"kind":"none","target_destination":"当前话题"}`, "here"},
+		{`{"kind":"none","target_destination":"私聊"}`, "dm"},
+		{`{"kind":"none","target_destination":"none"}`, ""},
+	} {
+		parsed, err := Decode(json.RawMessage(dc.raw), "")
+		if err != nil || parsed.TargetDestination != dc.wantDest {
+			t.Fatalf("Decode(%s) target_destination=%q err=%v, want %q", dc.raw, parsed.TargetDestination, err, dc.wantDest)
+		}
+	}
 }
 
 func TestPromptContainsNowAndZone(t *testing.T) {
