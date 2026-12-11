@@ -120,6 +120,10 @@ type Service struct {
 	AutoUpgradeTime string
 	// RequestRestart signals the host daemon to gracefully close resources and exec the new binary.
 	RequestRestart func(exePath string)
+	// FallbackModels is the ordered backup model chain tried automatically when a turn hits HTTP 429 or quota exhaustion.
+	FallbackModels []string
+	// ModelCooldown bounds how long a rate-limited primary model is skipped in favor of FallbackModels (defaults to 5m).
+	ModelCooldown time.Duration
 	// Now is the clock for scheduling; nil means time.Now.
 	Now func() time.Time
 
@@ -133,6 +137,7 @@ type Service struct {
 	groupWake         chan struct{}
 	groupCancels      map[string]context.CancelFunc
 	groupMedia        map[string]cachedGroupMedia
+	modelCooldowns    map[string]time.Time
 	lastSchedErr      error
 	pendingRestartExe string
 }
@@ -156,11 +161,43 @@ type item struct {
 	task *store.Task
 }
 
+func normalizeScopedInbound(in platform.Inbound) platform.Inbound {
+	if in.ThreadID != "" && !strings.Contains(in.ChatID, platform.TopicSeparator) {
+		if in.ParentChatID == "" {
+			in.ParentChatID = strings.TrimSpace(in.ChatID)
+		}
+		in.ChatID = platform.FormatScopedChatID(in.ChatID, in.ThreadID)
+		return in
+	}
+	if base, tid := platform.SplitScopedChatID(in.ChatID); tid != "" {
+		if in.ThreadID == "" {
+			in.ThreadID = tid
+		}
+		if in.ParentChatID == "" {
+			in.ParentChatID = base
+		}
+	}
+	return in
+}
+
+func (s *Service) isAdminInbound(in platform.Inbound) bool {
+	if in.IsGroup {
+		return s.isGroupAdmin(in)
+	}
+	if admins := s.AdminUsers[in.Platform]; len(admins) > 0 {
+		_, ok := admins[in.UserID]
+		return ok
+	}
+	_, ok := s.AllowedUsers[in.Platform][in.UserID]
+	return ok
+}
+
 // Handle marks an accepted message and queues it on that chat.
 func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.Replier) {
 	if in.Platform == "" {
 		in.Platform = platform.Telegram
 	}
+	in = normalizeScopedInbound(in)
 	if in.IsGroup {
 		s.handleGroup(ctx, in, out)
 		return
@@ -575,6 +612,9 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 		return "用法：/discuss <讨论议题>", nil, nil, nil
 	case "/task":
 		return s.taskCommand(ctx, in, out, arg, onTool)
+	case "/dest":
+		text, err := s.destCommand(ctx, in, arg)
+		return text, nil, nil, err
 	case "/upgrade", "/update":
 		text, btns, restartExe, err := s.upgradeCommand(ctx, in, arg)
 		if restartExe != "" {
@@ -608,6 +648,68 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 		return formatModelsPage(chat.Model, list, 1), modelButtonsPage(chat.Model, list, 1), nil
 	}
 	fields := strings.Fields(arg)
+	if len(fields) >= 1 && strings.EqualFold(fields[0], "all") {
+		if !s.isAdminInbound(in) {
+			return "仅管理员可执行 `/model all` 全局切换模型。", nil, nil
+		}
+		if len(fields) != 2 {
+			return "用法：`/model all <模型名>`（一键切换默认模型及全部私聊/群聊/话题会话）", modelButtonsPage(chat.Model, list, 1), nil
+		}
+		target := strings.TrimSpace(fields[1])
+		if !engine.ValidModelName(target) {
+			return "模型名称格式不合法。用 /model 查看可用模型。", modelButtonsPage(chat.Model, list, 1), nil
+		}
+		if dm, ok := s.Engine.(engine.DefaultModelConfigurer); ok {
+			dm.SetDefaultModel(target)
+		}
+		var updated int64
+		if s.Store != nil {
+			var setErr error
+			updated, setErr = s.Store.SetModelAll(ctx, target)
+			if setErr != nil {
+				return "", nil, setErr
+			}
+		}
+		s.clearModelCooldown(target)
+		return fmt.Sprintf("已全局切换默认模型为 %s，并同步更新 %d 个已有私聊/群聊/话题会话。", target, updated), nil, nil
+	}
+	if len(fields) >= 1 && strings.EqualFold(fields[0], "fallback") {
+		if !s.isAdminInbound(in) {
+			return "仅管理员可修改备用模型降级链。", nil, nil
+		}
+		rest := strings.TrimSpace(arg[len(fields[0]):])
+		if rest == "" || strings.EqualFold(rest, "list") {
+			chain := s.fallbackModels(ctx)
+			if len(chain) == 0 {
+				return "当前未配置备用模型降级链。\n用法：`/model fallback <模型1,模型2>`（当主模型触发 429 限流或额度耗尽时自动按序降级），或 `/model fallback clear` 清空。", nil, nil
+			}
+			return fmt.Sprintf("当前备用模型降级链：%s\n（主模型触发 429 限流或额度耗尽时自动按序接管，发 `/model fallback clear` 可清空）", strings.Join(chain, " → ")), nil, nil
+		}
+		if strings.EqualFold(rest, "clear") || strings.EqualFold(rest, "off") || strings.EqualFold(rest, "none") {
+			if s.Store != nil {
+				if err := s.Store.PutSetting(ctx, "fallback_models", ""); err != nil {
+					return "", nil, err
+				}
+			}
+			return "已清空备用模型降级链。", nil, nil
+		}
+		chain := parseFallbackModelTokens(rest)
+		if len(chain) == 0 {
+			return "用法：`/model fallback <模型1,模型2>` 或 `/model fallback clear`。", nil, nil
+		}
+		for _, m := range chain {
+			if !engine.ValidModelName(m) {
+				return fmt.Sprintf("备用模型名称 %q 格式不合法。用 /model 查看可用模型。", m), nil, nil
+			}
+			s.clearModelCooldown(m)
+		}
+		if s.Store != nil {
+			if err := s.Store.PutSetting(ctx, "fallback_models", strings.Join(chain, ",")); err != nil {
+				return "", nil, err
+			}
+		}
+		return fmt.Sprintf("已设置备用模型降级链：%s。\n当主模型触发 429 限流或额度耗尽时，将自动切换备用模型完成回复。", strings.Join(chain, " → ")), nil, nil
+	}
 	if len(fields) == 2 && (strings.EqualFold(fields[0], "page") || strings.EqualFold(fields[0], "p")) {
 		page, convErr := strconv.Atoi(fields[1])
 		if convErr != nil || page < 1 {
@@ -621,6 +723,7 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 	if err := s.Store.SetModel(ctx, in.Platform, in.ChatID, arg); err != nil {
 		return "", nil, err
 	}
+	s.clearModelCooldown(arg)
 	return "已切换到 " + arg + "。下一条消息开始使用。", nil, nil
 }
 
@@ -682,6 +785,9 @@ func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, o
 		if !in.IsGroup && res.healedTo != "" {
 			notes = append(notes, formatModelHealedNotice(res.healedFrom, res.healedTo))
 		}
+		if res.fallbackTo != "" {
+			notes = append(notes, formatModelFallbackNotice(res.fallbackFrom, res.fallbackTo))
+		}
 		if res.rebuilt && !in.IsGroup {
 			notes = append(notes, rebuiltNotice)
 		}
@@ -704,6 +810,9 @@ func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, o
 	if !in.IsGroup && res.healedTo != "" {
 		reply = formatModelHealedNotice(res.healedFrom, res.healedTo) + "\n\n" + reply
 	}
+	if res.fallbackTo != "" {
+		reply = reply + "\n\n" + formatModelFallbackNotice(res.fallbackFrom, res.fallbackTo)
+	}
 	if len(notes) > 0 {
 		reply = strings.Join(notes, "\n") + "\n\n" + reply
 	}
@@ -723,13 +832,15 @@ const rebuiltNotice = "之前的上下文已经失效，这是新的一段对话
 
 // chatResult is the outcome of one chat turn.
 type chatResult struct {
-	text        string
-	reacted     bool           // Codex put a reaction on the user's message
-	files       []actions.File // files Codex asked to send, in call order
-	rebuilt     bool           // the answer came from a new session after the old one went missing
-	continuable bool           // the turn paused on max-turns or timeout with its session preserved
-	healedFrom  string         // previous unavailable/deprecated model before auto-healing
-	healedTo    string         // replacement model persisted by auto-healing
+	text         string
+	reacted      bool           // Codex put a reaction on the user's message
+	files        []actions.File // files Codex asked to send, in call order
+	rebuilt      bool           // the answer came from a new session after the old one went missing
+	continuable  bool           // the turn paused on max-turns or timeout with its session preserved
+	healedFrom   string         // previous unavailable/deprecated model before auto-healing
+	healedTo     string         // replacement model persisted by auto-healing
+	fallbackFrom string         // primary model that hit 429/quota before temporary fallback
+	fallbackTo   string         // backup model used to complete this turn
 }
 
 func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, onTool func(engine.ToolUse)) (chatResult, error) {
@@ -755,9 +866,16 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		prompt = withTutorGuidance(prompt, s.voiceMode(ctx, in.Platform, in.ChatID))
 	}
 
+	primaryModel := chat.Model
+	candidates := s.planModelCandidates(ctx, primaryModel)
+	initialModel := primaryModel
+	if len(candidates) > 0 {
+		initialModel = candidates[0]
+	}
+
 	// The images and long-term memories stay in base so new, resumed, and rebuilt sessions all receive them.
 	base := engine.ReplyOptions{
-		Model:     chat.Model,
+		Model:     initialModel,
 		Prompt:    prompt,
 		WebSearch: s.WebSearch,
 		ImageGen:  s.canGenerateImages(out),
@@ -765,6 +883,11 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		Images:    images,
 		ReadDirs:  extraReadDirs,
 		Memories:  s.chatMemories(ctx, in.Platform, in.ChatID),
+	}
+
+	var fallbackUsed string
+	if !strings.EqualFold(initialModel, primaryModel) {
+		fallbackUsed = initialModel
 	}
 
 	healed := false
@@ -781,28 +904,69 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		healedFrom = failedModel
 		healedTo = nextModel
 		chat.Model = nextModel
+		primaryModel = nextModel
 		base.Model = nextModel
+		fallbackUsed = ""
 		return nextModel, true
 	}
-	attachHeal := func(r chatResult) chatResult {
+	attachMeta := func(r chatResult) chatResult {
 		if healedTo != "" {
 			r.healedFrom = healedFrom
 			r.healedTo = healedTo
+		} else if fallbackUsed != "" && !strings.EqualFold(fallbackUsed, primaryModel) {
+			r.fallbackFrom = primaryModel
+			r.fallbackTo = fallbackUsed
 		}
 		return r
 	}
 
-	if chat.SessionID == "" {
-		res, err := s.startSession(ctx, in, out, base)
-		if err != nil && isModelUnavailableError(err) {
-			if _, ok := healOnce(base.Model); ok {
-				res, err = s.startSession(ctx, in, out, base)
+	runNewWithFallbacks := func(startOpts engine.ReplyOptions) (chatResult, error) {
+		tried := map[string]bool{strings.ToLower(startOpts.Model): true}
+		res, err := s.startSession(ctx, in, out, startOpts)
+		if err == nil {
+			s.clearModelCooldown(startOpts.Model)
+			return res, nil
+		}
+		if isModelUnavailableError(err) && strings.EqualFold(startOpts.Model, primaryModel) {
+			if nextModel, ok := healOnce(startOpts.Model); ok {
+				startOpts.Model = nextModel
+				tried[strings.ToLower(nextModel)] = true
+				res, err = s.startSession(ctx, in, out, startOpts)
+				if err == nil {
+					return res, nil
+				}
 			}
 		}
+		for err != nil && isRateLimitOrQuotaError(err) {
+			s.markModelCooldown(startOpts.Model)
+			nextCand := ""
+			for _, c := range candidates {
+				if !tried[strings.ToLower(c)] {
+					nextCand = c
+					break
+				}
+			}
+			if nextCand == "" {
+				break
+			}
+			tried[strings.ToLower(nextCand)] = true
+			startOpts.Model = nextCand
+			fallbackUsed = nextCand
+			res, err = s.startSession(ctx, in, out, startOpts)
+			if err == nil {
+				s.clearModelCooldown(nextCand)
+				return res, nil
+			}
+		}
+		return res, err
+	}
+
+	if chat.SessionID == "" {
+		res, err := runNewWithFallbacks(base)
 		if err != nil {
 			return chatResult{}, err
 		}
-		return attachHeal(res), nil
+		return attachMeta(res), nil
 	}
 	opts := base
 	opts.SessionID = chat.SessionID
@@ -819,14 +983,16 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		opts.FileTools = true
 		opts.WriteDirs = rw
 	}
+	triedResume := map[string]bool{strings.ToLower(opts.Model): true}
 	res, err := s.reply(ctx, in, out, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 		opts.Sandbox = ""
 		res, err = s.reply(ctx, in, out, opts)
 	}
-	if err != nil && isModelUnavailableError(err) {
+	if err != nil && isModelUnavailableError(err) && strings.EqualFold(opts.Model, primaryModel) {
 		if nextModel, ok := healOnce(opts.Model); ok {
 			opts.Model = nextModel
+			triedResume[strings.ToLower(nextModel)] = true
 			res, err = s.reply(ctx, in, out, opts)
 			if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 				opts.Sandbox = ""
@@ -834,18 +1000,39 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			}
 		}
 	}
-	if err != nil && sessionMissing(err) {
-		res, err := s.startSession(ctx, in, out, base)
-		if err != nil && isModelUnavailableError(err) {
-			if _, ok := healOnce(base.Model); ok {
-				res, err = s.startSession(ctx, in, out, base)
+	for err != nil && isRateLimitOrQuotaError(err) {
+		s.markModelCooldown(opts.Model)
+		nextCand := ""
+		for _, c := range candidates {
+			if !triedResume[strings.ToLower(c)] {
+				nextCand = c
+				break
 			}
 		}
-		if err != nil {
-			return chatResult{}, err
+		if nextCand == "" {
+			break
 		}
-		res.rebuilt = true
-		return attachHeal(res), nil
+		triedResume[strings.ToLower(nextCand)] = true
+		opts.Model = nextCand
+		fallbackUsed = nextCand
+		res, err = s.reply(ctx, in, out, opts)
+		if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
+			opts.Sandbox = ""
+			res, err = s.reply(ctx, in, out, opts)
+		}
+	}
+	if err == nil {
+		s.clearModelCooldown(opts.Model)
+	}
+	if err != nil && sessionMissing(err) {
+		rebuildBase := base
+		rebuildBase.Model = opts.Model
+		rebuiltRes, rebuildErr := runNewWithFallbacks(rebuildBase)
+		if rebuildErr != nil {
+			return chatResult{}, rebuildErr
+		}
+		rebuiltRes.rebuilt = true
+		return attachMeta(rebuiltRes), nil
 	}
 	if err != nil {
 		if isContinuableStop(err) {
@@ -855,10 +1042,10 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			} else {
 				_ = s.Store.SetSession(saveCtx, in.Platform, in.ChatID, res.sessionID)
 			}
-			s.recordSessionTurn(saveCtx, in, res.sessionID, chat.Model, opts.Sandbox)
+			s.recordSessionTurn(saveCtx, in, res.sessionID, primaryModel, opts.Sandbox)
 			res.text = engine.UserFacingFor(err, s.engineName())
 			res.continuable = true
-			return attachHeal(res.chatResult), nil
+			return attachMeta(res.chatResult), nil
 		}
 		return chatResult{}, err
 	}
@@ -869,8 +1056,8 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	} else if err := s.Store.SetSession(ctx, in.Platform, in.ChatID, res.sessionID); err != nil {
 		return chatResult{}, err
 	}
-	s.recordSessionTurn(ctx, in, res.sessionID, chat.Model, opts.Sandbox)
-	return attachHeal(res.chatResult), nil
+	s.recordSessionTurn(ctx, in, res.sessionID, primaryModel, opts.Sandbox)
+	return attachMeta(res.chatResult), nil
 }
 
 // startSession runs the turn in a new Codex session and records the sandbox it was created with.
@@ -1079,8 +1266,8 @@ func helpText(version string) string {
     查看多平台（TG / Discord / Slack / 飞书 / 钉钉）历史会话（支持一键按钮或 /sessions 编号 跨平台接力）
 /mcp
     查看、诊断或增删改 MCP 服务（/mcp doctor、/mcp add、/mcp del）
-/model [模型名]
-    查看或点选切换这个聊天使用的模型
+/model [模型名 | all <模型名> | fallback <模型1,模型2|clear>]
+    查看或切换当前聊天/话题模型；/model all 一键切换全部会话；/model fallback 设置 429 限流备用模型链
 /usage
     查看订阅剩余额度与最近一轮 Token 消耗
 /quota
@@ -1097,6 +1284,8 @@ func helpText(version string) string {
     查看定时任务（附一键试跑/暂停/恢复/删除按钮）
 /task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
     设置定时任务仅推送单平台或恢复全平台推送
+/task dest [编号 <话题名|here|dm> | bind <话题名> | list]
+    按任务单独指定推送群/话题位置（如「技术」「Amazon」话题），或在当前话题登记目的地名称
 /task run 编号
     立即试跑一次定时任务（不影响正常排期）
 /task pause 编号 / /task resume 编号

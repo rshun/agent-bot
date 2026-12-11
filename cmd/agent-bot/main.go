@@ -275,7 +275,9 @@ func main() {
 			mcpEng.ResetLeader(context.Background())
 		}
 	}
-	if cfg.AutoDefaultModel {
+	if persistedModel, ok := core.ApplyPersistedDefaultModel(context.Background(), eng, db); ok {
+		cfg.DefaultModel = persistedModel
+	} else if cfg.AutoDefaultModel {
 		cfg.DefaultModel = core.ResolveStartupDefaultModel(context.Background(), eng, db, cfg.DefaultModel, core.DefaultStartupModelProbeTimeout)
 	}
 
@@ -357,6 +359,7 @@ func main() {
 		Actions:             actionsForSvc,
 		Store:               db,
 		Engine:              eng,
+		FallbackModels:      cfg.FallbackModels,
 		AllowedUsers:        map[string]map[string]struct{}{},
 		AdminUsers:          map[string]map[string]struct{}{},
 		AllowedGroups:       map[string]map[string]struct{}{},

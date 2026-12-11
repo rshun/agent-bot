@@ -38,6 +38,14 @@ type Inbound struct {
 	Voices []Attachment
 	// IsGroup is true when the message comes from a Telegram group/supergroup or Discord guild channel.
 	IsGroup bool
+	// ThreadID identifies a sub-conversation topic or thread inside a group/channel
+	// (e.g. Telegram forum message_thread_id, Slack thread_ts, Feishu root_id/thread_id).
+	ThreadID string
+	// TopicName is the human-readable forum topic or thread title when reported by the platform.
+	TopicName string
+	// ParentChatID holds the parent guild channel or group ID when ChatID itself is a sub-channel/thread
+	// (e.g. Discord thread channels) or after ChatID has been scoped with TopicSeparator.
+	ParentChatID string
 	// SenderName is the display name or username of the human sender.
 	SenderName string
 	// Mentions lists @handles or user IDs mentioned (or replied-to bot handles) in the message.
@@ -48,6 +56,41 @@ type Inbound struct {
 	// Skipped is true when the message also carried unsupported media, or more attachments than
 	// MaxImages / MaxFiles.
 	Skipped bool
+}
+
+// TopicSeparator joins a physical group/channel ID and a topic/thread ID into a scoped conversation key.
+const TopicSeparator = "#topic:"
+
+// FormatScopedChatID combines chatID and threadID into "<chatID>#topic:<threadID>" when threadID is non-empty.
+// If chatID already carries TopicSeparator or threadID is empty, chatID is returned trimmed.
+func FormatScopedChatID(chatID, threadID string) string {
+	chatID = strings.TrimSpace(chatID)
+	threadID = strings.TrimSpace(threadID)
+	if chatID == "" || threadID == "" || strings.Contains(chatID, TopicSeparator) {
+		return chatID
+	}
+	return chatID + TopicSeparator + threadID
+}
+
+// SplitScopedChatID separates "<chatID>#topic:<threadID>" back into physical chatID and threadID.
+func SplitScopedChatID(scoped string) (chatID, threadID string) {
+	scoped = strings.TrimSpace(scoped)
+	base, thread, ok := strings.Cut(scoped, TopicSeparator)
+	if !ok {
+		return scoped, ""
+	}
+	return strings.TrimSpace(base), strings.TrimSpace(thread)
+}
+
+// ScopedChatID returns the topic-scoped conversation ID when ThreadID is set, or ChatID otherwise.
+func (in Inbound) ScopedChatID() string {
+	return FormatScopedChatID(in.ChatID, in.ThreadID)
+}
+
+// PhysicalChatID returns the underlying platform group/channel/DM ID without any "#topic:" suffix.
+func (in Inbound) PhysicalChatID() string {
+	base, _ := SplitScopedChatID(in.ChatID)
+	return base
 }
 
 const (
