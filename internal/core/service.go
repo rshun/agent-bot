@@ -586,8 +586,23 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 		text, err := s.dirCommand(ctx, in, arg)
 		return text, nil, nil, err
 	case "/shell":
-		text, btns, err := s.shellCommand(ctx, arg)
+		text, btns, err := s.shellCommandForInbound(ctx, in, arg)
 		return text, nil, btns, err
+	case "/project":
+		text, btns, err := s.projectCommand(ctx, in, arg)
+		return text, nil, btns, err
+	case "/preset":
+		text, btns, err := s.presetCommand(ctx, in, arg)
+		return text, nil, btns, err
+	case "/export":
+		text, err := s.exportCommand(ctx, in, out, arg)
+		return text, nil, nil, err
+	case "/import":
+		text, err := s.importCommand(ctx, in, arg)
+		return text, nil, nil, err
+	case "/audit":
+		text, err := s.auditCommand(ctx, in, out, arg)
+		return text, nil, nil, err
 	case "/memory":
 		text, btns, err := s.memoryCommand(ctx, in, arg)
 		return text, nil, btns, err
@@ -671,6 +686,7 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 			}
 		}
 		s.clearModelCooldown(target)
+		s.recordAudit(ctx, in, "", "model", "model_all", target, fmt.Sprintf("updated=%d", updated))
 		return fmt.Sprintf("已全局切换默认模型为 %s，并同步更新 %d 个已有私聊/群聊/话题会话。", target, updated), nil, nil
 	}
 	if len(fields) >= 1 && strings.EqualFold(fields[0], "fallback") {
@@ -691,6 +707,7 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 					return "", nil, err
 				}
 			}
+			s.recordAudit(ctx, in, "", "model", "model_fallback_clear", "clear", "")
 			return "已清空备用模型降级链。", nil, nil
 		}
 		chain := parseFallbackModelTokens(rest)
@@ -708,6 +725,7 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 				return "", nil, err
 			}
 		}
+		s.recordAudit(ctx, in, "", "model", "model_fallback_set", strings.Join(chain, ","), "")
 		return fmt.Sprintf("已设置备用模型降级链：%s。\n当主模型触发 429 限流或额度耗尽时，将自动切换备用模型完成回复。", strings.Join(chain, " → ")), nil, nil
 	}
 	if len(fields) == 2 && (strings.EqualFold(fields[0], "page") || strings.EqualFold(fields[0], "p")) {
@@ -765,7 +783,7 @@ func (s *Service) chatWithExtra(ctx context.Context, in platform.Inbound, out pl
 func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, extraReadDirs []string, memNote string, onTool func(engine.ToolUse)) (reply string, quiet bool, files []actions.File, continuable bool, err error) {
 	var notes []string
 	if !in.IsGroup {
-		notes = s.applyGrants(ctx, in.Text)
+		notes = s.applyGrantsForInbound(ctx, in, in.Text)
 	}
 	if memNote != "" {
 		notes = append([]string{memNote}, notes...)
@@ -833,6 +851,8 @@ const rebuiltNotice = "之前的上下文已经失效，这是新的一段对话
 // chatResult is the outcome of one chat turn.
 type chatResult struct {
 	text         string
+	sessionID    string
+	usedModel    string
 	reacted      bool           // Codex put a reaction on the user's message
 	files        []actions.File // files Codex asked to send, in call order
 	rebuilt      bool           // the answer came from a new session after the old one went missing
@@ -841,6 +861,33 @@ type chatResult struct {
 	healedTo     string         // replacement model persisted by auto-healing
 	fallbackFrom string         // primary model that hit 429/quota before temporary fallback
 	fallbackTo   string         // backup model used to complete this turn
+}
+
+func cleanTranscriptUserPrompt(in platform.Inbound, images []engine.Image, uploaded []uploadedFile) string {
+	txt := strings.TrimSpace(in.Text)
+	if strings.HasPrefix(txt, "[多 Agent 群聊上下文同步]") {
+		if idx := strings.Index(txt, "[最新群聊消息记录]"); idx >= 0 {
+			tail := strings.TrimSpace(txt[idx+len("[最新群聊消息记录]"):])
+			tail = strings.TrimSuffix(tail, "[记录结束，现在轮到你发言]")
+			return strings.TrimSpace(tail)
+		}
+	}
+	if txt == "" && len(images) > 0 {
+		txt = imagePrompt("", len(images))
+	}
+	if len(uploaded) > 0 {
+		var names []string
+		for _, f := range uploaded {
+			names = append(names, f.Name)
+		}
+		tag := "[上传文件: " + strings.Join(names, ", ") + "]"
+		if txt == "" {
+			txt = tag
+		} else {
+			txt = tag + "\n" + txt
+		}
+	}
+	return txt
 }
 
 func (s *Service) chatTurn(ctx context.Context, in platform.Inbound, out platform.Replier, images []engine.Image, uploaded []uploadedFile, onTool func(engine.ToolUse)) (chatResult, error) {
@@ -865,6 +912,13 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		prompt = withReplyQuote(prompt, in.ReplyToText)
 		prompt = withTutorGuidance(prompt, s.voiceMode(ctx, in.Platform, in.ChatID))
 	}
+	if proj, hasProj := s.activeProject(ctx, in.Platform, in.ChatID); hasProj {
+		prompt = withProjectGuidance(prompt, proj, true)
+	}
+	if preset, hasPreset := s.activePreset(ctx, in.Platform, in.ChatID); hasPreset {
+		prompt = withPresetGuidance(prompt, preset, true)
+	}
+	rawTranscriptPrompt := cleanTranscriptUserPrompt(in, images, uploaded)
 
 	primaryModel := chat.Model
 	candidates := s.planModelCandidates(ctx, primaryModel)
@@ -962,9 +1016,25 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	}
 
 	if chat.SessionID == "" {
-		res, err := runNewWithFallbacks(base)
+		seed, hasSeed := s.peekImportSeed(ctx, in.Platform, in.ChatID)
+		startBase := base
+		if hasSeed {
+			startBase.Prompt = withImportedSeedPrompt(base.Prompt, seed, true)
+		}
+		res, err := runNewWithFallbacks(startBase)
 		if err != nil {
 			return chatResult{}, err
+		}
+		usedModel := res.usedModel
+		if usedModel == "" {
+			usedModel = primaryModel
+		}
+		if hasSeed && res.sessionID != "" {
+			curChat, _ := s.Store.Chat(ctx, in.Platform, in.ChatID)
+			s.finalizeImportSeed(ctx, in, res.sessionID, usedModel, curChat.Sandbox, seed)
+		}
+		if strings.TrimSpace(res.text) != "" && strings.TrimSpace(res.text) != noReply {
+			s.recordChatTurnTranscript(ctx, in.Platform, in.ChatID, res.sessionID, usedModel, rawTranscriptPrompt, res.text)
 		}
 		return attachMeta(res), nil
 	}
@@ -983,6 +1053,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		opts.FileTools = true
 		opts.WriteDirs = rw
 	}
+	s.applyTurnProjectAccess(ctx, in.Platform, in.ChatID, extraReadDirs, &opts)
 	triedResume := map[string]bool{strings.ToLower(opts.Model): true}
 	res, err := s.reply(ctx, in, out, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
@@ -1032,6 +1103,13 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			return chatResult{}, rebuildErr
 		}
 		rebuiltRes.rebuilt = true
+		usedModel := rebuiltRes.usedModel
+		if usedModel == "" {
+			usedModel = rebuildBase.Model
+		}
+		if strings.TrimSpace(rebuiltRes.text) != "" && strings.TrimSpace(rebuiltRes.text) != noReply {
+			s.recordChatTurnTranscript(ctx, in.Platform, in.ChatID, rebuiltRes.sessionID, usedModel, rawTranscriptPrompt, rebuiltRes.text)
+		}
 		return attachMeta(rebuiltRes), nil
 	}
 	if err != nil {
@@ -1045,6 +1123,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			s.recordSessionTurn(saveCtx, in, res.sessionID, primaryModel, opts.Sandbox)
 			res.text = engine.UserFacingFor(err, s.engineName())
 			res.continuable = true
+			s.recordChatTurnTranscript(saveCtx, in.Platform, in.ChatID, res.sessionID, opts.Model, rawTranscriptPrompt, res.text)
 			return attachMeta(res.chatResult), nil
 		}
 		return chatResult{}, err
@@ -1057,6 +1136,9 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		return chatResult{}, err
 	}
 	s.recordSessionTurn(ctx, in, res.sessionID, primaryModel, opts.Sandbox)
+	if strings.TrimSpace(res.text) != "" && strings.TrimSpace(res.text) != noReply {
+		s.recordChatTurnTranscript(ctx, in.Platform, in.ChatID, res.sessionID, opts.Model, rawTranscriptPrompt, res.text)
+	}
 	return attachMeta(res.chatResult), nil
 }
 
@@ -1068,7 +1150,9 @@ func (s *Service) startSession(ctx context.Context, in platform.Inbound, out pla
 	}
 	opts.SessionID = sessionID
 	opts.NewSession = true
+	extraReads := opts.ReadDirs
 	profile := s.newSessionOptions(ctx, &opts)
+	s.applyTurnProjectAccess(ctx, in.Platform, in.ChatID, extraReads, &opts)
 	saveCtx := context.WithoutCancel(ctx)
 	origOnSession := opts.OnSession
 	opts.OnSession = func(liveID string) {
@@ -1117,8 +1201,17 @@ func (s *Service) reply(ctx context.Context, in platform.Inbound, out platform.R
 	turn, env, end := s.beginTurn(in, out, opts.FileTools || opts.ShellTools)
 	defer end()
 	var unsafeMedia atomic.Bool
-	opts.OnTool = wrapToolSafetyMonitor(opts.OnTool, opts.ImageGen, &unsafeMedia)
 	var liveSession atomic.Value
+	if strings.TrimSpace(opts.SessionID) != "" {
+		liveSession.Store(strings.TrimSpace(opts.SessionID))
+	}
+	getAuditSid := func() string {
+		if v, _ := liveSession.Load().(string); strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+		return strings.TrimSpace(opts.SessionID)
+	}
+	opts.OnTool = s.wrapAuditToolMonitor(ctx, in, getAuditSid, wrapToolSafetyMonitor(opts.OnTool, opts.ImageGen, &unsafeMedia))
 	prevOnSession := opts.OnSession
 	opts.OnSession = func(sid string) {
 		if trimmed := strings.TrimSpace(sid); trimmed != "" {
@@ -1155,7 +1248,14 @@ func (s *Service) reply(ctx context.Context, in platform.Inbound, out platform.R
 	if len(result.GeneratedImages) > 0 {
 		text = cleanLocalImageRefs(text)
 	}
-	res := replyResult{chatResult: chatResult{text: text}, sessionID: sessionID}
+	res := replyResult{
+		chatResult: chatResult{
+			text:      text,
+			sessionID: sessionID,
+			usedModel: opts.Model,
+		},
+		sessionID: sessionID,
+	}
 	if turn != nil {
 		res.reacted = turn.Reacted()
 		res.files = turn.Files()
@@ -1274,8 +1374,18 @@ func helpText(version string) string {
     查看订阅剩余额度窗口
 /dir
     查看或管理助手可以读写的目录
+/project [add <别名> [ro|rw] <路径> | use <别名> [--keep] | off | del <别名>]
+    预先登记常用项目工作区并按会话/话题一键切换读写目录与主工作目录
+/preset [use <名称> | add <名称> [标题 ::] <提示词> | off | del <名称>]
+    切换代码评审官、架构师、极简汇报、双语精译或自定义角色预设（支持多 Bot 群聊按角色分工）
 /shell
     查看或开关服务器命令执行权限（/shell on、/shell off）
+/export [会话编号]
+    将当前或指定历史会话导出为脱敏 Markdown 文件（附引擎锁定标识）
+/import
+    附带本引擎导出的 .md 文件恢复会话上下文（严格限制同引擎导入，绝不越权开启权限）
+/audit [today | 条数 | shell|write|perm|project | export]
+    查看或导出 Bot 执行过的写文件、Shell 命令与权限变更审计记录
 /memory
     查看或管理长期记忆（多平台自动同步，执行 /reset 后仍会保留）
 /task 一句话

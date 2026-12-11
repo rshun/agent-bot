@@ -76,6 +76,16 @@ func (s *Service) statusCommand(ctx context.Context, in platform.Inbound) (strin
 	}
 	fmt.Fprintf(&b, "- 当前模型：%s\n", chat.Model)
 	fmt.Fprintf(&b, "- 当前会话：%s（共保存 %d 个跨平台历史会话）\n", sessionDesc, len(sessions))
+	if proj, hasProj := s.activeProject(ctx, in.Platform, in.ChatID); hasProj {
+		fmt.Fprintf(&b, "- 项目工作区：%s → %s (%s)\n", proj.Name, proj.Path, proj.Mode)
+	} else {
+		b.WriteString("- 项目工作区：未绑定（使用全局 /dir 配置，可用 /project 切换）\n")
+	}
+	if preset, hasPreset := s.activePreset(ctx, in.Platform, in.ChatID); hasPreset {
+		fmt.Fprintf(&b, "- 角色预设：%s (%s)\n", preset.Title, preset.Name)
+	} else {
+		b.WriteString("- 角色预设：默认通用助手（可用 /preset 切换角色分工）\n")
+	}
 	fmt.Fprintf(&b, "- 联网搜索：%s\n", onOffText(s.WebSearch))
 	fmt.Fprintf(&b, "- 外链预处理：%s\n", onOffText(!s.DisableLinkPrefetch))
 	fmt.Fprintf(&b, "- 语音发音与多模态配图：%s\n", onOffText(s.Actions != nil && (s.MediaDir != "" || s.Sandbox != nil)))

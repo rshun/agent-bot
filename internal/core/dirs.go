@@ -39,6 +39,7 @@ func (s *Service) dirCommand(ctx context.Context, in platform.Inbound, arg strin
 		if err != nil {
 			return err.Error(), nil
 		}
+		s.recordAudit(ctx, in, "", "perm", "dir_grant", path, "rw")
 		reply := fmt.Sprintf("已添加 %s（可读写）。", path)
 		if ready, _, _, reason := s.fileAccess(ctx); !ready {
 			reply += "\n文件功能当前不可用：" + reason
@@ -53,6 +54,7 @@ func (s *Service) dirCommand(ctx context.Context, in platform.Inbound, arg strin
 		if !removed {
 			return "名单里没有 " + path + "。", nil
 		}
+		s.recordAudit(ctx, in, "", "perm", "dir_revoke", path, "del")
 		return "已移除 " + path + "。", nil
 	default:
 		return dirUsage, nil
@@ -84,6 +86,10 @@ func (s *Service) dirList(ctx context.Context, in platform.Inbound) (string, err
 // applyGrants grants and revokes write access named in the user's own message
 // and returns the confirmation lines for the reply.
 func (s *Service) applyGrants(ctx context.Context, text string) []string {
+	return s.applyGrantsForInbound(ctx, platform.Inbound{}, text)
+}
+
+func (s *Service) applyGrantsForInbound(ctx context.Context, in platform.Inbound, text string) []string {
 	grant, revoke := parseGrants(text)
 	var notes []string
 	for _, raw := range revoke {
@@ -93,6 +99,7 @@ func (s *Service) applyGrants(ctx context.Context, text string) []string {
 			slog.Error("revoke dir", "err", err)
 			notes = append(notes, "取消 "+raw+" 的写入权限失败。")
 		case removed:
+			s.recordAudit(ctx, in, "", "perm", "dir_revoke", raw, "natural_language")
 			notes = append(notes, "已取消 "+raw+" 的写入权限。")
 		default:
 			notes = append(notes, raw+" 本来就没有写入权限。")
@@ -104,6 +111,7 @@ func (s *Service) applyGrants(ctx context.Context, text string) []string {
 			notes = append(notes, "没有允许写入 "+raw+"："+err.Error())
 			continue
 		}
+		s.recordAudit(ctx, in, "", "perm", "dir_grant", path, "natural_language")
 		notes = append(notes, "已允许写入 "+path+"。")
 	}
 	if len(grant) > 0 {
@@ -116,8 +124,10 @@ func (s *Service) applyGrants(ctx context.Context, text string) []string {
 			slog.Error("save allow_shell", "err", err)
 			notes = append(notes, "保存命令执行开关失败。")
 		} else if mode == "true" {
+			s.recordAudit(ctx, in, "", "perm", "shell_on", "allow_shell=true", "natural_language")
 			notes = append(notes, "已开启服务器命令执行权限。")
 		} else {
+			s.recordAudit(ctx, in, "", "perm", "shell_off", "allow_shell=false", "natural_language")
 			notes = append(notes, "已关闭服务器命令执行权限。")
 		}
 	}
@@ -149,6 +159,10 @@ func (s *Service) shellEnabled(ctx context.Context) bool {
 }
 
 func (s *Service) shellCommand(ctx context.Context, arg string) (string, [][]platform.Button, error) {
+	return s.shellCommandForInbound(ctx, platform.Inbound{}, arg)
+}
+
+func (s *Service) shellCommandForInbound(ctx context.Context, in platform.Inbound, arg string) (string, [][]platform.Button, error) {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
 	case "":
 		enabled := s.shellEnabled(ctx)
@@ -161,11 +175,13 @@ func (s *Service) shellCommand(ctx context.Context, arg string) (string, [][]pla
 		if err := s.Store.PutSetting(ctx, "allow_shell", "true"); err != nil {
 			return "", nil, err
 		}
+		s.recordAudit(ctx, in, "", "perm", "shell_on", "allow_shell=true", "/shell on")
 		return "已开启服务器命令执行权限。", shellButtons(true), nil
 	case "off", "false", "0", "disable":
 		if err := s.Store.PutSetting(ctx, "allow_shell", "false"); err != nil {
 			return "", nil, err
 		}
+		s.recordAudit(ctx, in, "", "perm", "shell_off", "allow_shell=false", "/shell off")
 		return "已关闭服务器命令执行权限。", shellButtons(false), nil
 	default:
 		return "用法：/shell on 开启，/shell off 关闭。", shellButtons(s.shellEnabled(ctx)), nil
@@ -236,8 +252,12 @@ func (s *Service) fileAccess(ctx context.Context) (ready bool, profile string, r
 		slog.Error("load dirs", "err", err)
 		return false, "", nil, "读取目录名单失败。"
 	}
+	syncRW := rw
+	if unionRW, uErr := s.allAuthorizedWriteDirsUnion(ctx); uErr == nil {
+		syncRW = unionRW
+	}
 	profile = sandbox.ProfileName
-	if err := s.Sandbox.Sync(rw); err != nil {
+	if err := s.Sandbox.Sync(syncRW); err != nil {
 		if errors.Is(err, sandbox.ErrUnmanaged) {
 			slog.Error("sandbox profile is not managed by the bot", "path", s.Sandbox.Path)
 			return false, "", nil, s.Sandbox.Path + " 不是 bot 生成的，请管理员手动合并 codexbot 配置。"
@@ -260,6 +280,19 @@ func (s *Service) newSessionOptions(ctx context.Context, opts *engine.ReplyOptio
 	}
 	opts.Sandbox = profile
 	opts.FileTools = true
-	opts.WriteDirs = rw
+	if len(opts.WriteDirs) == 0 {
+		opts.WriteDirs = rw
+	}
 	return profile
+}
+
+// applyTurnProjectAccess overlays the active /project ReadDirs and WriteDirs for a specific chat/topic.
+func (s *Service) applyTurnProjectAccess(ctx context.Context, plat, chatID string, extraReadDirs []string, opts *engine.ReplyOptions) {
+	readDirs, writeDirs := s.turnDirectories(ctx, plat, chatID, extraReadDirs)
+	if len(readDirs) > 0 {
+		opts.ReadDirs = readDirs
+	}
+	if opts.FileTools && len(writeDirs) > 0 {
+		opts.WriteDirs = writeDirs
+	}
 }

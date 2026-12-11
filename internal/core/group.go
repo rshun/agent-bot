@@ -125,6 +125,17 @@ func (s *Service) isGroupAdmin(in platform.Inbound) bool {
 	return ok
 }
 
+func canParseGroupCommand(in platform.Inbound) bool {
+	if len(in.Images) > 0 || len(in.Voices) > 0 {
+		return false
+	}
+	if len(in.Files) == 0 {
+		return true
+	}
+	cmd, _, _, ok := parseScopedCommand(in.Text)
+	return ok && cmd == "/import"
+}
+
 func parseScopedCommand(text string) (cmd, targetBot, arg string, ok bool) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "/") {
@@ -263,7 +274,7 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 		return
 	}
 
-	if len(in.Images) == 0 && len(in.Files) == 0 && len(in.Voices) == 0 {
+	if canParseGroupCommand(in) {
 		if cmd, targetBot, arg, isCmd := parseScopedCommand(in.Text); isCmd {
 			if s.commandTargetsAnotherBot(in.Platform, targetBot) {
 				return
@@ -356,7 +367,7 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 }
 
 func (s *Service) handleGroupWithoutBus(ctx context.Context, in platform.Inbound, out platform.Replier) {
-	if len(in.Images) == 0 && len(in.Files) == 0 && len(in.Voices) == 0 {
+	if canParseGroupCommand(in) {
 		if cmd, targetBot, arg, isCmd := parseScopedCommand(in.Text); isCmd {
 			if s.commandTargetsAnotherBot(in.Platform, targetBot) {
 				return

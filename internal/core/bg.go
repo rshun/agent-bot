@@ -539,11 +539,18 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 	var persistedSid atomic.Value
 	persistedSid.Store(sessionID)
 
+	bgPrompt := task.Prompt
+	if proj, hasProj := s.activeProject(deliveryCtx, task.Platform, deliverChatID); hasProj {
+		bgPrompt = withProjectGuidance(bgPrompt, proj, true)
+	}
+	if preset, hasPreset := s.activePreset(deliveryCtx, task.Platform, deliverChatID); hasPreset {
+		bgPrompt = withPresetGuidance(bgPrompt, preset, true)
+	}
 	opts := engine.ReplyOptions{
 		SessionID:  sessionID,
 		NewSession: isNew,
 		Model:      model,
-		Prompt:     task.Prompt,
+		Prompt:     bgPrompt,
 		WebSearch:  s.WebSearch,
 		ImageGen:   s.canGenerateImages(deliverOut),
 		Images:     images,
@@ -566,6 +573,7 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 			opts.WriteDirs = rw
 		}
 	}
+	s.applyTurnProjectAccess(deliveryCtx, task.Platform, deliverChatID, extraReadDirs, &opts)
 
 	var lastStoreAct time.Time
 	var actMu sync.Mutex
