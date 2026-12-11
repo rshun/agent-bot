@@ -154,7 +154,7 @@ Turn the scheduling request below into JSON (set unused "kind" or "target_platfo
   - "action" = "resume": resume a paused task (e.g. "恢复定时任务", "恢复任务2").
   - "action" = "delete": permanently cancel/remove a task (e.g. "删除定时任务", "删掉任务2", "取消#2").
   - Set "task_id" to the matching task's ID from the existing tasks list ("任务2" / "#2" -> task_id 2; if there is only one existing task and no ID is given, use its ID; if multiple tasks exist and the target is ambiguous, set "error" to "请说明要操作哪个定时任务").
-- If the message is an ordinary chat question or conversation rather than creating/running/modifying/deleting a scheduled task, set "action" to "none" (with "kind" and "target_platform" set to "none").
+- If the message is an ordinary chat question or conversation rather than creating/running/modifying/deleting a scheduled task (including meta-questions asking whether a scheduled-task feature is implemented, how to use it, or explaining examples such as "这个功能是否已经实现" / "怎么用"), set "action" to "none" (with "kind" and "target_platform" set to "none").
 - If the user clearly intends to create or update a scheduled task but gives an invalid or missing time, set "error" to "<short reason in Chinese>".
 
 Request: %s`, local.Format(atLayout), local.Weekday(), local.Format("MST"), loc.String(), platLine, taskBlock.String(), text)

@@ -637,7 +637,7 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 			return "请在已开启多 Agent 互通的 Telegram 群组或 Discord 频道中使用 `/discuss <议题>` 发起圆桌讨论。", nil, nil, nil
 		}
 		return "用法：/discuss <讨论议题>", nil, nil, nil
-	case "/task":
+	case "/task", "/tasks":
 		return s.taskCommand(ctx, in, out, arg, onTool)
 	case "/dest":
 		text, err := s.destCommand(ctx, in, arg)

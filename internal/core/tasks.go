@@ -599,7 +599,7 @@ func looksLikeTaskManage(text string) bool {
 // skipping, pausing, resuming and deletion in ordinary chat without requiring /task.
 func (s *Service) tryNaturalTask(ctx context.Context, in platform.Inbound, out platform.Replier, onTool func(engine.ToolUse)) (string, []actions.File, [][]platform.Button, bool, error) {
 	text := strings.TrimSpace(in.Text)
-	if text == "" {
+	if text == "" || isConversationalTaskInquiry(text) {
 		return "", nil, nil, false, nil
 	}
 	existing, err := s.Store.AllTasks(ctx)
@@ -620,10 +620,36 @@ func (s *Service) tryNaturalTask(ctx context.Context, in platform.Inbound, out p
 	if err != nil {
 		return "", nil, nil, false, err
 	}
-	if strings.HasPrefix(reply, notUnderstood) && !mentionsTaskExplicitly(text) {
+	if strings.HasPrefix(reply, notUnderstood) && !isExplicitNaturalTaskCreateIntent(text) {
 		return "", nil, nil, false, nil
 	}
 	return reply, files, nil, true, nil
+}
+
+func isConversationalTaskInquiry(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	for _, phrase := range []string{
+		"是否已经实现", "是否已实现", "是否实现", "实现了吗", "有没有实现",
+		"这个功能", "该功能", "支持吗", "是否支持", "能不能支持",
+		"怎么用", "如何使用", "如何说明", "怎么设置", "如何设置", "怎么配置",
+		"是什么", "什么意思", "什么原因", "为什么",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitNaturalTaskCreateIntent(text string) bool {
+	for _, phrase := range []string{
+		"创建定时任务", "新建定时任务", "添加定时任务", "设置定时任务", "定个定时任务", "加个定时任务",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func mentionsTaskExplicitly(text string) bool {
@@ -1302,6 +1328,38 @@ func isTaskDestSubcommand(arg string) bool {
 	default:
 		return false
 	}
+}
+
+// extractSharedGroupDestMutationArg reports whether cmd/arg binds or deletes a named group/topic
+// destination so all peer bot instances in a multi-bot group can synchronize the alias into
+// their own SQLite store while only one representative bot posts the confirmation reply.
+func extractSharedGroupDestMutationArg(cmd, arg string) (string, bool) {
+	var destArg string
+	switch cmd {
+	case "/dest":
+		destArg = strings.TrimSpace(arg)
+	case "/task", "/tasks":
+		if !isTaskDestSubcommand(arg) {
+			return "", false
+		}
+		_, rest, _ := cutFirstField(arg)
+		destArg = strings.TrimSpace(rest)
+	default:
+		return "", false
+	}
+	if destArg == "" || strings.EqualFold(destArg, "list") || strings.EqualFold(destArg, "help") {
+		return "", false
+	}
+	first, _, _ := cutFirstField(destArg)
+	switch strings.ToLower(first) {
+	case "bind", "name", "add", "set", "del", "rm", "delete", "remove":
+		return destArg, true
+	}
+	if id, err := strconv.ParseInt(strings.TrimPrefix(first, "#"), 10, 64); err == nil && id > 0 {
+		return "", false
+	}
+	// Shorthand inside a group/topic: `/dest gpt` -> binds current topic as "gpt".
+	return destArg, true
 }
 
 type resolvedTaskDest struct {
