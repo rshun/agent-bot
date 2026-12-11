@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/rshun/agent-bot/internal/actions"
 	"github.com/rshun/agent-bot/internal/engine"
 	"github.com/rshun/agent-bot/internal/platform"
+	"github.com/rshun/agent-bot/internal/risk"
 	"github.com/rshun/agent-bot/internal/sandbox"
 )
 
@@ -23,6 +25,10 @@ const noReply = "[[NO_REPLY]]"
 // The callbacks that make tools available (react, send_file) are set on the
 // turn here as they are added; a tool whose callback is nil is not offered.
 func (s *Service) beginTurn(in platform.Inbound, out platform.Replier, fileTools bool) (*actions.Turn, []string, func()) {
+	return s.beginInteractiveTurn(context.Background(), in, out, fileTools, false, false, nil)
+}
+
+func (s *Service) beginInteractiveTurn(turnCtx context.Context, in platform.Inbound, out platform.Replier, fileTools, shellTools, interactive bool, getSessionID func() string) (*actions.Turn, []string, func()) {
 	if s.Actions == nil {
 		return nil, nil, func() {}
 	}
@@ -52,8 +58,20 @@ func (s *Service) beginTurn(in platform.Inbound, out platform.Replier, fileTools
 			turn.FetchWebImage = s.fetchWebImageCallback(limit)
 		}
 	}
-	env, end := s.Actions.Begin(turn)
-	return turn, []string{env}, end
+	if interactive {
+		turn.Approve = func(reqCtx context.Context, req actions.ApprovalRequest) (actions.ApprovalDecision, error) {
+			return s.requestTurnApproval(turnCtx, reqCtx, in, out, getSessionID, req)
+		}
+	}
+	tokEnv, end := s.Actions.Begin(turn)
+	envs := []string{tokEnv}
+	if interactive {
+		envs = append(envs, s.Actions.ApprovalEnv())
+		if shellTools && strings.TrimSpace(s.RiskShimDir) != "" && s.canonicalEngineName() != "antigravity" {
+			envs = append(envs, risk.PrependShimPathEnv(s.RiskShimDir, os.Getenv("PATH"))...)
+		}
+	}
+	return turn, envs, end
 }
 
 // withTurn adds the channel fields for turn to opts.
@@ -66,7 +84,8 @@ func withTurn(opts engine.ReplyOptions, turn *actions.Turn, env []string) engine
 	opts.SendFile = turn.CheckFile != nil
 	opts.Pronounce = turn.Pronounce != nil
 	opts.SendWebImage = turn.FetchWebImage != nil
-	opts.Env = env
+	opts.OnIdleSuspender = turn.SetIdleSuspender
+	opts.Env = engine.MergeEnv(opts.Env, env)
 	return opts
 }
 

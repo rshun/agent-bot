@@ -30,6 +30,7 @@ import (
 	"github.com/rshun/agent-bot/internal/platform/feishu"
 	"github.com/rshun/agent-bot/internal/platform/slack"
 	"github.com/rshun/agent-bot/internal/platform/telegram"
+	"github.com/rshun/agent-bot/internal/risk"
 	"github.com/rshun/agent-bot/internal/sandbox"
 	"github.com/rshun/agent-bot/internal/schedule"
 	"github.com/rshun/agent-bot/internal/store"
@@ -66,11 +67,20 @@ func main() {
 		}
 		return
 	case modeAGYHook:
-		if err := antigravity.RunPreToolHook(os.Stdin, os.Stdout, os.Getenv(antigravity.PolicyEnv)); err != nil {
+		if err := antigravity.RunPreToolHookWithApproval(
+			context.Background(),
+			os.Stdin,
+			os.Stdout,
+			os.Getenv(antigravity.PolicyEnv),
+			os.Getenv(actions.ApprovalURLEnv),
+			os.Getenv(actions.TokenEnv),
+		); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
+	case modeRiskShim:
+		os.Exit(risk.RunShim(context.Background(), inv.ShimArgs, os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
@@ -355,8 +365,18 @@ func main() {
 			defer groupBus.Close()
 		}
 	}
+	var riskShimDir string
+	if !isTaskRun && botBin != "" {
+		candShimDir := filepath.Join(dataDir, "risk-shims")
+		if shimErr := risk.EnsureShimDir(candShimDir, botBin); shimErr != nil {
+			slog.Warn("prepare risk shim dir failed", "err", shimErr)
+		} else {
+			riskShimDir = candShimDir
+		}
+	}
 	svc := &core.Service{
 		Actions:             actionsForSvc,
+		RiskShimDir:         riskShimDir,
 		Store:               db,
 		Engine:              eng,
 		FallbackModels:      cfg.FallbackModels,

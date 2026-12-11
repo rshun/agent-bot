@@ -2,12 +2,15 @@ package antigravity
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/rshun/agent-bot/internal/actions"
 )
 
 func TestEnsureWorkspaceHooksAndRules(t *testing.T) {
@@ -134,5 +137,84 @@ func TestRunPreToolHookDecisions(t *testing.T) {
 	// Interactive question prompts must be denied in headless/background mode so CLI turns never hang waiting for TTY input.
 	if dec := runHookCase(t, pol, `{"toolCall":{"name":"ask_question","args":{"questions":[]}}}`); dec.Decision != "deny" {
 		t.Fatalf("ask_question must be denied in headless mode, got %#v", dec)
+	}
+}
+
+func TestRunPreToolHookInteractiveApproval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ws := t.TempDir()
+	rwDir := filepath.Join(ws, "allowed")
+	_ = os.MkdirAll(rwDir, 0o750)
+	outsideFile := filepath.Join(ws, "outside.txt")
+	deniedEnv := filepath.Join(ws, ".env")
+
+	srv, err := actions.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	var approveNext bool
+	var lastReq actions.ApprovalRequest
+	turn := &actions.Turn{
+		Approve: func(_ context.Context, req actions.ApprovalRequest) (actions.ApprovalDecision, error) {
+			lastReq = req
+			if approveNext {
+				return actions.ApprovalDecision{Allowed: true, Scope: "once"}, nil
+			}
+			return actions.ApprovalDecision{Allowed: false, Scope: "deny", Reason: "用户拒绝执行"}, nil
+		},
+	}
+	tokEnv, end := srv.Begin(turn)
+	defer end()
+	_, tok, _ := strings.Cut(tokEnv, "=")
+
+	polBytes, _ := json.Marshal(TurnPolicy{
+		ShellTools: true,
+		WriteDirs:  []string{rwDir},
+		DenyPaths:  []string{"**/.env"},
+	})
+	pol := string(polBytes)
+
+	evalWithServer := func(payload string) hookOutput {
+		var out bytes.Buffer
+		if err := RunPreToolHookWithApproval(ctx, strings.NewReader(payload), &out, pol, srv.ApprovalURL(), tok); err != nil {
+			t.Fatalf("RunPreToolHookWithApproval: %v", err)
+		}
+		var dec hookOutput
+		if err := json.Unmarshal(out.Bytes(), &dec); err != nil {
+			t.Fatal(err)
+		}
+		return dec
+	}
+
+	// 1. High-risk `git push` denied when user clicks Reject, approved when user clicks Allow.
+	approveNext = false
+	if dec := evalWithServer(`{"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin feat/x"}}}`); dec.Decision != "deny" || lastReq.Rule != "git_push" {
+		t.Fatalf("expected denied git push, got dec=%#v req=%#v", dec, lastReq)
+	}
+	approveNext = true
+	if dec := evalWithServer(`{"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin feat/x"}}}`); dec.Decision != "auto_approve" {
+		t.Fatalf("expected approved git push, got %#v", dec)
+	}
+
+	// 2. Out-of-scope file write approved via chat button, whereas protected `.env` NEVER asks approval and ALWAYS denies!
+	outsidePayload, _ := json.Marshal(map[string]any{
+		"toolCall": map[string]any{"name": "write_file", "args": map[string]any{"Path": outsideFile}},
+	})
+	approveNext = true
+	if dec := evalWithServer(string(outsidePayload)); dec.Decision != "auto_approve" || lastReq.Kind != "file_write" {
+		t.Fatalf("expected outside write approved after button click, got dec=%#v req=%#v", dec, lastReq)
+	}
+
+	lastReq = actions.ApprovalRequest{}
+	envWritePayload, _ := json.Marshal(map[string]any{
+		"toolCall": map[string]any{"name": "write_file", "args": map[string]any{"Path": deniedEnv}},
+	})
+	if dec := evalWithServer(string(envWritePayload)); dec.Decision != "deny" || lastReq.Kind != "" {
+		t.Fatalf("protected .env write must deny immediately without prompting user, got dec=%#v req=%#v", dec, lastReq)
 	}
 }

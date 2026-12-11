@@ -359,6 +359,7 @@ func (s *Service) activateProjectForChat(ctx context.Context, in platform.Inboun
 
 	var archivedNote string
 	if !keepSession {
+		s.clearSessionApprovals(in.Platform, in.ChatID)
 		if chat, chatErr := s.Store.Chat(ctx, in.Platform, in.ChatID); chatErr == nil && chat.SessionID != "" {
 			if !in.IsGroup {
 				if archID, archErr := s.Store.SaveSessionHistory(ctx, in.Platform, in.ChatID, chat.SessionID, "切换项目前归档", chat.Model, normalizeSandboxProfile(chat.Sandbox), false); archErr == nil && archID > 0 {

@@ -54,6 +54,7 @@ func summarizeSessionTitle(text string) string {
 }
 
 func (s *Service) newTopicCommand(ctx context.Context, in platform.Inbound, arg string) (string, [][]platform.Button, error) {
+	s.clearSessionApprovals(in.Platform, in.ChatID)
 	chat, err := s.Store.Chat(ctx, in.Platform, in.ChatID)
 	if err != nil {
 		return "", nil, err
@@ -148,6 +149,7 @@ func (s *Service) sessionsCommand(ctx context.Context, in platform.Inbound, arg 
 	if err := s.Store.ActivateSession(ctx, in.Platform, in.ChatID, saved); err != nil {
 		return "", nil, err
 	}
+	s.clearSessionApprovals(in.Platform, in.ChatID)
 	title := saved.Title
 	if title == "" {
 		title = "未命名对话"

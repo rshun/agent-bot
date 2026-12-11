@@ -124,12 +124,19 @@ type Service struct {
 	FallbackModels []string
 	// ModelCooldown bounds how long a rate-limited primary model is skipped in favor of FallbackModels (defaults to 5m).
 	ModelCooldown time.Duration
+	// RiskShimDir holds managed wrapper scripts (<DATA_DIR>/risk-shims) that route high-risk CLI binaries through interactive chat approval.
+	RiskShimDir string
+	// ApprovalTimeout bounds how long a paused high-risk operation waits for an in-chat button click before auto-denying (defaults to 2m).
+	ApprovalTimeout time.Duration
 	// Now is the clock for scheduling; nil means time.Now.
 	Now func() time.Time
 
 	mu                sync.Mutex
 	bgMu              sync.Mutex
 	bgRuns            map[int64]*activeBgRun
+	approvalMu        sync.Mutex
+	pendingApprovals  map[string]*pendingApproval
+	sessionApprovals  map[string]map[string]bool
 	upgradeMu         sync.Mutex
 	upgrading         atomic.Bool
 	lanes             map[string]*lane
@@ -229,6 +236,9 @@ func (s *Service) Handle(ctx context.Context, in platform.Inbound, out platform.
 	}
 	if oversizeFiles(in.Files) || oversizeFiles(in.Voices) {
 		s.send(ctx, out, in.ChatID, fileTooLargeText)
+		return
+	}
+	if s.tryHandleApprovalInbound(ctx, in, out) {
 		return
 	}
 	if s.tryHandleBackgroundInbound(ctx, in, out) {
@@ -603,6 +613,8 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 	case "/audit":
 		text, err := s.auditCommand(ctx, in, out, arg)
 		return text, nil, nil, err
+	case "/approve":
+		return "当前没有待确认的高风险操作审批（当触发 git push、删除文件、服务变更或越界写入时会自动弹出确认按钮）。", nil, nil, nil
 	case "/memory":
 		text, btns, err := s.memoryCommand(ctx, in, arg)
 		return text, nil, btns, err
@@ -637,6 +649,7 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 		}
 		return text, nil, btns, err
 	case "/reset":
+		s.clearSessionApprovals(in.Platform, in.ChatID)
 		if err := s.Store.ClearSession(ctx, in.Platform, in.ChatID); err != nil {
 			return "", nil, nil, err
 		}
@@ -1198,8 +1211,6 @@ type replyResult struct {
 // says which tools this session gets, and its token ends when the call returns. The reaction
 // and queued files are those of this call alone.
 func (s *Service) reply(ctx context.Context, in platform.Inbound, out platform.Replier, opts engine.ReplyOptions) (replyResult, error) {
-	turn, env, end := s.beginTurn(in, out, opts.FileTools || opts.ShellTools)
-	defer end()
 	var unsafeMedia atomic.Bool
 	var liveSession atomic.Value
 	if strings.TrimSpace(opts.SessionID) != "" {
@@ -1211,6 +1222,8 @@ func (s *Service) reply(ctx context.Context, in platform.Inbound, out platform.R
 		}
 		return strings.TrimSpace(opts.SessionID)
 	}
+	turn, env, end := s.beginInteractiveTurn(ctx, in, out, opts.FileTools || opts.ShellTools, opts.ShellTools, !opts.ScheduledTask, getAuditSid)
+	defer end()
 	opts.OnTool = s.wrapAuditToolMonitor(ctx, in, getAuditSid, wrapToolSafetyMonitor(opts.OnTool, opts.ImageGen, &unsafeMedia))
 	prevOnSession := opts.OnSession
 	opts.OnSession = func(sid string) {

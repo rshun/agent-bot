@@ -160,9 +160,10 @@ type ReplyOptions struct {
 	SendWebImage  bool
 	Images        []Image
 	Memories      []string
-	ScheduledTask bool
-	MaxTurns      int
-	OnSession     func(string)
+	ScheduledTask   bool
+	MaxTurns        int
+	OnSession       func(string)
+	OnIdleSuspender func(suspend func() func())
 }
 
 // HeadlessResult is the normalized output from one CLI turn.

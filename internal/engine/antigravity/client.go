@@ -142,6 +142,9 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	wd := engine.NewActivityWatchdog(ctx, timeout, c.IdleTimeout)
 	defer wd.Stop()
+	if opts.OnIdleSuspender != nil {
+		opts.OnIdleSuspender(wd.SuspendIdle)
+	}
 	runCtx := wd.Context()
 
 	policyBytes, err := json.Marshal(c.turnPolicyFor(opts))
@@ -155,7 +158,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	env := envWithoutSecrets()
 	env = append(env, PolicyEnv+"="+string(policyBytes))
-	env = append(env, opts.Env...)
+	env = engine.MergeEnv(env, opts.Env)
 	cmd.Env = engine.AppendNonInteractiveEnv(env)
 
 	stdinLine, err := encodeStreamUserMessage(promptText)
