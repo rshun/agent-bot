@@ -1,6 +1,8 @@
 package antigravity
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -136,4 +138,143 @@ func TestMergeConfiguredModelsPrefersLiveCLI(t *testing.T) {
 	if !slices.Contains(merged.Names, "gemini-4-custom-pro") {
 		t.Fatalf("configured ModelsList missing from Names: %v", merged.Names)
 	}
+}
+
+func TestSanitizeJSONSchemaRemovesEmptyEnumValues(t *testing.T) {
+	dirty := `{
+		"type": "object",
+		"additionalProperties": false,
+		"required": ["kind", "target_platform", "tags", "only_empty", "empty_arr", "mode", "priority"],
+		"properties": {
+			"kind": {"type": "string", "enum": ["", "once", "daily"]},
+			"target_platform": {
+				"type": "object",
+				"properties": {
+					"channel": {"type": "string", "enum": ["", "slack", "feishu", "dingtalk"]}
+				}
+			},
+			"tags": {
+				"type": "array",
+				"items": {"type": "string", "enum": ["", "urgent", "routine"]}
+			},
+			"only_empty": {"type": "string", "enum": [""]},
+			"empty_arr": {"type": "string", "enum": []},
+			"mode": {
+				"anyOf": [
+					{"type": "string", "enum": [""]},
+					{"type": "string", "enum": ["auto", ""]}
+				]
+			},
+			"priority": {"type": "integer", "enum": [0, 1, 2]}
+		}
+	}`
+
+	c := &Client{
+		DefaultModel: DefaultModels[0],
+		InboxDir:     t.TempDir(),
+	}
+	args, _, cleanup, err := c.buildArgs(ReplyOptions{
+		Model:      DefaultModels[0],
+		Prompt:     "test schema sanitization",
+		JSONSchema: dirty,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	idx := slices.Index(args, "--json-schema")
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("missing --json-schema in %v", args)
+	}
+	data, err := os.ReadFile(args[idx+1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("sanitized schema is not valid JSON: %v\n%s", err, string(data))
+	}
+	assertNoEmptyEnumsInNode(t, "$", parsed)
+
+	props := parsed["properties"].(map[string]any)
+	kindEnum := toStringSlice(t, props["kind"].(map[string]any)["enum"])
+	if !slices.Equal(kindEnum, []string{"once", "daily"}) {
+		t.Fatalf("unexpected kind.enum: %v", kindEnum)
+	}
+
+	nestedProps := props["target_platform"].(map[string]any)["properties"].(map[string]any)
+	chanEnum := toStringSlice(t, nestedProps["channel"].(map[string]any)["enum"])
+	if !slices.Equal(chanEnum, []string{"slack", "feishu", "dingtalk"}) {
+		t.Fatalf("unexpected nested channel.enum: %v", chanEnum)
+	}
+
+	tagsItems := props["tags"].(map[string]any)["items"].(map[string]any)
+	tagsEnum := toStringSlice(t, tagsItems["enum"])
+	if !slices.Equal(tagsEnum, []string{"urgent", "routine"}) {
+		t.Fatalf("unexpected tags.items.enum: %v", tagsEnum)
+	}
+
+	if _, hasEnum := props["only_empty"].(map[string]any)["enum"]; hasEnum {
+		t.Fatalf("expected single-empty-string enum constraint to be dropped: %#v", props["only_empty"])
+	}
+	if _, hasEnum := props["empty_arr"].(map[string]any)["enum"]; hasEnum {
+		t.Fatalf("expected empty enum array constraint to be dropped: %#v", props["empty_arr"])
+	}
+
+	anyOf := props["mode"].(map[string]any)["anyOf"].([]any)
+	if _, hasEnum := anyOf[0].(map[string]any)["enum"]; hasEnum {
+		t.Fatalf("expected anyOf[0].enum to be dropped: %#v", anyOf[0])
+	}
+	anyOf1Enum := toStringSlice(t, anyOf[1].(map[string]any)["enum"])
+	if !slices.Equal(anyOf1Enum, []string{"auto"}) {
+		t.Fatalf("unexpected anyOf[1].enum: %v", anyOf1Enum)
+	}
+
+	prioEnum := props["priority"].(map[string]any)["enum"].([]any)
+	if len(prioEnum) != 3 {
+		t.Fatalf("expected integer enum preserved, got %#v", prioEnum)
+	}
+}
+
+func assertNoEmptyEnumsInNode(t *testing.T, path string, node any) {
+	t.Helper()
+	switch v := node.(type) {
+	case map[string]any:
+		if rawEnum, ok := v["enum"].([]any); ok {
+			if len(rawEnum) == 0 {
+				t.Fatalf("%s.enum is empty", path)
+			}
+			for i, item := range rawEnum {
+				if s, isStr := item.(string); isStr && s == "" {
+					t.Fatalf("%s.enum[%d] still contains empty string", path, i)
+				}
+			}
+		}
+		for k, child := range v {
+			assertNoEmptyEnumsInNode(t, path+"."+k, child)
+		}
+	case []any:
+		for i, child := range v {
+			assertNoEmptyEnumsInNode(t, fmt.Sprintf("%s[%d]", path, i), child)
+		}
+	}
+}
+
+func toStringSlice(t *testing.T, raw any) []string {
+	t.Helper()
+	arr, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("expected []any, got %T (%#v)", raw, raw)
+	}
+	out := make([]string, len(arr))
+	for i, v := range arr {
+		s, ok := v.(string)
+		if !ok {
+			t.Fatalf("expected string at %d, got %T", i, v)
+		}
+		out[i] = s
+	}
+	return out
 }
