@@ -946,11 +946,12 @@ func (s *Service) runTaskWithProgress(ctx context.Context, in platform.Inbound, 
 		Prompt:        t.Prompt,
 		WebSearch:     s.WebSearch,
 		ImageGen:      imageGen,
-		OnTool:        wrapToolSafetyMonitor(onTool, imageGen, &unsafeMedia),
+		OnTool:        s.wrapAuditToolMonitor(ctx, in, func() string { return sessionID }, wrapToolSafetyMonitor(onTool, imageGen, &unsafeMedia)),
 		Memories:      s.chatMemories(ctx, t.Platform, t.ChatID),
 		ScheduledTask: true,
 	}
 	_ = s.newSessionOptions(ctx, &opts)
+	s.applyTurnProjectAccess(ctx, t.Platform, t.ChatID, nil, &opts)
 	turn, env, end := s.beginTurn(in, out, opts.FileTools || opts.ShellTools)
 	defer end()
 	opts = withTurn(opts, turn, env)

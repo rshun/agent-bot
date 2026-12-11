@@ -125,6 +125,49 @@ type BgTask struct {
 	UpdatedAt    time.Time
 }
 
+// CustomPreset stores one user-defined reusable role/mode prompt preset.
+type CustomPreset struct {
+	Name      string
+	Title     string
+	Prompt    string
+	UpdatedAt time.Time
+}
+
+// Project stores a registered workspace alias (Name -> Path + Mode).
+type Project struct {
+	Name      string
+	Path      string
+	Mode      string // "ro" or "rw"
+	UpdatedAt time.Time
+}
+
+// ChatTurn stores one redacted user/assistant exchange for /export and /import.
+type ChatTurn struct {
+	ID             int64
+	Platform       string
+	ChatID         string
+	SessionID      string
+	Engine         string
+	Model          string
+	UserPrompt     string
+	AssistantReply string
+	CreatedAt      time.Time
+}
+
+// AuditEntry stores one redacted operational audit event (file write, shell command, or permission change).
+type AuditEntry struct {
+	ID        int64
+	Platform  string
+	ChatID    string
+	UserID    string
+	SessionID string
+	Category  string
+	Action    string
+	Target    string
+	Detail    string
+	CreatedAt time.Time
+}
+
 // runLayout is fixed-width UTC so next_run compares correctly as text.
 const runLayout = "2006-01-02T15:04:05Z"
 
@@ -279,6 +322,45 @@ func (s *Store) migrate() error {
 			PRIMARY KEY (platform, alias)
 		);
 		CREATE INDEX IF NOT EXISTS destinations_loc ON destinations (platform, chat_id, thread_id);
+		CREATE TABLE IF NOT EXISTS presets (
+			name TEXT PRIMARY KEY,
+			title TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS projects (
+			name TEXT PRIMARY KEY,
+			path TEXT NOT NULL,
+			mode TEXT NOT NULL CHECK (mode IN ('ro', 'rw')),
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS chat_turns (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			engine TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			user_prompt TEXT NOT NULL,
+			assistant_reply TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS chat_turns_session ON chat_turns (session_id, id ASC);
+		CREATE INDEX IF NOT EXISTS chat_turns_chat ON chat_turns (platform, chat_id, id DESC);
+		CREATE TABLE IF NOT EXISTS audit_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			user_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL,
+			action TEXT NOT NULL,
+			target TEXT NOT NULL DEFAULT '',
+			detail TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS audit_logs_created ON audit_logs (created_at DESC, id DESC);
+		CREATE INDEX IF NOT EXISTS audit_logs_cat ON audit_logs (category, id DESC);
 	`)
 	if err != nil {
 		return err
@@ -1361,6 +1443,7 @@ func (s *Store) DeleteSavedSessionByID(ctx context.Context, id int64) (string, b
 	if err != nil {
 		return "", false, err
 	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM chat_turns WHERE session_id = ?`, sessionID)
 	_, _ = s.db.ExecContext(ctx, `UPDATE chats SET session_id = '', sandbox = '', last_usage = '' WHERE session_id = ?`, sessionID)
 	n, err := res.RowsAffected()
 	return sessionID, n > 0, err
@@ -1526,6 +1609,316 @@ func (s *Store) queryBgTasks(ctx context.Context, clause string, args ...any) ([
 			t.UpdatedAt = ts
 		}
 		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+const (
+	maxTurnsPerSession = 200
+	maxAuditEntries    = 3000
+)
+
+// PutPreset inserts or updates a custom role/mode preset.
+func (s *Store) PutPreset(ctx context.Context, p CustomPreset) error {
+	name := strings.ToLower(strings.TrimSpace(p.Name))
+	title := strings.TrimSpace(p.Title)
+	prompt := strings.TrimSpace(p.Prompt)
+	if name == "" || prompt == "" {
+		return fmt.Errorf("preset name and prompt are required")
+	}
+	if title == "" {
+		title = name
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO presets (name, title, prompt, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (name) DO UPDATE SET
+			title = excluded.title,
+			prompt = excluded.prompt,
+			updated_at = excluded.updated_at
+	`, name, title, prompt, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// Presets lists all custom presets ordered by name.
+func (s *Store) Presets(ctx context.Context) ([]CustomPreset, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name, title, prompt, updated_at FROM presets ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CustomPreset
+	for rows.Next() {
+		var p CustomPreset
+		var rawTime string
+		if err := rows.Scan(&p.Name, &p.Title, &p.Prompt, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			p.UpdatedAt = ts
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PresetByName loads one custom preset by name.
+func (s *Store) PresetByName(ctx context.Context, name string) (CustomPreset, bool, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return CustomPreset{}, false, nil
+	}
+	var p CustomPreset
+	var rawTime string
+	err := s.db.QueryRowContext(ctx, `SELECT name, title, prompt, updated_at FROM presets WHERE name = ?`, name).
+		Scan(&p.Name, &p.Title, &p.Prompt, &rawTime)
+	if err == sql.ErrNoRows {
+		return CustomPreset{}, false, nil
+	}
+	if err != nil {
+		return CustomPreset{}, false, err
+	}
+	if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+		p.UpdatedAt = ts
+	}
+	return p, true, nil
+}
+
+// DeletePreset deletes a custom preset by name.
+func (s *Store) DeletePreset(ctx context.Context, name string) (bool, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM presets WHERE name = ?`, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PutProject inserts or updates a registered project workspace alias.
+func (s *Store) PutProject(ctx context.Context, p Project) error {
+	name := strings.ToLower(strings.TrimSpace(p.Name))
+	path := strings.TrimSpace(p.Path)
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if name == "" || path == "" || (mode != "ro" && mode != "rw") {
+		return fmt.Errorf("invalid project definition")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO projects (name, path, mode, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (name) DO UPDATE SET
+			path = excluded.path,
+			mode = excluded.mode,
+			updated_at = excluded.updated_at
+	`, name, path, mode, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// Projects lists all registered projects ordered by name.
+func (s *Store) Projects(ctx context.Context) ([]Project, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name, path, mode, updated_at FROM projects ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Project
+	for rows.Next() {
+		var p Project
+		var rawTime string
+		if err := rows.Scan(&p.Name, &p.Path, &p.Mode, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			p.UpdatedAt = ts
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ProjectByName loads one registered project by alias.
+func (s *Store) ProjectByName(ctx context.Context, name string) (Project, bool, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return Project{}, false, nil
+	}
+	var p Project
+	var rawTime string
+	err := s.db.QueryRowContext(ctx, `SELECT name, path, mode, updated_at FROM projects WHERE name = ?`, name).
+		Scan(&p.Name, &p.Path, &p.Mode, &rawTime)
+	if err == sql.ErrNoRows {
+		return Project{}, false, nil
+	}
+	if err != nil {
+		return Project{}, false, err
+	}
+	if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+		p.UpdatedAt = ts
+	}
+	return p, true, nil
+}
+
+// DeleteProject removes a registered project alias.
+func (s *Store) DeleteProject(ctx context.Context, name string) (bool, error) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE name = ?`, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// AddChatTurn appends one redacted conversation turn to chat_turns and trims older turns beyond maxTurnsPerSession.
+func (s *Store) AddChatTurn(ctx context.Context, t ChatTurn) error {
+	sid := strings.TrimSpace(t.SessionID)
+	if sid == "" {
+		return nil
+	}
+	ts := t.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO chat_turns (platform, chat_id, session_id, engine, model, user_prompt, assistant_reply, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, strings.TrimSpace(t.Platform), strings.TrimSpace(t.ChatID), sid, strings.TrimSpace(t.Engine),
+		strings.TrimSpace(t.Model), t.UserPrompt, t.AssistantReply, ts.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		DELETE FROM chat_turns
+		WHERE session_id = ? AND id NOT IN (
+			SELECT id FROM chat_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?
+		)
+	`, sid, sid, maxTurnsPerSession)
+	return nil
+}
+
+// ChatTurnsBySession returns all recorded turns for sessionID in chronological order.
+func (s *Store) ChatTurnsBySession(ctx context.Context, sessionID string) ([]ChatTurn, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, platform, chat_id, session_id, engine, model, user_prompt, assistant_reply, created_at FROM chat_turns WHERE session_id = ? ORDER BY id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatTurn
+	for rows.Next() {
+		var t ChatTurn
+		var rawTime string
+		if err := rows.Scan(&t.ID, &t.Platform, &t.ChatID, &t.SessionID, &t.Engine, &t.Model, &t.UserPrompt, &t.AssistantReply, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			t.CreatedAt = ts
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// SessionBySessionID looks up saved session metadata by underlying CLI session_id.
+func (s *Store) SessionBySessionID(ctx context.Context, sessionID string) (SavedSession, bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return SavedSession{}, false, nil
+	}
+	var item SavedSession
+	var rawTime string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, platform, chat_id, session_id, title, model, sandbox, updated_at FROM sessions WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1`,
+		sessionID,
+	).Scan(&item.ID, &item.Platform, &item.ChatID, &item.SessionID, &item.Title, &item.Model, &item.Sandbox, &rawTime)
+	if err == sql.ErrNoRows {
+		return SavedSession{}, false, nil
+	}
+	if err != nil {
+		return SavedSession{}, false, err
+	}
+	if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+		item.UpdatedAt = ts
+	}
+	return item, true, nil
+}
+
+// AddAudit records one redacted operational event and prunes old rows beyond maxAuditEntries.
+func (s *Store) AddAudit(ctx context.Context, e AuditEntry) error {
+	ts := e.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO audit_logs (platform, chat_id, user_id, session_id, category, action, target, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, strings.TrimSpace(e.Platform), strings.TrimSpace(e.ChatID), strings.TrimSpace(e.UserID),
+		strings.TrimSpace(e.SessionID), strings.TrimSpace(e.Category), strings.TrimSpace(e.Action),
+		strings.TrimSpace(e.Target), strings.TrimSpace(e.Detail), ts.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		DELETE FROM audit_logs
+		WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT ?)
+	`, maxAuditEntries)
+	return nil
+}
+
+// AuditLogs queries recent audit events (newest first), optionally filtered by category and/or a minimum timestamp.
+func (s *Store) AuditLogs(ctx context.Context, category string, since time.Time, limit int) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var clauses []string
+	var args []any
+	if cat := strings.TrimSpace(category); cat != "" {
+		clauses = append(clauses, `category = ?`)
+		args = append(args, cat)
+	}
+	if !since.IsZero() {
+		clauses = append(clauses, `created_at >= ?`)
+		args = append(args, since.UTC().Format(time.RFC3339Nano))
+	}
+	where := ""
+	if len(clauses) > 0 {
+		where = "WHERE " + strings.Join(clauses, " AND ") + " "
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, platform, chat_id, user_id, session_id, category, action, target, detail, created_at FROM audit_logs `+where+`ORDER BY id DESC LIMIT ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var rawTime string
+		if err := rows.Scan(&e.ID, &e.Platform, &e.ChatID, &e.UserID, &e.SessionID, &e.Category, &e.Action, &e.Target, &e.Detail, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			e.CreatedAt = ts
+		}
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

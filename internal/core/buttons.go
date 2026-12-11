@@ -71,6 +71,11 @@ func statusButtons() [][]platform.Button {
 			{Label: "🎙️ 语音/外教", Command: "/voice", Style: platform.ButtonSecondary},
 			{Label: "🔄 检查更新", Command: "/upgrade", Style: platform.ButtonSecondary},
 		},
+		{
+			{Label: "📁 项目工作区", Command: "/project", Style: platform.ButtonSecondary},
+			{Label: "🎭 角色预设", Command: "/preset", Style: platform.ButtonSecondary},
+			{Label: "🛡️ 操作审计", Command: "/audit", Style: platform.ButtonSecondary},
+		},
 	}
 }
 
