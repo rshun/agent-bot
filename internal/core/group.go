@@ -286,7 +286,14 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 				s.handleGroupAdminCommand(ctx, in, out, targetBot, arg, room)
 				return
 			}
-			if cmd == "/dest" || (cmd == "/task" && isTaskDestSubcommand(arg)) {
+			if destArg, isSync := extractSharedGroupDestMutationArg(cmd, arg); isSync {
+				txt, dErr := s.destCommand(ctx, in, destArg)
+				if dErr == nil && s.claimSharedGroupCommand(ctx, in, targetBot) {
+					s.send(ctx, out, in.ChatID, txt)
+				}
+				return
+			}
+			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && isTaskDestSubcommand(arg)) {
 				if !s.claimSharedGroupCommand(ctx, in, targetBot) {
 					return
 				}
@@ -394,7 +401,7 @@ func (s *Service) handleGroupWithoutBus(ctx context.Context, in platform.Inbound
 				}
 				return
 			}
-			if cmd == "/dest" || (cmd == "/task" && isTaskDestSubcommand(arg)) {
+			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && isTaskDestSubcommand(arg)) {
 				s.enqueuePrivateOrDirectCommand(ctx, in, out)
 				return
 			}

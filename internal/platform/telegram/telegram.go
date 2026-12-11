@@ -141,6 +141,29 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 }
 
 func (b *Bot) registerCommands() error {
+	// Best-effort clear any legacy scoped or language-specific command menus (e.g. from @BotFather
+	// or a prior bot framework) that would otherwise shadow the default command list in Telegram UI.
+	for _, scopeJSON := range []string{
+		"",
+		`{"type":"all_private_chats"}`,
+		`{"type":"all_group_chats"}`,
+		`{"type":"all_chat_administrators"}`,
+	} {
+		for _, lang := range []string{"", "zh", "en"} {
+			if scopeJSON == "" && lang == "" {
+				continue
+			}
+			params := tgbotapi.Params{}
+			if scopeJSON != "" {
+				params["scope"] = scopeJSON
+			}
+			if lang != "" {
+				params["language_code"] = lang
+			}
+			_, _ = b.api.MakeRequest("deleteMyCommands", params)
+		}
+	}
+
 	cfg := tgbotapi.NewSetMyCommands(
 		tgbotapi.BotCommand{Command: "status", Description: "查看运行状态与 MCP 概览"},
 		tgbotapi.BotCommand{Command: "bg", Description: "后台异步运行长耗时任务（跑完自动推送）"},

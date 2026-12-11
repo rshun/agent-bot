@@ -412,3 +412,118 @@ func TestModelAllAndRateLimitFallbackChain(t *testing.T) {
 		t.Fatalf("expected primary model resumed cleanly after cooldown, got %q", got[3])
 	}
 }
+
+func TestMultiBotGroupDestBindSyncsAllPeersAndTasksAlias(t *testing.T) {
+	ctx := context.Background()
+	bus, err := group.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+
+	groupID := "-100881122"
+	grokSvc, _ := testService(t)
+	grokSvc.Engine = &namedFakeEngine{fakeEngine: &fakeEngine{}, name: "grok", displayName: "Grok"}
+	grokSvc.GroupBus = bus
+	grokSvc.AllowedUsers = map[string]map[string]struct{}{platform.Telegram: {"u1": {}}}
+	grokSvc.AllowedGroups = map[string]map[string]struct{}{platform.Telegram: {groupID: {}}}
+
+	codexSvc, _ := testService(t)
+	codexSvc.Engine = &namedFakeEngine{fakeEngine: &fakeEngine{}, name: "codex", displayName: "Codex"}
+	codexSvc.GroupBus = bus
+	codexSvc.AllowedUsers = map[string]map[string]struct{}{platform.Telegram: {"u1": {}}}
+	codexSvc.AllowedGroups = map[string]map[string]struct{}{platform.Telegram: {groupID: {}}}
+	codexOut := &routedRecorder{}
+	codexSvc.Senders = map[string]platform.Replier{platform.Telegram: codexOut}
+
+	// Seed task #1 inside codexSvc's isolated SQLite database.
+	_, err = codexSvc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "u1",
+		UserID:   "u1",
+		Spec:     `{"kind":"daily","time":"09:00"}`,
+		Prompt:   "每日汇总",
+		Summary:  "每天 09:00：每日汇总",
+		NextRun:  time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	groupOut := &routedRecorder{}
+	bindMsg := platform.Inbound{
+		Platform:    platform.Telegram,
+		ChatID:      groupID,
+		ThreadID:    "77",
+		MessageID:   "901",
+		UserID:      "u1",
+		IsGroup:     true,
+		Text:        "/dest bind gpt",
+		TextMessage: true,
+	}
+	// Grok polls first and wins ClaimCommandOnce; Codex polls second!
+	grokSvc.Handle(ctx, bindMsg, groupOut)
+	codexSvc.Handle(ctx, bindMsg, groupOut)
+
+	msgs := groupOut.waitCount(t, 1)
+	time.Sleep(40 * time.Millisecond)
+	groupOut.mu.Lock()
+	replyCount := len(groupOut.msgs)
+	groupOut.mu.Unlock()
+	if replyCount != 1 || !strings.Contains(msgs[0].text, "#gpt") {
+		t.Fatalf("expected exactly 1 group confirmation reply, got %d: %#v", replyCount, msgs)
+	}
+
+	// Verify BOTH grokSvc and codexSvc stored `gpt` in their separate SQLite databases!
+	if d, err := grokSvc.Store.FindDestinations(ctx, platform.Telegram, "gpt"); err != nil || len(d) != 1 {
+		t.Fatalf("expected grokSvc to have `gpt`, got %#v (err=%v)", d, err)
+	}
+	if d, err := codexSvc.Store.FindDestinations(ctx, platform.Telegram, "gpt"); err != nil || len(d) != 1 {
+		t.Fatalf("expected codexSvc (non-winner peer) to ALSO sync `gpt`, got %#v (err=%v)", d, err)
+	}
+
+	// Now in Codex's private chat, `/tasks dest 1 gpt` (using plural `/tasks` alias!) succeeds immediately!
+	codexSvc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "u1", UserID: "u1",
+		Text: "/tasks dest 1 gpt", TextMessage: true,
+	}, codexOut)
+	dmMsgs := codexOut.waitCount(t, 1)
+	if !strings.Contains(dmMsgs[0].text, "已设置 #1") || !strings.Contains(dmMsgs[0].text, "#gpt") {
+		t.Fatalf("expected /tasks dest 1 gpt to succeed on codexSvc, got: %s", dmMsgs[0].text)
+	}
+}
+
+func TestNaturalTaskDoesNotHijackFeatureInquiryQuestions(t *testing.T) {
+	svc, eng := testService(t)
+
+	// Simulate an engine without hard JSONSchema enforcement returning plain prose if JSONSchema were called,
+	// and returning normal chat reply on regular chat turns.
+	eng.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		if opts.JSONSchema != "" {
+			return engpkg.HeadlessResult{
+				SessionID: opts.SessionID,
+				Text:      "是的，这个功能已经实现了。",
+			}, nil
+		}
+		return engpkg.HeadlessResult{
+			SessionID: opts.SessionID,
+			Text:      "已经实现，可以用 /dest bind 和 /task dest 按任务单独设置推送话题。",
+		}, nil
+	}
+
+	rec := &recorder{}
+	// Exact user question from screenshot containing "定时任务", "任务 1 只发到", and "话题":
+	question := "每条定时任务单独选推送位置。例如任务 1 只发到 Telegram 的「技术」话题，Amazon 通知发到「Amazon」话题。任务列表直接显示目的地，方便核对。这个功能是否已经实现"
+	say(svc, rec, question)
+	got := rec.wait(t, 1)
+	if strings.Contains(got[0], "没看懂时间") || !strings.Contains(got[0], "已经实现") {
+		t.Fatalf("feature inquiry must NOT be hijacked by task parser error; got: %s", got[0])
+	}
+
+	// Also verify a non-question discussion about "定时任务" whose JSON decode fails falls back to normal chat cleanly.
+	say(svc, rec, "刚才群里的定时任务推送效果挺不错的")
+	got = rec.wait(t, 2)
+	if strings.Contains(got[1], "没看懂时间") || !strings.Contains(got[1], "已经实现") {
+		t.Fatalf("casual discussion mentioning 定时任务 must fall back to chat cleanly; got: %s", got[1])
+	}
+}
