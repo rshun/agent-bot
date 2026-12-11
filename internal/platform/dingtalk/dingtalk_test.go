@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -210,6 +211,17 @@ func TestDingTalkStreamAndOpenAPIEndToEnd(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatalf("SendFile: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(acks)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	mu.Lock()
