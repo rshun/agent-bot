@@ -296,19 +296,6 @@ func TestModelAllAndRateLimitFallbackChain(t *testing.T) {
 	_ = db.SetModel(ctx, platform.Telegram, "-1001", "old-model-b")
 	_ = db.SetModel(ctx, platform.Telegram, "-1001#topic:42", "old-model-c")
 
-	now := time.Date(2026, 12, 11, 20, 0, 0, 0, time.UTC)
-	var nowMu sync.Mutex
-	getNow := func() time.Time {
-		nowMu.Lock()
-		defer nowMu.Unlock()
-		return now
-	}
-	advanceClock := func(d time.Duration) {
-		nowMu.Lock()
-		now = now.Add(d)
-		nowMu.Unlock()
-	}
-
 	rateLimitPrimary := true
 	var rlMu sync.Mutex
 	isRateLimited := func() bool {
@@ -344,12 +331,9 @@ func TestModelAllAndRateLimitFallbackChain(t *testing.T) {
 	}
 
 	svc := &Service{
-		Store:          db,
-		Engine:         eng,
-		FallbackModels: []string{"gemini-4-carbon-medium", "gemini-4-hydrogen-medium"},
-		ModelCooldown:  5 * time.Minute,
-		Now:            getNow,
-		AllowedUsers:   map[string]map[string]struct{}{platform.Telegram: {"u1": {}}},
+		Store:        db,
+		Engine:       eng,
+		AllowedUsers: map[string]map[string]struct{}{platform.Telegram: {"u1": {}}},
 	}
 
 	// 1. `/model all gemini-4-neon-high` updates default + all 3 seeded conversations and persists across restart.
@@ -372,44 +356,45 @@ func TestModelAllAndRateLimitFallbackChain(t *testing.T) {
 		t.Fatalf("ApplyPersistedDefaultModel failed: ok=%v restored=%q", ok, restored)
 	}
 
-	// 2. Turn 1 hits HTTP 429 on gemini-4-neon-high -> automatically falls back to gemini-4-carbon-medium with notice,
-	//    while keeping chat.Model == gemini-4-neon-high!
+	// 2. `/model fallback ...` is disabled for compliance.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "u1", UserID: "u1", Text: "/model fallback gemini-4-carbon-medium", TextMessage: true,
+	}, capture{rec})
+	got = rec.wait(t, 2)
+	if !strings.Contains(got[1], "自动模型降级已停用") {
+		t.Fatalf("expected compliance disablement notice for /model fallback, got: %q", got[1])
+	}
+
+	// 3. Turn hitting HTTP 429 / quota exhaustion MUST NOT auto-downgrade to another model (exactly 1 engine call).
+	eng.mu.Lock()
+	callsBefore := len(eng.calls)
+	eng.mu.Unlock()
 	svc.Handle(ctx, platform.Inbound{
 		Platform: platform.Telegram, ChatID: "u1", UserID: "u1", Text: "帮我分析一下日志", TextMessage: true,
 	}, capture{rec})
-	got = rec.wait(t, 2)
-	if !strings.Contains(got[1], "回答来自 gemini-4-carbon-medium") || !strings.Contains(got[1], "⚡ 主模型 gemini-4-neon-high 触发限流或额度限制") {
-		t.Fatalf("expected fallback reply + notice, got:\n%s", got[1])
+	got = rec.wait(t, 3)
+	eng.mu.Lock()
+	callsDuring429 := len(eng.calls) - callsBefore
+	eng.mu.Unlock()
+	if callsDuring429 != 1 {
+		t.Fatalf("expected strictly 1 engine call on 429/quota error (no auto-downgrade), got %d", callsDuring429)
+	}
+	if strings.Contains(got[2], "gemini-4-carbon-medium") {
+		t.Fatalf("must not fall back to secondary model on quota exhaustion, got:\n%s", got[2])
 	}
 	cAfter, _ := db.Chat(ctx, platform.Telegram, "u1")
 	if cAfter.Model != "gemini-4-neon-high" {
-		t.Fatalf("temporary 429 fallback must NOT overwrite primary chat.Model, got %q", cAfter.Model)
+		t.Fatalf("429 error must NOT alter chat.Model, got %q", cAfter.Model)
 	}
 
-	// 3. Turn 2 within 5m cooldown skips gemini-4-neon-high directly (only 1 engine call instead of 2!).
-	eng.mu.Lock()
-	callsBeforeTurn2 := len(eng.calls)
-	eng.mu.Unlock()
-	svc.Handle(ctx, platform.Inbound{
-		Platform: platform.Telegram, ChatID: "u1", UserID: "u1", Text: "继续分析", TextMessage: true,
-	}, capture{rec})
-	got = rec.wait(t, 3)
-	eng.mu.Lock()
-	callsInTurn2 := len(eng.calls) - callsBeforeTurn2
-	eng.mu.Unlock()
-	if callsInTurn2 != 1 || !strings.Contains(got[2], "回答来自 gemini-4-carbon-medium") {
-		t.Fatalf("expected cooldown to skip primary directly in 1 call, got calls=%d reply=%q", callsInTurn2, got[2])
-	}
-
-	// 4. Advance clock past cooldown and clear rate limit -> automatically resumes primary gemini-4-neon-high without notice!
-	advanceClock(6 * time.Minute)
+	// 4. Once rate limit clears (or user manually switches via /model), primary model works normally.
 	setRateLimited(false)
 	svc.Handle(ctx, platform.Inbound{
 		Platform: platform.Telegram, ChatID: "u1", UserID: "u1", Text: "现在恢复了吗", TextMessage: true,
 	}, capture{rec})
 	got = rec.wait(t, 4)
 	if got[3] != "回答来自 gemini-4-neon-high" {
-		t.Fatalf("expected primary model resumed cleanly after cooldown, got %q", got[3])
+		t.Fatalf("expected primary model reply once rate limit clears, got %q", got[3])
 	}
 }
 

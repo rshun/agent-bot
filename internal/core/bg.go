@@ -603,7 +603,6 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 	}
 	s.applyTurnProjectAccess(setupCtx, task.Platform, deliverChatID, extraReadDirs, &opts)
 	primaryBgModel := opts.Model
-	bgCandidates := s.planModelCandidates(setupCtx, primaryBgModel)
 	setupCancel()
 
 	var lastStoreAct time.Time
@@ -643,14 +642,6 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		Text:        task.Prompt,
 		TextMessage: true,
 	}
-	if len(bgCandidates) > 0 {
-		opts.Model = bgCandidates[0]
-	}
-	triedBgModels := map[string]bool{strings.ToLower(opts.Model): true}
-	var bgFallbackUsed string
-	if !strings.EqualFold(opts.Model, primaryBgModel) {
-		bgFallbackUsed = opts.Model
-	}
 
 	res, err := s.reply(ctx, bgIn, deliverOut, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
@@ -665,32 +656,7 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		if ok {
 			primaryBgModel = nextModel
 			opts.Model = nextModel
-			bgFallbackUsed = ""
-			triedBgModels[strings.ToLower(nextModel)] = true
 			res, err = s.reply(ctx, bgIn, deliverOut, opts)
-		}
-	}
-	for err != nil && isRateLimitOrQuotaError(err) {
-		s.markModelCooldown(opts.Model)
-		nextCand := ""
-		for _, c := range bgCandidates {
-			if !triedBgModels[strings.ToLower(c)] {
-				nextCand = c
-				break
-			}
-		}
-		if nextCand == "" {
-			break
-		}
-		triedBgModels[strings.ToLower(nextCand)] = true
-		opts.Model = nextCand
-		bgFallbackUsed = nextCand
-		res, err = s.reply(ctx, bgIn, deliverOut, opts)
-	}
-	if err == nil {
-		s.clearModelCooldown(opts.Model)
-		if bgFallbackUsed != "" && !strings.EqualFold(bgFallbackUsed, primaryBgModel) {
-			res.text = strings.TrimSpace(res.text) + "\n\n" + formatModelFallbackNotice(primaryBgModel, bgFallbackUsed)
 		}
 	}
 	if err != nil && !isNew && sessionMissing(err) {

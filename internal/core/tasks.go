@@ -244,43 +244,20 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		}
 	}
 	curTopic := s.currentInboundTopicLabel(ctx, in)
-	candidates := s.planModelCandidates(ctx, chat.Model)
-	parseModel := chat.Model
-	if len(candidates) > 0 {
-		parseModel = candidates[0]
-	}
 	// Parsing runs in a throwaway session so it never touches the chat's context.
 	parseOpts := engine.ReplyOptions{
 		SessionID:  sessionID,
 		NewSession: true,
-		Model:      parseModel,
+		Model:      chat.Model,
 		Prompt:     schedule.PromptWithDestinations(in.Platform, curTopic, knownDestLabels, text, now, s.location(), existingSpecs...),
 		JSONSchema: schedule.Schema,
 	}
-	triedParse := map[string]bool{strings.ToLower(parseOpts.Model): true}
 	result, err := s.Engine.Reply(ctx, parseOpts)
 	if err != nil && isModelUnavailableError(err) {
 		if nextModel, ok := s.tryHealChatModel(ctx, in.Platform, in.ChatID, parseOpts.Model); ok {
 			parseOpts.Model = nextModel
-			triedParse[strings.ToLower(nextModel)] = true
 			result, err = s.Engine.Reply(ctx, parseOpts)
 		}
-	}
-	for err != nil && isRateLimitOrQuotaError(err) {
-		s.markModelCooldown(parseOpts.Model)
-		nextCand := ""
-		for _, c := range candidates {
-			if !triedParse[strings.ToLower(c)] {
-				nextCand = c
-				break
-			}
-		}
-		if nextCand == "" {
-			break
-		}
-		triedParse[strings.ToLower(nextCand)] = true
-		parseOpts.Model = nextCand
-		result, err = s.Engine.Reply(ctx, parseOpts)
 	}
 	if err != nil {
 		return "", nil, err

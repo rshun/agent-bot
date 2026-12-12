@@ -126,13 +126,28 @@ func (s *Service) isPreAllowedGroupFor(in platform.Inbound) bool {
 	return false
 }
 
-func (s *Service) isGroupAdmin(in platform.Inbound) bool {
-	if admins := s.AdminUsers[in.Platform]; len(admins) > 0 {
-		_, ok := admins[in.UserID]
-		return ok
+func (s *Service) isAllowedGroupOwner(plat, userID string) bool {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || s.AllowedUsers == nil {
+		return false
 	}
-	_, ok := s.AllowedUsers[in.Platform][in.UserID]
+	allowed := s.AllowedUsers[plat]
+	if len(allowed) == 0 {
+		return false
+	}
+	_, ok := allowed[userID]
 	return ok
+}
+
+func (s *Service) isGroupAdmin(in platform.Inbound) bool {
+	if !s.isAllowedGroupOwner(in.Platform, in.UserID) {
+		return false
+	}
+	if admins := s.AdminUsers[in.Platform]; len(admins) > 0 {
+		_, isAdmin := admins[strings.TrimSpace(in.UserID)]
+		return isAdmin
+	}
+	return true
 }
 
 func canParseGroupCommand(in platform.Inbound) bool {
@@ -231,8 +246,8 @@ func (s *Service) setLocalGroupEnabled(ctx context.Context, plat, chatID string,
 
 // handleGroup processes all inbound messages and callbacks originating from Telegram groups or Discord guild channels.
 func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out platform.Replier) {
-	// Never reply "没有权限" inside group chats; silently ignore non-whitelisted users.
-	if _, ok := s.AllowedUsers[in.Platform][in.UserID]; !ok {
+	// Never reply "没有权限" inside group chats; silently ignore non-owner users.
+	if !s.isAllowedGroupOwner(in.Platform, in.UserID) {
 		return
 	}
 	if s.Store != nil && in.ChatID != "" {
@@ -808,7 +823,11 @@ func (s *Service) stepGroupRooms(ctx context.Context) {
 		if out == nil {
 			continue
 		}
-		claimed, err := s.GroupBus.TryAcquireTurn(ctx, rm.Platform, rm.ChatID, agentID, group.DefaultLeaseDuration)
+		allowed := s.AllowedUsers[rm.Platform]
+		if len(allowed) == 0 {
+			continue
+		}
+		claimed, err := s.GroupBus.TryAcquireTurn(ctx, rm.Platform, rm.ChatID, agentID, allowed, group.DefaultLeaseDuration)
 		if err != nil || claimed == nil {
 			continue
 		}
@@ -818,14 +837,45 @@ func (s *Service) stepGroupRooms(ctx context.Context) {
 	}
 }
 
+func (s *Service) hasVerifiedOwnerTrigger(plat string, delta []group.Message, triggerUID string) bool {
+	triggerUID = strings.TrimSpace(triggerUID)
+	if !s.isAllowedGroupOwner(plat, triggerUID) {
+		return false
+	}
+	hasTriggerMsg := false
+	for _, m := range delta {
+		if m.SenderType != "user" {
+			continue
+		}
+		if !s.isAllowedGroupOwner(plat, m.SenderID) {
+			return false
+		}
+		if strings.TrimSpace(m.SenderID) == triggerUID {
+			hasTriggerMsg = true
+		}
+	}
+	return hasTriggerMsg
+}
+
 func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Replier, claimed *group.ClaimedTurn) {
 	plat := claimed.Room.Platform
 	chatID := claimed.Room.ChatID
+	agentID := s.myAgentID()
+	me := s.myPeerInfo(plat)
+
+	// Compliance & zero-trust execution gate: re-verify that the shared-bus turn was triggered
+	// strictly by THIS bot instance's bound owner before invoking the backend CLI.
+	triggerUID := strings.TrimSpace(claimed.TriggerUserID)
+	if !s.hasVerifiedOwnerTrigger(plat, claimed.Delta, triggerUID) {
+		slog.Warn("rejecting claimed group turn: owner identity re-verification failed",
+			"agent", agentID, "platform", plat, "chat", chatID, "trigger_user", triggerUID)
+		_, _, _ = s.GroupBus.CompleteTurn(parentCtx, plat, chatID, agentID, claimed.LeaseToken, claimed.LatestID, me.DisplayName, "", nil)
+		return
+	}
+
 	if s.Store != nil && chatID != "" {
 		_ = s.Store.RegisterGroupChats(parentCtx, plat, chatID)
 	}
-	agentID := s.myAgentID()
-	me := s.myPeerInfo(plat)
 
 	turnCtx, cancel := context.WithCancel(parentCtx)
 	s.setActiveGroupCancel(plat, chatID, cancel)
@@ -858,12 +908,13 @@ func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Re
 	}()
 
 	mediaCtx := s.loadCachedGroupMedia(plat, chatID, claimed.Delta)
-	prompt := formatGroupTurnPrompt(me, claimed, s.canSharePeerAgentOutputs())
+	prompt := formatGroupTurnPrompt(me, claimed, s.AllowedUsers[plat], s.canSharePeerAgentOutputs())
 	prompt = withTutorGuidance(prompt, s.voiceMode(turnCtx, plat, chatID))
 
 	syntheticIn := platform.Inbound{
 		Platform:    plat,
 		ChatID:      chatID,
+		UserID:      triggerUID,
 		IsGroup:     true,
 		Text:        prompt,
 		TextMessage: true,
@@ -915,7 +966,7 @@ func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Re
 	s.send(parentCtx, out, chatID, replyText)
 }
 
-func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn, allowPeerOutputs bool) string {
+func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn, allowedOwners map[string]struct{}, allowPeerOutputs bool) string {
 	var peerLabels []string
 	for _, p := range claimed.Peers {
 		if strings.EqualFold(p.AgentID, me.AgentID) {
@@ -952,11 +1003,20 @@ func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn, allowP
 	b.WriteString("  3. 本群采用纯人工点名机制，请不要在回复中 @ 其他 Agent（AI 之间的 @ 不会触发自动接力）。\n\n")
 	b.WriteString("[最新群聊消息记录]\n")
 	for _, m := range claimed.Delta {
+		if m.SenderType == "user" {
+			uid := strings.TrimSpace(m.SenderID)
+			if uid == "" || len(allowedOwners) == 0 {
+				continue
+			}
+			if _, ok := allowedOwners[uid]; !ok {
+				continue
+			}
+		}
 		if m.SenderType == "agent" && !allowPeerOutputs && !strings.EqualFold(m.SenderID, me.AgentID) {
 			continue
 		}
 		role := m.SenderName
-		if m.SenderType == "user" && role != "主持人" {
+		if m.SenderType == "user" {
 			role += " (用户)"
 		}
 		fmt.Fprintf(&b, "[%s]: %s\n\n", role, strings.TrimSpace(m.Content))

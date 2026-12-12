@@ -226,7 +226,7 @@ func TestDirectBotCallbackDoesNotBroadcastToGroupBus(t *testing.T) {
 		t.Fatalf("expected direct callback to be handled locally")
 	}
 	// Verify no message was broadcast into the shared group bus for peer bots to pick up.
-	claimed, err := bus.TryAcquireTurn(context.Background(), platform.Desktop, in.ChatID, "antigravity", time.Minute)
+	claimed, err := bus.TryAcquireTurn(context.Background(), platform.Desktop, in.ChatID, "antigravity", map[string]struct{}{"local-user": {}}, time.Minute)
 	if err != nil {
 		t.Fatalf("TryAcquireTurn: %v", err)
 	}

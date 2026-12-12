@@ -423,7 +423,6 @@ func main() {
 		RiskShimDir:         riskShimDir,
 		Store:               db,
 		Engine:              eng,
-		FallbackModels:      cfg.FallbackModels,
 		AllowedUsers:        map[string]map[string]struct{}{},
 		AdminUsers:          map[string]map[string]struct{}{},
 		AllowedGroups:       map[string]map[string]struct{}{},

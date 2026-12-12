@@ -11,7 +11,7 @@
 ## 核心特性
 
 - **四引擎多态驱动 (`BOT_ENGINE=grok|codex|antigravity|opencode`)**：同一编译产物既可驱动 Grok CLI（`grok`）、OpenAI Codex CLI（`codex`）、Google Antigravity CLI（`agy`），也可驱动开源多模型底座 OpenCode CLI（`opencode`，支持 DeepSeek、GLM、Kimi、Ollama 等 75+ 提供商），同时完整兼容 `GROK_*` / `CODEX_*` / `AGY_*` / `OPENCODE_*` 环境变量。
-- **模型自动跟随、全局一键切换与 429 自动降级 (`DEFAULT_MODEL=auto` / `FALLBACK_MODELS`)**：启动阶段自动探测底层 CLI 最新默认模型并在旧模型下线时自动自愈；支持管理员通过 `/model all <模型名>` 一键切换默认模型及全部私聊/群聊/话题会话，并支持配置备用模型降级链（`FALLBACK_MODELS=m1,m2` 或 `/model fallback <m1,m2>`），主模型触发 `429` 限流或额度耗尽时自动按序接管（主模型进入 5 分钟冷却避让）并在回复末尾附简短提示，不中断工作流。
+- **模型自动跟随与全局一键切换 (`DEFAULT_MODEL=auto`)**：启动阶段自动探测底层 CLI 最新默认模型并在旧模型下线时自动修复（遵循 AI 订阅合规要求，触发 429 限流或额度耗尽时绝不自动跨模型降级重试）；支持管理员通过 `/model all <模型名>` 一键切换默认模型及全部私聊/群聊/话题会话。
 - **五平台免公网 IP 出站长连接与群内「话题 / Thread」级会话隔离**：同时支持 **Telegram**（Long Polling + Forum Topics 话题群）、**Discord**（Gateway WebSocket + 子区/Thread）、**Slack**（Socket Mode：`SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` + `thread_ts`）、**飞书 / Lark**（长连接模式：`FEISHU_APP_ID` + `FEISHU_APP_SECRET` + 话题回复）与 **钉钉**（Stream 模式：`DINGTALK_CLIENT_ID` + `DINGTALK_CLIENT_SECRET`），全程无需公网 IP、域名或反向代理；同一群组内的不同话题/子区拥有各自独立的上下文、模型、角色预设、项目绑定、后台任务（`/bg`）与多 Agent 圆桌讨论室，并行推进多个项目互不串台。
 - **高风险操作的「聊天内交互审批」(`✅ 允许一次 / 🔓 本会话允许 / ❌ 拒绝`)**：当底层触发高风险命令（如 `git push`、`git reset --hard`、`rm` 文件删除、`docker` 破坏性清理、`systemctl stop/disable` 等）或越界写入未授权目录（`.env`、`bot.db`、私钥、`auth.json` 等核心敏感禁区仍硬性拒绝、绝不弹框放行）时，自动挂起空闲超时计时并在聊天窗口弹出交互确认按钮，旁路实时处理无队列死锁，手机点一下即可放行或拦截；「本会话允许」严格按同规则或同父目录最小权限生效，执行 `/reset`、`/new`、切换会话或切换项目后自动失效。
 - **项目工作区一键切换 (`/project`) 与角色预设 (`/preset`)**：
