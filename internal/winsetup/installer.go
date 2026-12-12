@@ -576,7 +576,7 @@ func writeInstanceEnvWithBackup(envPath string, oldEnv map[string]string, p envR
 		fmt.Fprintf(&b, "HTTPS_PROXY=%s\n", proxy)
 	}
 
-	// Preserve any custom user-configured keys (e.g. FALLBACK_MODELS, STT_API_KEY, optional chat platforms).
+	// Preserve any custom user-configured keys (e.g. STT_API_KEY, TTS_API_KEY, optional chat platforms).
 	var extraKeys []string
 	for k, v := range oldEnv {
 		if !managedEnvKeys[k] && strings.TrimSpace(v) != "" {

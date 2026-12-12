@@ -158,6 +158,23 @@ func TestInboundVoiceDualReplyAndTutorMode(t *testing.T) {
 	eng.mu.Unlock()
 
 	// Enable /tutor mode and verify plain text also injects tutor guidance and synthesizes audio.
+	waitTexts := func(want int) {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			out.mu.Lock()
+			n := len(out.texts)
+			out.mu.Unlock()
+			if n >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		t.Fatalf("timed out waiting for %d texts, got %d: %v", want, len(out.texts), out.texts)
+	}
+
 	svc.Handle(ctx, platform.Inbound{
 		Platform:    platform.Telegram,
 		ChatID:      "101",
@@ -166,6 +183,15 @@ func TestInboundVoiceDualReplyAndTutorMode(t *testing.T) {
 		Text:        "/tutor on",
 		TextMessage: true,
 	}, out)
+	waitTexts(2)
+
+	out.mu.Lock()
+	tutorEnableMsg := out.texts[1]
+	out.mu.Unlock()
+	if !strings.Contains(tutorEnableMsg, "本功能使用 AI 合成语音，非真人录音。") {
+		t.Fatalf("expected AI synthetic voice disclosure in /tutor enable prompt, got: %q", tutorEnableMsg)
+	}
+
 	svc.Handle(ctx, platform.Inbound{
 		Platform:    platform.Telegram,
 		ChatID:      "101",
@@ -187,9 +213,41 @@ func TestInboundVoiceDualReplyAndTutorMode(t *testing.T) {
 	}
 
 	eng.mu.Lock()
-	defer eng.mu.Unlock()
 	if len(eng.calls) < 2 || !strings.Contains(eng.calls[1].Prompt, "随身口语外教模式已开启") {
+		eng.mu.Unlock()
 		t.Fatalf("expected tutor guidance in prompt, got %#v", eng.calls)
+	}
+	eng.mu.Unlock()
+
+	// Verify /voice on and /voice auto also include the AI synthetic voice disclosure, while /voice off omits it.
+	svc.Handle(ctx, platform.Inbound{
+		Platform:    platform.Telegram,
+		ChatID:      "101",
+		MessageID:   "4",
+		UserID:      "u1",
+		Text:        "/voice on",
+		TextMessage: true,
+	}, out)
+	waitTexts(4)
+	svc.Handle(ctx, platform.Inbound{
+		Platform:    platform.Telegram,
+		ChatID:      "101",
+		MessageID:   "5",
+		UserID:      "u1",
+		Text:        "/voice off",
+		TextMessage: true,
+	}, out)
+	waitTexts(5)
+
+	out.mu.Lock()
+	voiceOnMsg := out.texts[3]
+	voiceOffMsg := out.texts[4]
+	out.mu.Unlock()
+	if !strings.Contains(voiceOnMsg, "本功能使用 AI 合成语音，非真人录音。") {
+		t.Fatalf("expected AI synthetic voice disclosure in /voice on prompt, got: %q", voiceOnMsg)
+	}
+	if strings.Contains(voiceOffMsg, "本功能使用 AI 合成语音，非真人录音。") {
+		t.Fatalf("did not expect synthetic voice disclosure when switching to /voice off, got: %q", voiceOffMsg)
 	}
 }
 
@@ -430,4 +488,140 @@ type replierFunc func(ctx context.Context, chatID, text string) error
 
 func (f replierFunc) Send(ctx context.Context, chatID, text string) error {
 	return f(ctx, chatID, text)
+}
+
+func TestSharedGroupBusReverifiesSingleOwnerBeforeExecution(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	busDir := t.TempDir()
+	groupChatID := "-100667788"
+
+	busCodex, err := group.Open(busDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busCodex.Close()
+	_, _ = busCodex.SetRoomEnabled(ctx, platform.Telegram, groupChatID, true, group.ModeMention, 4)
+
+	dbCodex, err := store.Open(t.TempDir(), "gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbCodex.Close()
+
+	codexEng := &namedTestEngine{
+		name:    "codex",
+		display: "Codex",
+		fakeEngine: fakeEngine{
+			replyFor: func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+				return engpkg.HeadlessResult{Text: "Codex 已核验本人请求", SessionID: opts.SessionID}, nil
+			},
+		},
+	}
+	var outMu sync.Mutex
+	var codexReplies []string
+	codexOut := replierFunc(func(_ context.Context, _, text string) error {
+		outMu.Lock()
+		codexReplies = append(codexReplies, text)
+		outMu.Unlock()
+		return nil
+	})
+	svcCodex := &Service{
+		Store:        dbCodex,
+		Engine:       codexEng,
+		GroupBus:     busCodex,
+		AllowedUsers: map[string]map[string]struct{}{platform.Telegram: {"owner_a": {}}},
+		BotProfiles:  map[string]group.PeerInfo{platform.Telegram: {BotUsername: "codex_bot"}},
+		Senders:      map[string]platform.Replier{platform.Telegram: codexOut},
+	}
+	_ = busCodex.RegisterPeer(ctx, platform.Telegram, groupChatID, svcCodex.myPeerInfo(platform.Telegram))
+
+	// Sibling service sharing the same GROUP_BUS_DIR but bound to a DIFFERENT user ("owner_b").
+	busPeer, err := group.Open(busDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busPeer.Close()
+	dbPeer, err := store.Open(t.TempDir(), "openai/gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbPeer.Close()
+	svcPeer := &Service{
+		Store:        dbPeer,
+		Engine:       &namedTestEngine{name: "opencode", display: "OpenCode"},
+		GroupBus:     busPeer,
+		AllowedUsers: map[string]map[string]struct{}{platform.Telegram: {"owner_b": {}}},
+		BotProfiles:  map[string]group.PeerInfo{platform.Telegram: {BotUsername: "oc_bot"}},
+		Senders:      map[string]platform.Replier{platform.Telegram: replierFunc(func(context.Context, string, string) error { return nil })},
+	}
+
+	// 1. owner_b sends "@codex_bot 越权调用" -> svcPeer accepts owner_b and writes into shared group.db,
+	//    while svcCodex MUST reject it both at stepGroupRooms/TryAcquireTurn and at runClaimedGroupTurn!
+	inForeign := platform.Inbound{
+		Platform:    platform.Telegram,
+		ChatID:      groupChatID,
+		MessageID:   "f1",
+		UserID:      "owner_b",
+		SenderName:  "Bob",
+		IsGroup:     true,
+		Text:        "@codex_bot 越权调用",
+		TextMessage: true,
+	}
+	svcPeer.Handle(ctx, inForeign, svcPeer.Senders[platform.Telegram])
+	svcCodex.Handle(ctx, inForeign, codexOut)
+	time.Sleep(120 * time.Millisecond)
+
+	svcCodex.stepGroupRooms(ctx)
+
+	// Defense-in-depth: even if runClaimedGroupTurn is called directly with a mismatched TriggerUserID or foreign Delta, 0 engine calls occur!
+	svcCodex.runClaimedGroupTurn(ctx, codexOut, &group.ClaimedTurn{
+		Room:          group.RoomState{Platform: platform.Telegram, ChatID: groupChatID, Enabled: true},
+		TriggerUserID: "owner_b",
+		Delta:         []group.Message{{ID: 1, SenderType: "user", SenderID: "owner_b", SenderName: "Bob", Content: "@codex_bot 越权调用"}},
+	})
+
+	codexEng.mu.Lock()
+	if len(codexEng.calls) != 0 {
+		codexEng.mu.Unlock()
+		t.Fatalf("expected 0 Codex CLI calls for non-owner shared group message, got %d", len(codexEng.calls))
+	}
+	codexEng.mu.Unlock()
+
+	// 2. Now real owner_a sends "@codex_bot 本人正常提问" -> Codex executes once, and owner_b's earlier message is NOT in the prompt!
+	inOwner := platform.Inbound{
+		Platform:    platform.Telegram,
+		ChatID:      groupChatID,
+		MessageID:   "o1",
+		UserID:      "owner_a",
+		SenderName:  "Alice",
+		IsGroup:     true,
+		Text:        "@codex_bot 本人正常提问",
+		TextMessage: true,
+	}
+	svcCodex.Handle(ctx, inOwner, codexOut)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svcCodex.stepGroupRooms(ctx)
+		outMu.Lock()
+		n := len(codexReplies)
+		outMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	codexEng.mu.Lock()
+	defer codexEng.mu.Unlock()
+	if len(codexEng.calls) != 1 {
+		t.Fatalf("expected 1 Codex CLI call for verified owner_a, got %d", len(codexEng.calls))
+	}
+	if strings.Contains(codexEng.calls[0].Prompt, "越权调用") {
+		t.Fatalf("foreign user prompt leaked into verified owner's group turn:\n%s", codexEng.calls[0].Prompt)
+	}
+	if !strings.Contains(codexEng.calls[0].Prompt, "本人正常提问") {
+		t.Fatalf("expected owner_a's message in prompt:\n%s", codexEng.calls[0].Prompt)
+	}
 }

@@ -124,10 +124,6 @@ type Service struct {
 	AutoUpgradeTime string
 	// RequestRestart signals the host daemon to gracefully close resources and exec the new binary.
 	RequestRestart func(exePath string)
-	// FallbackModels is the ordered backup model chain tried automatically when a turn hits HTTP 429 or quota exhaustion.
-	FallbackModels []string
-	// ModelCooldown bounds how long a rate-limited primary model is skipped in favor of FallbackModels (defaults to 5m).
-	ModelCooldown time.Duration
 	// RiskShimDir holds managed wrapper scripts (<DATA_DIR>/risk-shims) that route high-risk CLI binaries through interactive chat approval.
 	RiskShimDir string
 	// ApprovalTimeout bounds how long a paused high-risk operation waits for an in-chat button click before auto-denying (defaults to 2m).
@@ -148,7 +144,6 @@ type Service struct {
 	groupWake         chan struct{}
 	groupCancels      map[string]context.CancelFunc
 	groupMedia        map[string]cachedGroupMedia
-	modelCooldowns    map[string]time.Time
 	lastSchedErr      error
 	pendingRestartExe string
 }
@@ -726,48 +721,11 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 				return "", nil, setErr
 			}
 		}
-		s.clearModelCooldown(target)
 		s.recordAudit(ctx, in, "", "model", "model_all", target, fmt.Sprintf("updated=%d", updated))
 		return fmt.Sprintf("已全局切换默认模型为 %s，并同步更新 %d 个已有私聊/群聊/话题会话。", target, updated), nil, nil
 	}
 	if len(fields) >= 1 && strings.EqualFold(fields[0], "fallback") {
-		if !s.isAdminInbound(in) {
-			return "仅管理员可修改备用模型降级链。", nil, nil
-		}
-		rest := strings.TrimSpace(arg[len(fields[0]):])
-		if rest == "" || strings.EqualFold(rest, "list") {
-			chain := s.fallbackModels(ctx)
-			if len(chain) == 0 {
-				return "当前未配置备用模型降级链。\n用法：`/model fallback <模型1,模型2>`（当主模型触发 429 限流或额度耗尽时自动按序降级），或 `/model fallback clear` 清空。", nil, nil
-			}
-			return fmt.Sprintf("当前备用模型降级链：%s\n（主模型触发 429 限流或额度耗尽时自动按序接管，发 `/model fallback clear` 可清空）", strings.Join(chain, " → ")), nil, nil
-		}
-		if strings.EqualFold(rest, "clear") || strings.EqualFold(rest, "off") || strings.EqualFold(rest, "none") {
-			if s.Store != nil {
-				if err := s.Store.PutSetting(ctx, "fallback_models", ""); err != nil {
-					return "", nil, err
-				}
-			}
-			s.recordAudit(ctx, in, "", "model", "model_fallback_clear", "clear", "")
-			return "已清空备用模型降级链。", nil, nil
-		}
-		chain := parseFallbackModelTokens(rest)
-		if len(chain) == 0 {
-			return "用法：`/model fallback <模型1,模型2>` 或 `/model fallback clear`。", nil, nil
-		}
-		for _, m := range chain {
-			if !engine.ValidModelName(m) {
-				return fmt.Sprintf("备用模型名称 %q 格式不合法。用 /model 查看可用模型。", m), nil, nil
-			}
-			s.clearModelCooldown(m)
-		}
-		if s.Store != nil {
-			if err := s.Store.PutSetting(ctx, "fallback_models", strings.Join(chain, ",")); err != nil {
-				return "", nil, err
-			}
-		}
-		s.recordAudit(ctx, in, "", "model", "model_fallback_set", strings.Join(chain, ","), "")
-		return fmt.Sprintf("已设置备用模型降级链：%s。\n当主模型触发 429 限流或额度耗尽时，将自动切换备用模型完成回复。", strings.Join(chain, " → ")), nil, nil
+		return "⚠️ 额度耗尽或限流后的自动模型降级已停用（合规要求）；请直接使用 `/model <模型名>` 手动切换模型。", modelButtonsPage(chat.Model, list, 1), nil
 	}
 	if len(fields) == 2 && (strings.EqualFold(fields[0], "page") || strings.EqualFold(fields[0], "p")) {
 		page, convErr := strconv.Atoi(fields[1])
@@ -782,7 +740,6 @@ func (s *Service) modelCommand(ctx context.Context, in platform.Inbound, arg str
 	if err := s.Store.SetModel(ctx, in.Platform, in.ChatID, arg); err != nil {
 		return "", nil, err
 	}
-	s.clearModelCooldown(arg)
 	return "已切换到 " + arg + "。下一条消息开始使用。", nil, nil
 }
 
@@ -844,9 +801,6 @@ func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, o
 		if !in.IsGroup && res.healedTo != "" {
 			notes = append(notes, formatModelHealedNotice(res.healedFrom, res.healedTo))
 		}
-		if res.fallbackTo != "" {
-			notes = append(notes, formatModelFallbackNotice(res.fallbackFrom, res.fallbackTo))
-		}
 		if res.rebuilt && !in.IsGroup {
 			notes = append(notes, rebuiltNotice)
 		}
@@ -868,9 +822,6 @@ func (s *Service) chatWithExtraState(ctx context.Context, in platform.Inbound, o
 	}
 	if !in.IsGroup && res.healedTo != "" {
 		reply = formatModelHealedNotice(res.healedFrom, res.healedTo) + "\n\n" + reply
-	}
-	if res.fallbackTo != "" {
-		reply = reply + "\n\n" + formatModelFallbackNotice(res.fallbackFrom, res.fallbackTo)
 	}
 	if len(notes) > 0 {
 		reply = strings.Join(notes, "\n") + "\n\n" + reply
@@ -897,11 +848,9 @@ type chatResult struct {
 	reacted      bool           // Codex put a reaction on the user's message
 	files        []actions.File // files Codex asked to send, in call order
 	rebuilt      bool           // the answer came from a new session after the old one went missing
-	continuable  bool           // the turn paused on max-turns or timeout with its session preserved
-	healedFrom   string         // previous unavailable/deprecated model before auto-healing
-	healedTo     string         // replacement model persisted by auto-healing
-	fallbackFrom string         // primary model that hit 429/quota before temporary fallback
-	fallbackTo   string         // backup model used to complete this turn
+	continuable bool           // the turn paused on max-turns or timeout with its session preserved
+	healedFrom  string         // previous unavailable/deprecated model before auto-healing
+	healedTo    string         // replacement model persisted by auto-healing
 }
 
 func cleanTranscriptUserPrompt(in platform.Inbound, images []engine.Image, uploaded []uploadedFile) string {
@@ -963,15 +912,10 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	rawTranscriptPrompt := cleanTranscriptUserPrompt(in, images, uploaded)
 
 	primaryModel := chat.Model
-	candidates := s.planModelCandidates(ctx, primaryModel)
-	initialModel := primaryModel
-	if len(candidates) > 0 {
-		initialModel = candidates[0]
-	}
 
 	// The images and long-term memories stay in base so new, resumed, and rebuilt sessions all receive them.
 	base := engine.ReplyOptions{
-		Model:     initialModel,
+		Model:     primaryModel,
 		Prompt:    prompt,
 		WebSearch: s.WebSearch,
 		ImageGen:  s.canGenerateImages(out),
@@ -979,11 +923,6 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		Images:    images,
 		ReadDirs:  extraReadDirs,
 		Memories:  s.chatMemories(ctx, in.Platform, in.ChatID),
-	}
-
-	var fallbackUsed string
-	if !strings.EqualFold(initialModel, primaryModel) {
-		fallbackUsed = initialModel
 	}
 
 	healed := false
@@ -1002,56 +941,28 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		chat.Model = nextModel
 		primaryModel = nextModel
 		base.Model = nextModel
-		fallbackUsed = ""
 		return nextModel, true
 	}
 	attachMeta := func(r chatResult) chatResult {
 		if healedTo != "" {
 			r.healedFrom = healedFrom
 			r.healedTo = healedTo
-		} else if fallbackUsed != "" && !strings.EqualFold(fallbackUsed, primaryModel) {
-			r.fallbackFrom = primaryModel
-			r.fallbackTo = fallbackUsed
 		}
 		return r
 	}
 
-	runNewWithFallbacks := func(startOpts engine.ReplyOptions) (chatResult, error) {
-		tried := map[string]bool{strings.ToLower(startOpts.Model): true}
+	runNew := func(startOpts engine.ReplyOptions) (chatResult, error) {
 		res, err := s.startSession(ctx, in, out, startOpts)
 		if err == nil {
-			s.clearModelCooldown(startOpts.Model)
 			return res, nil
 		}
 		if isModelUnavailableError(err) && strings.EqualFold(startOpts.Model, primaryModel) {
 			if nextModel, ok := healOnce(startOpts.Model); ok {
 				startOpts.Model = nextModel
-				tried[strings.ToLower(nextModel)] = true
 				res, err = s.startSession(ctx, in, out, startOpts)
 				if err == nil {
 					return res, nil
 				}
-			}
-		}
-		for err != nil && isRateLimitOrQuotaError(err) {
-			s.markModelCooldown(startOpts.Model)
-			nextCand := ""
-			for _, c := range candidates {
-				if !tried[strings.ToLower(c)] {
-					nextCand = c
-					break
-				}
-			}
-			if nextCand == "" {
-				break
-			}
-			tried[strings.ToLower(nextCand)] = true
-			startOpts.Model = nextCand
-			fallbackUsed = nextCand
-			res, err = s.startSession(ctx, in, out, startOpts)
-			if err == nil {
-				s.clearModelCooldown(nextCand)
-				return res, nil
 			}
 		}
 		return res, err
@@ -1063,7 +974,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		if hasSeed {
 			startBase.Prompt = withImportedSeedPrompt(base.Prompt, seed, true)
 		}
-		res, err := runNewWithFallbacks(startBase)
+		res, err := runNew(startBase)
 		if err != nil {
 			return chatResult{}, err
 		}
@@ -1096,7 +1007,6 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		opts.WriteDirs = rw
 	}
 	s.applyTurnProjectAccess(ctx, in.Platform, in.ChatID, extraReadDirs, &opts)
-	triedResume := map[string]bool{strings.ToLower(opts.Model): true}
 	res, err := s.reply(ctx, in, out, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 		opts.Sandbox = ""
@@ -1105,7 +1015,6 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	if err != nil && isModelUnavailableError(err) && strings.EqualFold(opts.Model, primaryModel) {
 		if nextModel, ok := healOnce(opts.Model); ok {
 			opts.Model = nextModel
-			triedResume[strings.ToLower(nextModel)] = true
 			res, err = s.reply(ctx, in, out, opts)
 			if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 				opts.Sandbox = ""
@@ -1113,34 +1022,10 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 			}
 		}
 	}
-	for err != nil && isRateLimitOrQuotaError(err) {
-		s.markModelCooldown(opts.Model)
-		nextCand := ""
-		for _, c := range candidates {
-			if !triedResume[strings.ToLower(c)] {
-				nextCand = c
-				break
-			}
-		}
-		if nextCand == "" {
-			break
-		}
-		triedResume[strings.ToLower(nextCand)] = true
-		opts.Model = nextCand
-		fallbackUsed = nextCand
-		res, err = s.reply(ctx, in, out, opts)
-		if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
-			opts.Sandbox = ""
-			res, err = s.reply(ctx, in, out, opts)
-		}
-	}
-	if err == nil {
-		s.clearModelCooldown(opts.Model)
-	}
 	if err != nil && sessionMissing(err) {
 		rebuildBase := base
 		rebuildBase.Model = opts.Model
-		rebuiltRes, rebuildErr := runNewWithFallbacks(rebuildBase)
+		rebuiltRes, rebuildErr := runNew(rebuildBase)
 		if rebuildErr != nil {
 			return chatResult{}, rebuildErr
 		}
@@ -1388,14 +1273,14 @@ func stopReplyText(running bool, queued int) string {
 }
 
 func helpText(version string) string {
-	text := `直接发文字、语音条、图片、文件或网页链接，我会接着当前平台的上下文回复；支持双向语音对讲与随身口语外教（发语音默认「文字+语音」双回），支持多 Agent 群组圆桌互聊，支持 AI 生图与联网配图；引用任意消息回复时会自动带上被引用内容，消息中的 GitHub / X / 网页链接会自动安全抓取摘要。
+	text := `直接发文字、语音条、图片、文件或网页链接，我会接着当前平台的上下文回复；支持双向语音对讲与随身口语外教（发语音默认「文字+语音」双回），支持人工 @点名的多 Agent 群组协作，支持 AI 生图与联网配图；引用任意消息回复时会自动带上被引用内容，消息中的 GitHub / X / 网页链接会自动安全抓取摘要。
 
 /status
     查看运行状态、权限开关与 MCP 列表概览（附快捷按钮）
 /voice [auto|on|tutor|off]
     切换双向语音对讲与随身口语外教模式（或用 /tutor 快捷开关口语纠错外教）
 /group
-    在 TG 群组或 Discord 频道中开启/管理多 Agent 互聊与轮数上限（配合 /discuss 发起圆桌讨论）
+    在群组或频道中开启/管理多 Agent 人工 @点名互通
 /stop
     立即中断当前正在执行的对话或群组讨论
 /continue [补充说明]
@@ -1408,8 +1293,8 @@ func helpText(version string) string {
     查看多平台（TG / Discord / Slack / 飞书 / 钉钉）历史会话（支持一键按钮或 /sessions 编号 跨平台接力）
 /mcp
     查看、诊断或增删改 MCP 服务（/mcp doctor、/mcp add、/mcp del）
-/model [模型名 | all <模型名> | fallback <模型1,模型2|clear>]
-    查看或切换当前聊天/话题模型；/model all 一键切换全部会话；/model fallback 设置 429 限流备用模型链
+/model [模型名 | all <模型名>]
+    查看或切换当前聊天/话题模型；/model all 一键切换全部会话
 /usage
     查看订阅剩余额度与最近一轮 Token 消耗
 /quota

@@ -75,11 +75,12 @@ type Message struct {
 
 // ClaimedTurn is returned when an agent wins the speaking lease for the next turn in a group.
 type ClaimedTurn struct {
-	Room       RoomState
-	Peers      []PeerInfo
-	Delta      []Message
-	LatestID   int64
-	LeaseToken string
+	Room          RoomState
+	Peers         []PeerInfo
+	Delta         []Message
+	LatestID      int64
+	LeaseToken    string
+	TriggerUserID string
 }
 
 // Bus coordinates group messages, peer discovery, speaking leases, and turn budgets.
@@ -542,49 +543,6 @@ func (b *Bus) SetRoomMaxTurns(ctx context.Context, platform, chatID string, maxT
 	return st, err
 }
 
-// ExtendBudget grants extra agent relay turns for the ongoing topic (e.g. "/group continue 3").
-func (b *Bus) ExtendBudget(ctx context.Context, platform, chatID string, extra int) (RoomState, error) {
-	if extra < 1 {
-		extra = 3
-	}
-	if extra > MaxMaxTurns {
-		extra = MaxMaxTurns
-	}
-	var st RoomState
-	err := b.withRawTx(ctx, func(tx *txConn) error {
-		cur, err := b.ensureRoomTx(tx, platform, chatID, false, ModeMention, DefaultMaxTurns)
-		if err != nil {
-			return err
-		}
-		newMax := cur.MaxTurns
-		if extra > newMax {
-			newMax = extra
-		}
-		newCount := newMax - extra
-		if newCount < 0 {
-			newCount = 0
-		}
-		// Insert a lightweight synthetic continuation marker from user so agents may take another round cleanly.
-		nowMS := b.now().UnixMilli()
-		if _, err := tx.Exec(`
-			INSERT INTO group_messages (platform, chat_id, ext_msg_id, sender_type, sender_id, sender_name, content, mentions_json, created_ms)
-			VALUES (?, ?, '', 'user', 'system', '主持人', '（请各位继续深入讨论或补充不同观点；若已达成共识无新内容请回复 [[NO_REPLY]]）', '[]', ?)
-		`, platform, chatID, nowMS); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`
-			UPDATE group_rooms
-			SET max_turns = ?, turn_count = ?, round_force_all = 1, updated_ms = ?
-			WHERE platform = ? AND chat_id = ?
-		`, newMax, newCount, nowMS, platform, chatID); err != nil {
-			return err
-		}
-		st, err = b.loadRoomTx(tx, platform, chatID)
-		return err
-	})
-	return st, err
-}
-
 // StopRoom increments stop_epoch, releases any active lease, and exhausts the current turn budget
 // so all peer instances immediately halt ongoing and pending group turns.
 func (b *Bus) StopRoom(ctx context.Context, platform, chatID string) (RoomState, bool, error) {
@@ -712,6 +670,10 @@ func (b *Bus) ListEnabledRooms(ctx context.Context) ([]RoomState, error) {
 // If another bot instance already inserted the same extMsgID without a voice transcript and content is now richer,
 // RecordUserMessage updates the stored content in place.
 func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID, userID, senderName, content string, mentions []string, forceDiscuss bool) (Message, bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return Message{}, false, errors.New("group user message requires non-empty owner user ID")
+	}
 	content = strings.TrimSpace(content)
 	extMsgID = strings.TrimSpace(extMsgID)
 	senderName = strings.TrimSpace(senderName)
@@ -732,29 +694,32 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 		}
 		if extMsgID != "" {
 			var existingID int64
-			var existingContent, existingMentionsRaw string
+			var existingSenderID, existingContent, existingMentionsRaw string
 			err := tx.QueryRow(`
-				SELECT id, content, mentions_json FROM group_messages
+				SELECT id, sender_id, content, mentions_json FROM group_messages
 				WHERE platform = ? AND chat_id = ? AND ext_msg_id = ?
-			`, platform, chatID, extMsgID).Scan(&existingID, &existingContent, &existingMentionsRaw)
+			`, platform, chatID, extMsgID).Scan(&existingID, &existingSenderID, &existingContent, &existingMentionsRaw)
 			if err == nil {
 				var existingMentions []string
 				_ = json.Unmarshal([]byte(existingMentionsRaw), &existingMentions)
-				mergedMentions := normalizeMentions(existingContent, append(append([]string(nil), existingMentions...), mentions...))
+				mergedMentions := existingMentions
 
-				// Upgrade placeholder/empty text (e.g. voice transcript) or merge per-bot @mention metadata.
-				if content != "" && (existingContent == "" || (strings.HasPrefix(existingContent, "（语音消息") && !strings.HasPrefix(content, "（语音消息"))) {
-					mergedMentions = normalizeMentions(content, append(mergedMentions, mentions...))
-					mBytes, _ := json.Marshal(mergedMentions)
-					_, _ = tx.Exec(`
-						UPDATE group_messages SET content = ?, mentions_json = ? WHERE id = ?
-					`, content, string(mBytes), existingID)
-					existingContent = content
-				} else if len(mergedMentions) > len(existingMentions) {
-					mBytes, _ := json.Marshal(mergedMentions)
-					_, _ = tx.Exec(`
-						UPDATE group_messages SET mentions_json = ? WHERE id = ?
-					`, string(mBytes), existingID)
+				// Only allow content/mention enrichment when the caller reports the exact same sender_id.
+				if strings.TrimSpace(existingSenderID) == userID {
+					mergedMentions = normalizeMentions(existingContent, append(append([]string(nil), existingMentions...), mentions...))
+					if content != "" && (existingContent == "" || (strings.HasPrefix(existingContent, "（语音消息") && !strings.HasPrefix(content, "（语音消息"))) {
+						mergedMentions = normalizeMentions(content, append(mergedMentions, mentions...))
+						mBytes, _ := json.Marshal(mergedMentions)
+						_, _ = tx.Exec(`
+							UPDATE group_messages SET content = ?, mentions_json = ? WHERE id = ?
+						`, content, string(mBytes), existingID)
+						existingContent = content
+					} else if len(mergedMentions) > len(existingMentions) {
+						mBytes, _ := json.Marshal(mergedMentions)
+						_, _ = tx.Exec(`
+							UPDATE group_messages SET mentions_json = ? WHERE id = ?
+						`, string(mBytes), existingID)
+					}
 				}
 				_ = forceDiscuss
 				out = Message{
@@ -763,7 +728,7 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 					ChatID:     chatID,
 					ExtMsgID:   extMsgID,
 					SenderType: "user",
-					SenderID:   userID,
+					SenderID:   existingSenderID,
 					SenderName: senderName,
 					Content:    existingContent,
 					Mentions:   mergedMentions,
@@ -813,11 +778,21 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 	return out, inserted, err
 }
 
-// TryAcquireTurn evaluates whether agentID should speak next in (platform, chatID) and, if so,
-// atomically acquires the room's exclusive speaking lease and returns the unread message delta.
-func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID string, leaseDur time.Duration) (*ClaimedTurn, error) {
+func isAllowedBusUser(allowedUsers map[string]struct{}, uid string) bool {
+	uid = strings.TrimSpace(uid)
+	if uid == "" || len(allowedUsers) == 0 {
+		return false
+	}
+	_, ok := allowedUsers[uid]
+	return ok
+}
+
+// TryAcquireTurn evaluates whether agentID should speak next in (platform, chatID) on behalf of
+// this bot instance's configured owner set (allowedUsers) and, if so, atomically acquires the room's
+// exclusive speaking lease and returns the owner-verified unread message delta.
+func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID string, allowedUsers map[string]struct{}, leaseDur time.Duration) (*ClaimedTurn, error) {
 	agentID = strings.ToLower(strings.TrimSpace(agentID))
-	if agentID == "" {
+	if agentID == "" || len(allowedUsers) == 0 {
 		return nil, nil
 	}
 	if leaseDur <= 0 {
@@ -859,6 +834,12 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 		if err != nil || !hasUser {
 			return err
 		}
+		// Zero-trust cross-instance owner check: reject any shared-bus message whose sender_id
+		// is not authorized on THIS bot instance.
+		triggerOwnerID := strings.TrimSpace(lastUserMsg.SenderID)
+		if !isAllowedBusUser(allowedUsers, triggerOwnerID) {
+			return nil
+		}
 		lastUserID := lastUserMsg.ID
 
 		lastSeenID, lastRepliedID, err := loadCursorTx(tx, platform, chatID, agentID)
@@ -895,6 +876,26 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 			}
 		}
 
+		// Fetch unread delta since lastSeenID and strip any foreign user rows before acquiring a lease.
+		rawDelta, err := loadDeltaMessagesTx(tx, platform, chatID, lastSeenID, latest.ID, 20)
+		if err != nil {
+			return err
+		}
+		delta := make([]Message, 0, len(rawDelta))
+		hasOwnerInDelta := false
+		for _, m := range rawDelta {
+			if m.SenderType == "user" {
+				if !isAllowedBusUser(allowedUsers, m.SenderID) {
+					continue
+				}
+				hasOwnerInDelta = true
+			}
+			delta = append(delta, m)
+		}
+		if !hasOwnerInDelta {
+			return nil
+		}
+
 		// Acquire lease!
 		token := randomHexToken(8)
 		leaseUntilMS := nowMS + leaseDur.Milliseconds()
@@ -908,17 +909,13 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 		room.ActiveSpeaker = agentID
 		room.LeaseUntil = time.UnixMilli(leaseUntilMS)
 
-		// Fetch unread delta since lastSeenID (cap initial catch-up at last 20 messages so old history doesn't flood a new joiner).
-		delta, err := loadDeltaMessagesTx(tx, platform, chatID, lastSeenID, latest.ID, 20)
-		if err != nil {
-			return err
-		}
 		claimed = &ClaimedTurn{
-			Room:       room,
-			Peers:      peers,
-			Delta:      delta,
-			LatestID:   latest.ID,
-			LeaseToken: token,
+			Room:          room,
+			Peers:         peers,
+			Delta:         delta,
+			LatestID:      latest.ID,
+			LeaseToken:    token,
+			TriggerUserID: triggerOwnerID,
 		}
 		return nil
 	})

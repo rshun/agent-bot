@@ -57,7 +57,6 @@ type Config struct {
 	DefaultModel         string
 	AutoDefaultModel     bool
 	CandidateModels      []string
-	FallbackModels       []string
 	EngineBin            string
 	EngineHome           string
 	AuthPath             string
@@ -610,8 +609,6 @@ func Load() (Config, error) {
 		}
 	}
 
-	fallbackModels := parseCSVList(firstNonEmptyEnv("FALLBACK_MODELS", "BOT_FALLBACK_MODELS"))
-
 	return Config{
 		Engine:               engineName,
 		TelegramToken:        token,
@@ -645,7 +642,6 @@ func Load() (Config, error) {
 		DefaultModel:         model,
 		AutoDefaultModel:     autoDefaultModel,
 		CandidateModels:      models,
-		FallbackModels:       fallbackModels,
 		EngineBin:            bin,
 		EngineHome:           engineHome,
 		AuthPath:             auth,

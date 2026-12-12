@@ -22,7 +22,8 @@ const (
 	VoiceModeTutor = "tutor"
 	VoiceModeOff   = "off"
 
-	voiceMissingSTTText = "收到语音消息，但当前实例尚未配置语音识别（请在环境变量配置文件中设置 STT_API_KEY，例如 Groq 或 OpenAI Whisper 接口）。"
+	aiSyntheticVoiceNotice = "本功能使用 AI 合成语音，非真人录音。"
+	voiceMissingSTTText    = "收到语音消息，但当前实例尚未配置语音识别（请在环境变量配置文件中设置 STT_API_KEY，例如 Groq 或 OpenAI Whisper 接口）。"
 	voiceFailedText     = "语音下载或识别失败，请稍后重发。"
 )
 
@@ -128,6 +129,9 @@ func (s *Service) voiceCommand(ctx context.Context, in platform.Inbound, arg str
 	}
 	fmt.Fprintf(&b, "- 入站语音识别：%s\n", s.sttStatusLine())
 	fmt.Fprintf(&b, "- 出站语音合成：%s", s.ttsStatusLine())
+	if cur != VoiceModeOff {
+		fmt.Fprintf(&b, "\n%s", aiSyntheticVoiceNotice)
+	}
 	return b.String(), voiceModeButtons(cur), nil
 }
 
@@ -151,7 +155,7 @@ func (s *Service) tutorCommand(ctx context.Context, in platform.Inbound, arg str
 		return "", nil, err
 	}
 	if next == VoiceModeTutor {
-		return "🎓 已开启随身口语外教模式！直接发英语语音或文字和我聊，我会自然陪练、顺手指出更地道的表达并附上语音示范。（发 /tutor off 退出）", voiceModeButtons(next), nil
+		return "🎓 已开启随身口语外教模式！直接发英语语音或文字和我聊，我会自然陪练、顺手指出更地道的表达并附上语音示范。（发 /tutor off 退出）\n" + aiSyntheticVoiceNotice, voiceModeButtons(next), nil
 	}
 	return "已退出随身口语外教模式，恢复默认智能语音模式（auto）。", voiceModeButtons(next), nil
 }

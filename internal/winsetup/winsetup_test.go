@@ -217,7 +217,7 @@ func TestInstallerDeployBackupAndManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString("\nFALLBACK_MODELS=gemini-4-carbon-medium\n")
+	_, _ = f.WriteString("\nCUSTOM_EXTRA_FLAG=enabled\n")
 	_ = f.Close()
 
 	res2, err := ins.Install(context.Background(), InstallRequest{
@@ -238,8 +238,8 @@ func TestInstallerDeployBackupAndManifest(t *testing.T) {
 	if agyEnvAfter["DESKTOP_TOKEN"] != "ab_local_unit_test_placeholder_token" {
 		t.Fatalf("expected existing DESKTOP_TOKEN to be preserved when omitted, got %q", agyEnvAfter["DESKTOP_TOKEN"])
 	}
-	if agyEnvAfter["FALLBACK_MODELS"] != "gemini-4-carbon-medium" {
-		t.Fatalf("expected custom FALLBACK_MODELS to be preserved, got %+v", agyEnvAfter)
+	if agyEnvAfter["CUSTOM_EXTRA_FLAG"] != "enabled" {
+		t.Fatalf("expected custom user setting to be preserved, got %+v", agyEnvAfter)
 	}
 	if _, ok, _ := auto.Get("AgentBot-agy"); ok {
 		t.Fatal("expected AgentBot-agy autostart to be removed when AutoStart=false")
