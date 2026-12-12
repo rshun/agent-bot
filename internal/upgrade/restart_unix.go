@@ -38,3 +38,8 @@ func RestartProcess(launchPath string, argv []string, envv []string) error {
 	}
 	return syscall.Exec(launchPath, argv, envv)
 }
+
+// RecoverAfterRollback replaces the current Unix process image with the restored previous binary.
+func RecoverAfterRollback(launchPath string, argv []string, envv []string) error {
+	return RestartProcess(launchPath, argv, envv)
+}

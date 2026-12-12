@@ -137,6 +137,30 @@ func main() {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		config.LoadUserProfile(home)
 	}
+	var daemonLogFile *os.File
+	earlyRawDataDir := strings.TrimSpace(inv.DataDir)
+	if earlyRawDataDir == "" {
+		if envDir := strings.TrimSpace(os.Getenv("DATA_DIR")); envDir != "" {
+			earlyRawDataDir = envDir
+		} else {
+			earlyRawDataDir = resolveDataDir("data", loadedEnv, exeDirs)
+		}
+	}
+	var earlyLogDir string
+	if earlyAbsDir, absErr := filepath.Abs(earlyRawDataDir); absErr == nil {
+		earlyLogDir = earlyAbsDir
+		if inv.Mode == modeRunTask && taskLogFile == nil {
+			taskLogFile = attachTaskSchedulerLog(earlyAbsDir)
+			if taskLogFile != nil {
+				defer taskLogFile.Close()
+			}
+		} else if inv.Mode == modeDaemon {
+			daemonLogFile = attachDaemonLog(earlyAbsDir)
+			if daemonLogFile != nil {
+				defer daemonLogFile.Close()
+			}
+		}
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config", "err", err)
@@ -158,13 +182,15 @@ func main() {
 		slog.Error("data dir", "err", err)
 		os.Exit(1)
 	}
-	var daemonLogFile *os.File
 	if inv.Mode == modeRunTask && taskLogFile == nil {
 		taskLogFile = attachTaskSchedulerLog(dataDir)
 		if taskLogFile != nil {
 			defer taskLogFile.Close()
 		}
-	} else if inv.Mode == modeDaemon {
+	} else if inv.Mode == modeDaemon && (daemonLogFile == nil || !strings.EqualFold(earlyLogDir, dataDir)) {
+		if daemonLogFile != nil {
+			_ = daemonLogFile.Close()
+		}
 		daemonLogFile = attachDaemonLog(dataDir)
 		if daemonLogFile != nil {
 			defer daemonLogFile.Close()
@@ -834,18 +860,33 @@ func main() {
 		}
 		if daemonLogFile != nil {
 			_ = daemonLogFile.Close()
+			daemonLogFile = nil
 		}
 		if mcpEng, ok := eng.(engine.MCPEngine); ok {
 			mcpEng.ResetLeader(context.Background())
 		}
 		if err := upgrade.RestartProcess(restartTarget, os.Args, initialEnv); err != nil {
-			slog.Error("exec upgraded binary failed; rolling back and exiting for service manager", "err", err)
+			if inv.Mode == modeDaemon {
+				daemonLogFile = attachDaemonLog(dataDir)
+			}
+			slog.Error("exec upgraded binary failed; rolling back", "err", err)
 			rbTarget := exePaths.TargetPath
 			if rbTarget == "" {
 				rbTarget = restartTarget
 			}
+			rbOK := true
 			if rbErr := upgrade.RollbackBinary(rbTarget); rbErr != nil {
+				rbOK = false
 				slog.Error("rollback binary failed", "err", rbErr)
+			}
+			if daemonLogFile != nil {
+				_ = daemonLogFile.Close()
+				daemonLogFile = nil
+			}
+			if rbOK {
+				if recErr := upgrade.RecoverAfterRollback(rbTarget, os.Args, initialEnv); recErr == nil {
+					return
+				}
 			}
 			os.Exit(upgrade.ExitCodeUpgrade)
 		}
@@ -1031,10 +1072,21 @@ func attachRotatingLogFile(dataDir, filename string, maxBytes int64) *os.File {
 			_ = f.Close()
 			return nil
 		}
-		dest = io.MultiWriter(os.Stderr, f)
+		dest = io.MultiWriter(f, bestEffortWriter{w: os.Stderr})
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(dest, nil)))
 	return f
+}
+
+type bestEffortWriter struct {
+	w io.Writer
+}
+
+func (b bestEffortWriter) Write(p []byte) (int, error) {
+	if b.w != nil {
+		_, _ = b.w.Write(p)
+	}
+	return len(p), nil
 }
 
 func runSetupWizard(ver string) error {

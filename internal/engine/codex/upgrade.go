@@ -164,8 +164,9 @@ func (c *Client) UpgradeCLI(ctx context.Context) (engine.CLIUpgradeResult, error
 	if sem, ok := engine.ParseSemver(newVer); ok {
 		newVer = sem.String()
 	}
-	if newVer == "" {
-		newVer = st.Latest
+	if cmp, ok := engine.CompareSemver(newVer, st.Latest); !ok || cmp < 0 {
+		return engine.CLIUpgradeResult{OldVersion: st.Current, TargetPath: st.Path},
+			fmt.Errorf("npm 已执行，但当前 Codex CLI 未验证到目标版本 %s，请检查 CODEX_BIN 是否指向 npm 安装的 Codex", st.Latest)
 	}
 	return engine.CLIUpgradeResult{
 		Changed:    true,

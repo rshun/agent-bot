@@ -251,15 +251,23 @@ type Bot struct {
 }
 
 type wsClient struct {
-	conn *websocket.Conn
-	send chan []byte
-	done chan struct{}
-	once sync.Once
+	conn       *websocket.Conn
+	send       chan []byte
+	done       chan struct{}
+	writerDone chan struct{}
+	stopOnce   sync.Once
+	closeOnce  sync.Once
+}
+
+func (c *wsClient) stop() {
+	c.stopOnce.Do(func() {
+		close(c.done)
+	})
 }
 
 func (c *wsClient) close() {
-	c.once.Do(func() {
-		close(c.done)
+	c.stop()
+	c.closeOnce.Do(func() {
 		_ = c.conn.Close()
 	})
 }
@@ -414,6 +422,20 @@ func (b *Bot) closeAllClients() {
 	}
 	b.clients = make(map[*wsClient]struct{})
 	b.mu.Unlock()
+	for _, c := range list {
+		c.stop()
+	}
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer flushCancel()
+	for _, c := range list {
+		if c.writerDone == nil {
+			continue
+		}
+		select {
+		case <-c.writerDone:
+		case <-flushCtx.Done():
+		}
+	}
 	for _, c := range list {
 		c.close()
 	}
@@ -778,9 +800,10 @@ func (b *Bot) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := &wsClient{
-		conn: conn,
-		send: make(chan []byte, 256),
-		done: make(chan struct{}),
+		conn:       conn,
+		send:       make(chan []byte, 256),
+		done:       make(chan struct{}),
+		writerDone: make(chan struct{}),
 	}
 	b.mu.Lock()
 	b.clients[client] = struct{}{}
@@ -888,12 +911,25 @@ func (b *Bot) writePump(client *wsClient) {
 	ticker := time.NewTicker(wsPingPeriod)
 	defer func() {
 		ticker.Stop()
+		if client.writerDone != nil {
+			close(client.writerDone)
+		}
 		client.close()
 	}()
 	for {
 		select {
 		case <-client.done:
-			return
+			for {
+				select {
+				case msg := <-client.send:
+					_ = client.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+					if err := client.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+						return
+					}
+				default:
+					return
+				}
+			}
 		case msg := <-client.send:
 			_ = client.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 			if err := client.conn.WriteMessage(websocket.TextMessage, msg); err != nil {

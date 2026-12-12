@@ -106,14 +106,15 @@ func (c *Client) UpgradeCLI(ctx context.Context) (engine.CLIUpgradeResult, error
 		}, fmt.Errorf("执行 agy update 失败：%s", RedactSensitive(err.Error()))
 	}
 
-	newVer := st.Current
-	if v, verErr := c.readCurrentVersion(ctx); verErr == nil && v != "" {
-		newVer = v
+	newVer, verErr := c.readCurrentVersion(ctx)
+	if verErr != nil {
+		return engine.CLIUpgradeResult{}, fmt.Errorf("agy update 后版本读取失败：%s", RedactSensitive(verErr.Error()))
 	}
-	changed := !strings.EqualFold(strings.TrimSpace(st.Current), strings.TrimSpace(newVer))
-	if cmp, ok := engine.CompareSemver(newVer, st.Current); ok {
-		changed = cmp > 0
+	cmp, ok := engine.CompareSemver(newVer, st.Current)
+	if !ok || cmp < 0 {
+		return engine.CLIUpgradeResult{}, errors.New("agy update 后版本无法验证或低于原版本，请检查 AGY_BIN")
 	}
+	changed := cmp > 0
 	return engine.CLIUpgradeResult{
 		Changed:    changed,
 		OldVersion: st.Current,

@@ -49,3 +49,36 @@ func TestCheckAndUpgradeCLIOfficialUpdateCommand(t *testing.T) {
 		t.Fatalf("unexpected CLIUpgradeResult: %#v (updateCalled=%v)", res, updateCalled)
 	}
 }
+
+func TestUpgradeCLIVerifiesAgyVersion(t *testing.T) {
+	for _, version := range []string{"1.5.18", "1.5.17", "", "invalid"} {
+		t.Run(version, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "agy")
+			if err := os.WriteFile(bin, []byte("fake"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			updated := false
+			c := &Client{Bin: bin}
+			c.RunUpdateCmd = func(_ context.Context, _ time.Duration, _ string, args ...string) (string, error) {
+				switch strings.Join(args, " ") {
+				case "--version":
+					if !updated {
+						return "agy 1.5.18", nil
+					}
+					if version == "" {
+						return "", errors.New("read failed")
+					}
+					return version, nil
+				case "update":
+					updated = true
+					return "", nil
+				}
+				return "", errors.New("unexpected command")
+			}
+			res, err := c.UpgradeCLI(t.Context())
+			if !updated || (err == nil) != (version == "1.5.18") || res.Changed {
+				t.Fatalf("updated=%v, changed=%v, err=%v", updated, res.Changed, err)
+			}
+		})
+	}
+}
