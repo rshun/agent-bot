@@ -567,11 +567,18 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 	var persistedSid atomic.Value
 	persistedSid.Store(sessionID)
 
+	bgPrompt := task.Prompt
+	if proj, hasProj := s.activeProject(setupCtx, task.Platform, deliverChatID); hasProj {
+		bgPrompt = withProjectGuidance(bgPrompt, proj, true)
+	}
+	if preset, hasPreset := s.activePreset(setupCtx, task.Platform, deliverChatID); hasPreset {
+		bgPrompt = withPresetGuidance(bgPrompt, preset, true)
+	}
 	opts := engine.ReplyOptions{
 		SessionID:  sessionID,
 		NewSession: isNew,
 		Model:      model,
-		Prompt:     task.Prompt,
+		Prompt:     bgPrompt,
 		WebSearch:  s.WebSearch,
 		ImageGen:   s.canGenerateImages(deliverOut),
 		Images:     images,
@@ -594,6 +601,9 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 			opts.WriteDirs = rw
 		}
 	}
+	s.applyTurnProjectAccess(setupCtx, task.Platform, deliverChatID, extraReadDirs, &opts)
+	primaryBgModel := opts.Model
+	bgCandidates := s.planModelCandidates(setupCtx, primaryBgModel)
 	setupCancel()
 
 	var lastStoreAct time.Time
@@ -633,19 +643,54 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 		Text:        task.Prompt,
 		TextMessage: true,
 	}
+	if len(bgCandidates) > 0 {
+		opts.Model = bgCandidates[0]
+	}
+	triedBgModels := map[string]bool{strings.ToLower(opts.Model): true}
+	var bgFallbackUsed string
+	if !strings.EqualFold(opts.Model, primaryBgModel) {
+		bgFallbackUsed = opts.Model
+	}
+
 	res, err := s.reply(ctx, bgIn, deliverOut, opts)
 	if err != nil && opts.Sandbox != "" && sandboxUnavailable(err) {
 		opts.Sandbox = ""
 		profile = ""
 		res, err = s.reply(ctx, bgIn, deliverOut, opts)
 	}
-	if err != nil && isModelUnavailableError(err) {
+	if err != nil && isModelUnavailableError(err) && strings.EqualFold(opts.Model, primaryBgModel) {
 		opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
 		nextModel, ok := s.tryHealChatModel(opCtx, task.Platform, deliverChatID, opts.Model)
 		opCancel()
 		if ok {
+			primaryBgModel = nextModel
 			opts.Model = nextModel
+			bgFallbackUsed = ""
+			triedBgModels[strings.ToLower(nextModel)] = true
 			res, err = s.reply(ctx, bgIn, deliverOut, opts)
+		}
+	}
+	for err != nil && isRateLimitOrQuotaError(err) {
+		s.markModelCooldown(opts.Model)
+		nextCand := ""
+		for _, c := range bgCandidates {
+			if !triedBgModels[strings.ToLower(c)] {
+				nextCand = c
+				break
+			}
+		}
+		if nextCand == "" {
+			break
+		}
+		triedBgModels[strings.ToLower(nextCand)] = true
+		opts.Model = nextCand
+		bgFallbackUsed = nextCand
+		res, err = s.reply(ctx, bgIn, deliverOut, opts)
+	}
+	if err == nil {
+		s.clearModelCooldown(opts.Model)
+		if bgFallbackUsed != "" && !strings.EqualFold(bgFallbackUsed, primaryBgModel) {
+			res.text = strings.TrimSpace(res.text) + "\n\n" + formatModelFallbackNotice(primaryBgModel, bgFallbackUsed)
 		}
 	}
 	if err != nil && !isNew && sessionMissing(err) {
@@ -654,6 +699,7 @@ func (s *Service) executeBgTask(ctx context.Context, run *activeBgRun, task stor
 			opts.NewSession = true
 			opCtx, opCancel := newBgOpContext(ctx, bgOpTimeout)
 			profile = s.newSessionOptionsForChat(opCtx, task.Platform, deliverChatID, &opts)
+			s.applyTurnProjectAccess(opCtx, task.Platform, deliverChatID, extraReadDirs, &opts)
 			opCancel()
 			res, err = s.reply(ctx, bgIn, deliverOut, opts)
 		}

@@ -34,6 +34,7 @@ const (
 	modePush
 	modeMCPBridge
 	modeAGYHook
+	modeRiskShim
 )
 
 type cliInvocation struct {
@@ -43,6 +44,7 @@ type cliInvocation struct {
 	EnvFile   string
 	PushArgs  []string
 	BridgeURL string
+	ShimArgs  []string
 }
 
 const cliUsage = `用法：
@@ -89,7 +91,12 @@ func parseCLI(args []string) (cliInvocation, error) {
 			return cliInvocation{}, errors.New("run-task 需要指定任务编号，例如：agent-bot run-task 1")
 		case "agy-hook":
 			return cliInvocation{Mode: modeAGYHook}, nil
+		case "risk-shim":
+			return cliInvocation{Mode: modeRiskShim}, nil
 		}
+	}
+	if args[0] == "risk-shim" {
+		return cliInvocation{Mode: modeRiskShim, ShimArgs: args[1:]}, nil
 	}
 	if args[0] == "mcp-bridge" {
 		return parseMCPBridgeArgs(args[1:])

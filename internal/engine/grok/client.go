@@ -187,6 +187,9 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	wd := engine.NewActivityWatchdog(ctx, timeout, c.IdleTimeout)
 	defer wd.Stop()
+	if opts.OnIdleSuspender != nil {
+		opts.OnIdleSuspender(wd.SuspendIdle)
+	}
 	runCtx := wd.Context()
 
 	args, cleanup, err := c.buildArgs(opts)
@@ -200,7 +203,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	if opts.ImageGen && opts.JSONSchema == "" {
 		env = append(env, "GROK_IMAGE_GEN=1", "GROK_IMAGE_EDIT=1")
 	}
-	cmd.Env = engine.AppendNonInteractiveEnv(append(env, opts.Env...))
+	cmd.Env = engine.AppendNonInteractiveEnv(engine.MergeEnv(env, opts.Env))
 	cmd.Dir = c.Workspace
 	if opts.JSONSchema == "" {
 		return replyStreamWatched(ctx, wd, cmd, opts)

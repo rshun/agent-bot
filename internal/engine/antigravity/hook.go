@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,15 +9,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/rshun/agent-bot/internal/actions"
+	"github.com/rshun/agent-bot/internal/risk"
 )
 
 // PolicyEnv passes the serialized TurnPolicy JSON to the `agent-bot agy-hook` subprocess.
 const PolicyEnv = "AGENTBOT_AGY_POLICY"
 
 const (
-	managedHookName   = "agentbot-managed-policy"
-	managedRulesHead  = "<!-- managed by agent-bot; do not edit -->"
-	maxHookInputBytes = 1 << 20
+	managedHookName    = "agentbot-managed-policy"
+	managedRulesHead   = "<!-- managed by agent-bot; do not edit -->"
+	maxHookInputBytes  = 1 << 20
+	hookTimeoutSeconds = 180
 )
 
 // ErrUnmanagedConfig indicates an existing workspace hook or rule file is user-managed.
@@ -59,7 +64,7 @@ func EnsureWorkspaceHooks(workspaceDir, botBin string) error {
 						{
 							"type":    "command",
 							"command": hookCommand(botBin),
-							"timeout": 10,
+							"timeout": hookTimeoutSeconds,
 						},
 					},
 				},
@@ -144,6 +149,13 @@ type hookOutput struct {
 // RunPreToolHook evaluates one Antigravity CLI PreToolUse JSON payload from stdin
 // against rawPolicy (from AGENTBOT_AGY_POLICY) and writes the decision JSON to stdout.
 func RunPreToolHook(stdin io.Reader, stdout io.Writer, rawPolicy string) error {
+	return RunPreToolHookWithApproval(context.Background(), stdin, stdout, rawPolicy, "", "")
+}
+
+// RunPreToolHookWithApproval evaluates a PreToolUse payload and, when approvalURL and
+// turnToken are provided, pauses high-risk shell commands or non-denied out-of-scope
+// file writes for interactive in-chat user confirmation.
+func RunPreToolHookWithApproval(ctx context.Context, stdin io.Reader, stdout io.Writer, rawPolicy, approvalURL, turnToken string) error {
 	rawIn, err := io.ReadAll(io.LimitReader(stdin, maxHookInputBytes))
 	if err != nil {
 		return err
@@ -160,7 +172,7 @@ func RunPreToolHook(stdin io.Reader, stdout io.Writer, rawPolicy string) error {
 		return writeHookDecision(stdout, out)
 	}
 
-	out := evaluatePreTool(policy, in.ToolCall.Name, in.ToolCall.Args)
+	out := evaluatePreTool(ctx, policy, in.ToolCall.Name, in.ToolCall.Args, strings.TrimSpace(approvalURL), strings.TrimSpace(turnToken))
 	return writeHookDecision(stdout, out)
 }
 
@@ -173,7 +185,7 @@ func writeHookDecision(w io.Writer, out hookOutput) error {
 	return err
 }
 
-func evaluatePreTool(policy TurnPolicy, toolName string, rawArgs json.RawMessage) hookOutput {
+func evaluatePreTool(ctx context.Context, policy TurnPolicy, toolName string, rawArgs json.RawMessage, approvalURL, turnToken string) hookOutput {
 	if policy.JSONSchemaOnly {
 		return hookOutput{
 			Decision: "deny",
@@ -188,6 +200,27 @@ func evaluatePreTool(policy TurnPolicy, toolName string, rawArgs json.RawMessage
 			return hookOutput{
 				Decision: "deny",
 				Reason:   "Shell command execution is disabled. Ask the user to enable it via /shell on (or say \"开启命令执行\" in chat).",
+			}
+		}
+		if name == "run_command" || name == "run_terminal_cmd" || name == "run_terminal_command" {
+			cmdStr := extractArgPath(rawArgs, "CommandLine", "command_line", "command", "cmd")
+			if match, risky := risk.ClassifyShellCommand(cmdStr); risky {
+				if approvalURL != "" && turnToken != "" {
+					dec, err := actions.RequestApproval(ctx, approvalURL, turnToken, actions.ApprovalRequest{
+						Kind:    "shell",
+						Rule:    match.Rule,
+						Summary: match.Summary,
+						Command: cmdStr,
+					})
+					if err == nil && dec.Allowed {
+						return hookOutput{Decision: "auto_approve"}
+					}
+					reason := "User rejected or did not approve the high-risk command in chat."
+					if err == nil && strings.TrimSpace(dec.Reason) != "" {
+						reason = "User rejected high-risk command in chat: " + strings.TrimSpace(dec.Reason)
+					}
+					return hookOutput{Decision: "deny", Reason: reason}
+				}
 			}
 		}
 		return hookOutput{Decision: "auto_approve"}
@@ -221,6 +254,23 @@ func evaluatePreTool(policy TurnPolicy, toolName string, rawArgs json.RawMessage
 		}
 		if isWithinAnyDir(target, allowedDirs) {
 			return hookOutput{Decision: "auto_approve"}
+		}
+		if approvalURL != "" && turnToken != "" {
+			cleanTarget := resolvePathClean(target)
+			dec, err := actions.RequestApproval(ctx, approvalURL, turnToken, actions.ApprovalRequest{
+				Kind:    "file_write",
+				Rule:    "out_of_scope_write",
+				Summary: "写入未授权目录文件",
+				Target:  cleanTarget,
+			})
+			if err == nil && dec.Allowed {
+				return hookOutput{Decision: "auto_approve"}
+			}
+			reason := "User rejected out-of-scope file write in chat."
+			if err == nil && strings.TrimSpace(dec.Reason) != "" {
+				reason = "User rejected file write in chat: " + strings.TrimSpace(dec.Reason)
+			}
+			return hookOutput{Decision: "deny", Reason: reason}
 		}
 		return hookOutput{
 			Decision: "deny",

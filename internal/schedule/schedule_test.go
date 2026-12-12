@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -170,6 +171,70 @@ func TestDecode(t *testing.T) {
 	if err != nil || got.TargetPlatform != "telegram" {
 		t.Fatalf("target_platform decode: %#v %v", got, err)
 	}
+
+	// "none" and "" for kind and target_platform must both normalize to "".
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantKind string
+		wantPlat string
+	}{
+		{
+			name:     "kind and target_platform none",
+			raw:      `{"action":"update","task_id":1,"kind":"none","target_platform":"none","prompt":"新指令","summary":""}`,
+			wantKind: "",
+			wantPlat: "",
+		},
+		{
+			name:     "kind and target_platform empty string legacy",
+			raw:      `{"action":"update","task_id":1,"kind":"","target_platform":"","prompt":"新指令","summary":""}`,
+			wantKind: "",
+			wantPlat: "",
+		},
+		{
+			name:     "kind none with cron promotes to cron",
+			raw:      `{"action":"create","kind":"none","cron":"0 9 * * 1-5","target_platform":"none","prompt":"p","summary":"s"}`,
+			wantKind: "cron",
+			wantPlat: "",
+		},
+		{name: "slack", raw: `{"kind":"daily","time":"09:00","target_platform":"Slack","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "slack"},
+		{name: "feishu", raw: `{"kind":"daily","time":"09:00","target_platform":"feishu","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "feishu"},
+		{name: "lark", raw: `{"kind":"daily","time":"09:00","target_platform":"Lark","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "feishu"},
+		{name: "fs", raw: `{"kind":"daily","time":"09:00","target_platform":"fs","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "feishu"},
+		{name: "feishu cn", raw: `{"kind":"daily","time":"09:00","target_platform":"飞书","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "feishu"},
+		{name: "dingtalk", raw: `{"kind":"daily","time":"09:00","target_platform":"dingtalk","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "dingtalk"},
+		{name: "ding", raw: `{"kind":"daily","time":"09:00","target_platform":"ding","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "dingtalk"},
+		{name: "dt", raw: `{"kind":"daily","time":"09:00","target_platform":"dt","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "dingtalk"},
+		{name: "dingtalk cn", raw: `{"kind":"daily","time":"09:00","target_platform":"钉钉","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "dingtalk"},
+		{name: "discord dc", raw: `{"kind":"daily","time":"09:00","target_platform":"dc","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "discord"},
+		{name: "multi-platform cn", raw: `{"kind":"daily","time":"09:00","target_platform":"多平台","prompt":"p","summary":"s"}`, wantKind: "daily", wantPlat: "all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := Decode(json.RawMessage(tc.raw), "")
+			if err != nil {
+				t.Fatalf("Decode(%s) error: %v", tc.raw, err)
+			}
+			if parsed.Kind != tc.wantKind || parsed.TargetPlatform != tc.wantPlat {
+				t.Fatalf("Decode(%s) got kind=%q plat=%q, want kind=%q plat=%q", tc.raw, parsed.Kind, parsed.TargetPlatform, tc.wantKind, tc.wantPlat)
+			}
+		})
+	}
+
+	for _, dc := range []struct {
+		raw      string
+		wantDest string
+	}{
+		{`{"kind":"daily","time":"09:00","target_destination":"#技术","prompt":"p","summary":"s"}`, "技术"},
+		{`{"kind":"daily","time":"09:00","target_destination":"Amazon","prompt":"p","summary":"s"}`, "Amazon"},
+		{`{"kind":"none","target_destination":"当前话题"}`, "here"},
+		{`{"kind":"none","target_destination":"私聊"}`, "dm"},
+		{`{"kind":"none","target_destination":"none"}`, ""},
+	} {
+		parsed, err := Decode(json.RawMessage(dc.raw), "")
+		if err != nil || parsed.TargetDestination != dc.wantDest {
+			t.Fatalf("Decode(%s) target_destination=%q err=%v, want %q", dc.raw, parsed.TargetDestination, err, dc.wantDest)
+		}
+	}
 }
 
 func TestPromptContainsNowAndZone(t *testing.T) {
@@ -220,6 +285,66 @@ func TestSchemaStrictCompliance(t *testing.T) {
 	if len(root.Required) != len(root.Properties) {
 		t.Errorf("required count (%d) != properties count (%d)", len(root.Required), len(root.Properties))
 	}
+
+	// Gemini GenerateContentRequest rejects empty enum arrays and "" enum items with HTTP 400.
+	var generic any
+	if err := json.Unmarshal([]byte(Schema), &generic); err != nil {
+		t.Fatalf("unmarshal generic Schema: %v", err)
+	}
+	assertNoEmptySchemaEnums(t, "$", generic)
+
+	var kindProp, platProp struct {
+		Enum []string `json:"enum"`
+	}
+	if err := json.Unmarshal(root.Properties["kind"], &kindProp); err != nil {
+		t.Fatalf("unmarshal kind property: %v", err)
+	}
+	for _, want := range []string{"none", "once", "daily", "weekly", "monthly", "interval", "dates", "cron"} {
+		if !containsStr(kindProp.Enum, want) {
+			t.Errorf("kind.enum missing %q in %v", want, kindProp.Enum)
+		}
+	}
+	if err := json.Unmarshal(root.Properties["target_platform"], &platProp); err != nil {
+		t.Fatalf("unmarshal target_platform property: %v", err)
+	}
+	for _, want := range []string{"none", "all", "telegram", "discord", "slack", "feishu", "dingtalk"} {
+		if !containsStr(platProp.Enum, want) {
+			t.Errorf("target_platform.enum missing %q in %v", want, platProp.Enum)
+		}
+	}
+}
+
+func assertNoEmptySchemaEnums(t *testing.T, path string, node any) {
+	t.Helper()
+	switch v := node.(type) {
+	case map[string]any:
+		if rawEnum, ok := v["enum"].([]any); ok {
+			if len(rawEnum) == 0 {
+				t.Errorf("%s.enum must not be empty", path)
+			}
+			for i, item := range rawEnum {
+				if s, isStr := item.(string); isStr && s == "" {
+					t.Errorf("%s.enum[%d] must not be an empty string", path, i)
+				}
+			}
+		}
+		for k, child := range v {
+			assertNoEmptySchemaEnums(t, path+"."+k, child)
+		}
+	case []any:
+		for i, child := range v {
+			assertNoEmptySchemaEnums(t, path+"["+strconv.Itoa(i)+"]", child)
+		}
+	}
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }
 
 func TestMultiTimesDailyAndCrontab(t *testing.T) {

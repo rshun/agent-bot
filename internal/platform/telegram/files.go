@@ -27,12 +27,26 @@ func (b *Bot) FileLimit() int64 { return fileLimit }
 // SendFile uploads one file. Pictures go as photos and everything else as documents; a photo
 // Telegram refuses is sent again as a document, which accepts any bytes.
 func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	return b.sendFileInThread(ctx, chatID, "", replyTo, f)
+}
+
+func (b *Bot) sendFileInThread(ctx context.Context, chatID, threadID, replyTo string, f platform.OutFile) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	id, err := strconv.ParseInt(chatID, 10, 64)
+	baseChatID, scopedThread := platform.SplitScopedChatID(chatID)
+	if strings.TrimSpace(threadID) == "" {
+		threadID = scopedThread
+	}
+	id, err := strconv.ParseInt(baseChatID, 10, 64)
 	if err != nil {
 		return fmt.Errorf("chat id: %w", err)
+	}
+	var tid int
+	if strings.TrimSpace(threadID) != "" {
+		if parsedTID, tErr := strconv.Atoi(strings.TrimSpace(threadID)); tErr == nil && parsedTID > 0 {
+			tid = parsedTID
+		}
 	}
 	var reply int
 	if replyTo != "" {
@@ -45,9 +59,7 @@ func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.O
 		return err
 	}
 	if isPhoto(f.Name) && size <= photoLimit {
-		cfg := tgbotapi.NewPhoto(id, tgbotapi.FileReader{Name: f.Name, Reader: body})
-		cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply = f.Caption, reply, true
-		_, err := b.api.Send(cfg)
+		err := b.uploadMedia("sendPhoto", "photo", id, tid, reply, f.Caption, "", f.Name, body)
 		body.Close()
 		if err == nil {
 			return nil
@@ -56,16 +68,14 @@ func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.O
 			return ctx.Err()
 		}
 		// The error is not logged here: it can embed the request URL, which holds the bot token.
-		slog.Warn("sendPhoto failed, sending as document", "chat", chatID)
+		slog.Warn("sendPhoto failed, sending as document", "chat", baseChatID)
 		// The upload consumed the first reader, so open the file again.
 		if body, _, err = f.Open(); err != nil {
 			return err
 		}
 	} else if isAudio(f.Name) {
-		cfg := tgbotapi.NewAudio(id, tgbotapi.FileReader{Name: f.Name, Reader: body})
-		cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply = f.Caption, reply, true
-		cfg.Title = strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
-		_, err := b.api.Send(cfg)
+		title := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
+		err := b.uploadMedia("sendAudio", "audio", id, tid, reply, f.Caption, title, f.Name, body)
 		body.Close()
 		if err == nil {
 			return nil
@@ -73,19 +83,55 @@ func (b *Bot) SendFile(ctx context.Context, chatID, replyTo string, f platform.O
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		slog.Warn("sendAudio failed, sending as document", "chat", chatID)
+		slog.Warn("sendAudio failed, sending as document", "chat", baseChatID)
 		if body, _, err = f.Open(); err != nil {
 			return err
 		}
 	}
-	return b.sendDocument(id, reply, f, body)
+	defer body.Close()
+	return b.uploadMedia("sendDocument", "document", id, tid, reply, f.Caption, "", f.Name, body)
 }
 
-func (b *Bot) sendDocument(chatID int64, reply int, f platform.OutFile, body io.ReadCloser) error {
-	defer body.Close()
-	cfg := tgbotapi.NewDocument(chatID, tgbotapi.FileReader{Name: f.Name, Reader: body})
-	cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply = f.Caption, reply, true
-	_, err := b.api.Send(cfg)
+func (b *Bot) uploadMedia(endpoint, field string, chatID int64, threadID, reply int, caption, title, fileName string, body io.Reader) error {
+	if threadID <= 0 {
+		switch endpoint {
+		case "sendPhoto":
+			cfg := tgbotapi.NewPhoto(chatID, tgbotapi.FileReader{Name: fileName, Reader: body})
+			cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply = caption, reply, true
+			_, err := b.api.Send(cfg)
+			return err
+		case "sendAudio":
+			cfg := tgbotapi.NewAudio(chatID, tgbotapi.FileReader{Name: fileName, Reader: body})
+			cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply, cfg.Title = caption, reply, true, title
+			_, err := b.api.Send(cfg)
+			return err
+		default:
+			cfg := tgbotapi.NewDocument(chatID, tgbotapi.FileReader{Name: fileName, Reader: body})
+			cfg.Caption, cfg.ReplyToMessageID, cfg.AllowSendingWithoutReply = caption, reply, true
+			_, err := b.api.Send(cfg)
+			return err
+		}
+	}
+	params := tgbotapi.Params{
+		"chat_id":           strconv.FormatInt(chatID, 10),
+		"message_thread_id": strconv.Itoa(threadID),
+	}
+	if caption != "" {
+		params["caption"] = caption
+	}
+	if title != "" {
+		params["title"] = title
+	}
+	if reply > 0 {
+		params["reply_to_message_id"] = strconv.Itoa(reply)
+		params["allow_sending_without_reply"] = "true"
+	}
+	_, err := b.api.UploadFiles(endpoint, params, []tgbotapi.RequestFile{
+		{
+			Name: field,
+			Data: tgbotapi.FileReader{Name: fileName, Reader: body},
+		},
+	})
 	return err
 }
 

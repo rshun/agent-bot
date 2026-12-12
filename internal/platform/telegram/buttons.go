@@ -55,17 +55,21 @@ func buildInlineMarkup(rows [][]platform.Button) string {
 }
 
 func (b *Bot) SendWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
-	return b.sendWithButtons(ctx, chatID, text, 0, rows)
+	return b.sendWithButtonsInThread(ctx, chatID, "", text, 0, rows)
 }
 
 func (r *messageReply) SendWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
-	return r.Bot.sendWithButtons(ctx, chatID, text, r.messageID, rows)
+	return r.Bot.sendWithButtonsInThread(ctx, chatID, r.threadID, text, r.messageID, rows)
 }
 
 func (b *Bot) sendWithButtons(ctx context.Context, chatID, text string, messageID int, rows [][]platform.Button) error {
+	return b.sendWithButtonsInThread(ctx, chatID, "", text, messageID, rows)
+}
+
+func (b *Bot) sendWithButtonsInThread(ctx context.Context, chatID, threadID, text string, messageID int, rows [][]platform.Button) error {
 	markup := buildInlineMarkup(rows)
 	if markup == "" {
-		return b.send(ctx, chatID, text, messageID)
+		return b.sendInThread(ctx, chatID, threadID, text, messageID)
 	}
 	chunks := platform.Split(text, chunkLimit)
 	for i, chunk := range chunks {
@@ -76,7 +80,7 @@ func (b *Bot) sendWithButtons(ctx context.Context, chatID, text string, messageI
 		if i == len(chunks)-1 {
 			rowMarkup = markup
 		}
-		if _, err := b.sendOneMarkup(chatID, chunk, messageID, rowMarkup); err != nil {
+		if _, err := b.sendOneMarkupInThread(chatID, threadID, chunk, messageID, rowMarkup); err != nil {
 			return err
 		}
 	}
@@ -101,9 +105,15 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 		return
 	}
 	isGroup := cb.Message.Chat.Type == "group" || cb.Message.Chat.Type == "supergroup"
+	var threadID, topicName string
+	if isGroup {
+		threadID, topicName = b.topics.lookup(cb.Message.Chat.ID, cb.Message.MessageID)
+	}
 	in := platform.Inbound{
 		Platform:          platform.Telegram,
 		ChatID:            strconv.FormatInt(cb.Message.Chat.ID, 10),
+		ThreadID:          threadID,
+		TopicName:         topicName,
 		MessageID:         strconv.Itoa(cb.Message.MessageID),
 		UserID:            strconv.FormatInt(cb.From.ID, 10),
 		SenderName:        senderDisplayName(cb.From),
@@ -112,5 +122,5 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 		Text:              data,
 		TextMessage:       true,
 	}
-	handler(ctx, in, &messageReply{Bot: b, messageID: cb.Message.MessageID})
+	handler(ctx, in, &messageReply{Bot: b, messageID: cb.Message.MessageID, threadID: threadID})
 }

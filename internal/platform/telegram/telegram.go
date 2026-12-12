@@ -16,20 +16,23 @@ const chunkLimit = 4000
 
 // Bot receives private Telegram text messages and sends replies.
 type Bot struct {
-	api *tgbotapi.BotAPI
+	api    *tgbotapi.BotAPI
+	topics *topicTracker
 }
 
 func New(token string) (*Bot, error) {
+	topics := newTopicTracker()
 	client := &safeHTTPClient{
-		base:  &http.Client{},
-		token: token,
+		base:   &http.Client{},
+		token:  token,
+		topics: topics,
 	}
 	api, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
 	if err != nil {
 		return nil, sanitizeErr(err, token)
 	}
 	api.Debug = false
-	return &Bot{api: api}, nil
+	return &Bot{api: api, topics: topics}, nil
 }
 
 func (b *Bot) Username() string {
@@ -79,31 +82,40 @@ func (b *Bot) Run(ctx context.Context, handler func(context.Context, platform.In
 			// when that part is not a picture.
 			in.Text = strings.TrimSpace(msg.Caption)
 		}
-		group.add(in, msg.MediaGroupID, &messageReply{Bot: b, messageID: msg.MessageID})
+		group.add(in, msg.MediaGroupID, &messageReply{Bot: b, messageID: msg.MessageID, threadID: in.ThreadID})
 	}
 	return ctx.Err()
 }
 
 func (b *Bot) Send(ctx context.Context, chatID, text string) error {
-	return b.send(ctx, chatID, text, 0)
+	return b.sendInThread(ctx, chatID, "", text, 0)
 }
 
 // messageReply keeps the triggering message with its queued reply.
 type messageReply struct {
 	*Bot
 	messageID int
+	threadID  string
 }
 
 func (r *messageReply) Send(ctx context.Context, chatID, text string) error {
-	return r.Bot.send(ctx, chatID, text, r.messageID)
+	return r.Bot.sendInThread(ctx, chatID, r.threadID, text, r.messageID)
+}
+
+func (r *messageReply) SendFile(ctx context.Context, chatID, replyTo string, f platform.OutFile) error {
+	return r.Bot.sendFileInThread(ctx, chatID, r.threadID, replyTo, f)
 }
 
 func (b *Bot) send(ctx context.Context, chatID, text string, messageID int) error {
+	return b.sendInThread(ctx, chatID, "", text, messageID)
+}
+
+func (b *Bot) sendInThread(ctx context.Context, chatID, threadID, text string, messageID int) error {
 	for _, chunk := range platform.Split(text, chunkLimit) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := b.sendOne(chatID, chunk, messageID); err != nil {
+		if _, err := b.sendOneMarkupInThread(chatID, threadID, chunk, messageID, ""); err != nil {
 			return err
 		}
 	}
@@ -118,8 +130,9 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 	if in.MessageID == "" {
 		return nil
 	}
+	baseChatID, _ := platform.SplitScopedChatID(in.ChatID)
 	_, err := b.api.MakeRequest("setMessageReaction", tgbotapi.Params{
-		"chat_id":    in.ChatID,
+		"chat_id":    baseChatID,
 		"message_id": in.MessageID,
 		"reaction":   `[{"type":"emoji","emoji":"👀"}]`,
 		"is_big":     "false",
@@ -128,6 +141,29 @@ func (b *Bot) MarkReceived(ctx context.Context, in platform.Inbound) error {
 }
 
 func (b *Bot) registerCommands() error {
+	// Best-effort clear any legacy scoped or language-specific command menus (e.g. from @BotFather
+	// or a prior bot framework) that would otherwise shadow the default command list in Telegram UI.
+	for _, scopeJSON := range []string{
+		"",
+		`{"type":"all_private_chats"}`,
+		`{"type":"all_group_chats"}`,
+		`{"type":"all_chat_administrators"}`,
+	} {
+		for _, lang := range []string{"", "zh", "en"} {
+			if scopeJSON == "" && lang == "" {
+				continue
+			}
+			params := tgbotapi.Params{}
+			if scopeJSON != "" {
+				params["scope"] = scopeJSON
+			}
+			if lang != "" {
+				params["language_code"] = lang
+			}
+			_, _ = b.api.MakeRequest("deleteMyCommands", params)
+		}
+	}
+
 	cfg := tgbotapi.NewSetMyCommands(
 		tgbotapi.BotCommand{Command: "status", Description: "查看运行状态与 MCP 概览"},
 		tgbotapi.BotCommand{Command: "bg", Description: "后台异步运行长耗时任务（跑完自动推送）"},
@@ -142,11 +178,17 @@ func (b *Bot) registerCommands() error {
 		tgbotapi.BotCommand{Command: "group", Description: "管理多 Agent 群聊与接力轮数"},
 		tgbotapi.BotCommand{Command: "discuss", Description: "发起多 Agent 圆桌讨论"},
 		tgbotapi.BotCommand{Command: "task", Description: "查看或管理定时任务"},
-		tgbotapi.BotCommand{Command: "model", Description: "查看或切换模型"},
+		tgbotapi.BotCommand{Command: "dest", Description: "登记或查看群/话题推送目的地"},
+		tgbotapi.BotCommand{Command: "model", Description: "查看或切换模型（支持 all 与 fallback）"},
+		tgbotapi.BotCommand{Command: "project", Description: "登记或一键切换项目工作区"},
+		tgbotapi.BotCommand{Command: "preset", Description: "切换角色预设（评审/架构/极简/精译/自定义）"},
 		tgbotapi.BotCommand{Command: "usage", Description: "查看订阅额度与最近一轮 Token 消耗"},
 		tgbotapi.BotCommand{Command: "quota", Description: "查看账号窗口剩余额度"},
 		tgbotapi.BotCommand{Command: "dir", Description: "查看或管理可写目录"},
 		tgbotapi.BotCommand{Command: "shell", Description: "查看或开关命令执行权限"},
+		tgbotapi.BotCommand{Command: "export", Description: "导出当前或历史会话为 Markdown"},
+		tgbotapi.BotCommand{Command: "import", Description: "导入同引擎导出的会话 Markdown"},
+		tgbotapi.BotCommand{Command: "audit", Description: "查看或导出写文件与命令执行审计记录"},
 		tgbotapi.BotCommand{Command: "upgrade", Description: "检查或升级 agent-bot 与底层 CLI"},
 		tgbotapi.BotCommand{Command: "reset", Description: "清空当前会话上下文（保留长期记忆）"},
 		tgbotapi.BotCommand{Command: "help", Description: "查看使用说明"},

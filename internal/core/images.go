@@ -27,9 +27,16 @@ const (
 )
 
 // parseInboundCommand is parseCommand for a message. A message with images or files is never a
-// command, even when its caption starts with a slash.
+// command, except `/import` which accepts a session export `.md` attachment.
 func parseInboundCommand(in platform.Inbound) (cmd, arg string, ok bool) {
-	if len(in.Images) > 0 || len(in.Files) > 0 || len(in.Voices) > 0 {
+	if len(in.Images) > 0 || len(in.Voices) > 0 {
+		return "", "", false
+	}
+	if len(in.Files) > 0 {
+		c, a, isCmd := parseCommand(in.Text)
+		if isCmd && c == "/import" {
+			return c, a, true
+		}
 		return "", "", false
 	}
 	return parseCommand(in.Text)

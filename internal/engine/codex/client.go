@@ -106,13 +106,16 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 	wd := engine.NewActivityWatchdog(ctx, timeout, c.IdleTimeout)
 	defer wd.Stop()
+	if opts.OnIdleSuspender != nil {
+		opts.OnIdleSuspender(wd.SuspendIdle)
+	}
 	runCtx := wd.Context()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), args...)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}
-	cmd.Env = engine.AppendNonInteractiveEnv(append(envWithoutUpdate(), opts.Env...))
+	cmd.Env = engine.AppendNonInteractiveEnv(engine.MergeEnv(envWithoutUpdate(), opts.Env))
 	cmd.Stdin = strings.NewReader(opts.Prompt)
 
 	stdout, err := cmd.StdoutPipe()

@@ -121,3 +121,79 @@ func TestMessageReplyKeepsOriginalAcrossChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestForumTopicTrackingAndScopedDelivery(t *testing.T) {
+	topics := newTopicTracker()
+	updatesJSON := `{
+		"ok": true,
+		"result": [
+			{
+				"update_id": 1,
+				"message": {
+					"message_id": 101,
+					"message_thread_id": 42,
+					"is_topic_message": true,
+					"chat": {"id": -100777, "type": "supergroup", "is_forum": true},
+					"reply_to_message": {
+						"message_id": 42,
+						"forum_topic_created": {"name": "技术"}
+					}
+				}
+			},
+			{
+				"update_id": 2,
+				"message": {
+					"message_id": 102,
+					"message_thread_id": 88,
+					"is_topic_message": true,
+					"chat": {"id": -100777, "type": "supergroup", "is_forum": true},
+					"forum_topic_created": {"name": "Amazon"}
+				}
+			},
+			{
+				"update_id": 3,
+				"message": {
+					"message_id": 103,
+					"message_thread_id": 50,
+					"is_topic_message": false,
+					"chat": {"id": -100888, "type": "supergroup", "is_forum": false}
+				}
+			}
+		]
+	}`
+	topics.ingestUpdatesJSON([]byte(updatesJSON))
+
+	tid1, name1 := topics.lookup(-100777, 101)
+	if tid1 != "42" || name1 != "技术" {
+		t.Fatalf("topic 1 got thread=%q name=%q, want 42/技术", tid1, name1)
+	}
+	tid2, name2 := topics.lookup(-100777, 102)
+	if tid2 != "88" || name2 != "Amazon" {
+		t.Fatalf("topic 2 got thread=%q name=%q, want 88/Amazon", tid2, name2)
+	}
+	if tid3, name3 := topics.lookup(-100888, 103); tid3 != "" || name3 != "" {
+		t.Fatalf("non-forum reply chain must not split into topic, got %q/%q", tid3, name3)
+	}
+
+	var sentChatID, sentThreadID string
+	api := &tgbotapi.BotAPI{Token: "your_token_here", Client: receiptHTTPClient{
+		do: func(req *http.Request) (*http.Response, error) {
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			sentChatID = req.Form.Get("chat_id")
+			sentThreadID = req.Form.Get("message_thread_id")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":301}}`))}, nil
+		},
+	}}
+	api.SetAPIEndpoint("https://example.invalid/bot%s/%s")
+	b := &Bot{api: api, topics: topics}
+
+	scoped := platform.FormatScopedChatID("-100777", "42")
+	if err := b.Send(context.Background(), scoped, "技术话题推送"); err != nil {
+		t.Fatalf("Send to scoped topic failed: %v", err)
+	}
+	if sentChatID != "-100777" || sentThreadID != "42" {
+		t.Fatalf("expected chat_id=-100777 message_thread_id=42, got chat_id=%q message_thread_id=%q", sentChatID, sentThreadID)
+	}
+}

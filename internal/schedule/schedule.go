@@ -43,12 +43,13 @@ type Spec struct {
 type Parsed struct {
 	Spec
 	// Action is create (default), skip, pause, resume, delete, run, update or none.
-	Action         string `json:"action,omitempty"`
-	TaskID         int64  `json:"task_id,omitempty"`
-	TargetPlatform string `json:"target_platform,omitempty"`
-	Prompt         string `json:"prompt"`
-	Summary        string `json:"summary"`
-	Error          string `json:"error,omitempty"`
+	Action            string `json:"action,omitempty"`
+	TaskID            int64  `json:"task_id,omitempty"`
+	TargetPlatform    string `json:"target_platform,omitempty"`
+	TargetDestination string `json:"target_destination,omitempty"`
+	Prompt            string `json:"prompt"`
+	Summary           string `json:"summary"`
+	Error             string `json:"error,omitempty"`
 }
 
 // ExistingTask describes a task already scheduled in the chat so Codex can
@@ -58,17 +59,18 @@ type ExistingTask struct {
 	Summary        string
 	Prompt         string
 	TargetPlatform string
+	TargetLabel    string
 	NextRun        time.Time
 	Paused         bool
 }
 
 // Schema is passed to codex with --output-schema (OpenAI strict JSON Schema compatible).
 const Schema = `{"type":"object","additionalProperties":false,` +
-	`"required":["action","task_id","kind","at","time","times","weekdays","month_days","every_minutes","date_file","cron","target_platform","prompt","summary","error"],` +
+	`"required":["action","task_id","kind","at","time","times","weekdays","month_days","every_minutes","date_file","cron","target_platform","target_destination","prompt","summary","error"],` +
 	`"properties":{` +
 	`"action":{"type":"string","enum":["create","skip","pause","resume","delete","run","update","none"]},` +
 	`"task_id":{"type":"integer","description":"ID of the existing task when action is skip, pause, resume, delete, run or update; 0 otherwise"},` +
-	`"kind":{"type":"string","enum":["","once","daily","weekly","monthly","interval","dates","cron"]},` +
+	`"kind":{"type":"string","enum":["none","once","daily","weekly","monthly","interval","dates","cron"],"description":"schedule type when creating or updating a schedule; \"none\" when not setting or changing the schedule"},` +
 	`"at":{"type":"string","description":"once: local time YYYY-MM-DD HH:MM; empty string otherwise"},` +
 	`"time":{"type":"string","description":"daily, weekly, monthly or dates: primary local HH:MM; empty string otherwise"},` +
 	`"times":{"type":"array","items":{"type":"string"},"description":"daily, weekly, monthly or dates with multiple times per day: list of local HH:MM strings in chronological order (e.g. [\"06:01\",\"11:02\",\"16:03\"]); empty array if only one time"},` +
@@ -77,7 +79,8 @@ const Schema = `{"type":"object","additionalProperties":false,` +
 	`"every_minutes":{"type":"integer","description":"interval: repeat interval in minutes (>= 1); 0 otherwise"},` +
 	`"date_file":{"type":"string","description":"dates: absolute path to a file of YYYY-MM-DD or YYYYMMDD dates; empty string otherwise"},` +
 	`"cron":{"type":"string","description":"cron: standard 5-field cron expression (min hour dom month dow); empty string otherwise"},` +
-	`"target_platform":{"type":"string","enum":["","all","telegram","discord","slack","feishu","dingtalk"],"description":"target delivery platform: \"telegram\", \"discord\", \"slack\", \"feishu\", or \"dingtalk\" when user asks to push only to one platform, \"all\" when explicitly requesting all platforms, or \"\" when not mentioned"},` +
+	`"target_platform":{"type":"string","enum":["none","all","telegram","discord","slack","feishu","dingtalk"],"description":"target delivery platform: \"telegram\", \"discord\", \"slack\", \"feishu\", or \"dingtalk\" when user asks to push only to one platform, \"all\" when explicitly requesting all platforms, or \"none\" when not mentioned"},` +
+	`"target_destination":{"type":"string","description":"specific topic or group destination name (e.g. \"技术\", \"Amazon\") when user asks to push to a named topic/group, \"here\" when pushing to current topic/group, \"dm\" when restoring private-chat push, or \"\" when not mentioned"},` +
 	`"prompt":{"type":"string","description":"instruction to execute when the task runs; empty string if not applicable"},` +
 	`"summary":{"type":"string","description":"short Chinese summary of the schedule and task; empty string if not applicable"},` +
 	`"error":{"type":"string","description":"short Chinese error message if the schedule is invalid or missing; empty string otherwise"}}}`
@@ -90,10 +93,24 @@ func Prompt(text string, now time.Time, loc *time.Location, tasks ...ExistingTas
 // PromptForPlatform is like Prompt and also includes the user's current chat platform so
 // relative phrases such as "只推当前平台" can be resolved accurately.
 func PromptForPlatform(currentPlatform, text string, now time.Time, loc *time.Location, tasks ...ExistingTask) string {
+	return PromptWithDestinations(currentPlatform, "", nil, text, now, loc, tasks...)
+}
+
+// PromptWithDestinations includes the current platform, current topic label (if any),
+// and registered named topic/group destinations (such as "技术" or "Amazon") so natural-language
+// topic routing requests can be parsed accurately.
+func PromptWithDestinations(currentPlatform, currentTopic string, knownDestinations []string, text string, now time.Time, loc *time.Location, tasks ...ExistingTask) string {
 	local := now.In(loc)
 	var platLine string
 	if p := strings.TrimSpace(currentPlatform); p != "" {
-		platLine = fmt.Sprintf("\nCurrent chat platform: %s.", p)
+		if tp := strings.TrimSpace(currentTopic); tp != "" {
+			platLine = fmt.Sprintf("\nCurrent chat platform: %s (inside topic/group: %s).", p, tp)
+		} else {
+			platLine = fmt.Sprintf("\nCurrent chat platform: %s.", p)
+		}
+	}
+	if len(knownDestinations) > 0 {
+		platLine += "\nRegistered topic/group destinations: " + strings.Join(knownDestinations, ", ") + "."
 	}
 	var taskBlock strings.Builder
 	if len(tasks) > 0 {
@@ -103,15 +120,20 @@ func PromptForPlatform(currentPlatform, text string, now time.Time, loc *time.Lo
 			if t.Paused {
 				status = "paused"
 			}
-			if t.TargetPlatform != "" {
+			switch {
+			case t.TargetLabel != "" && t.TargetPlatform != "":
+				fmt.Fprintf(&taskBlock, "- #%d: %s (prompt: %s; push: %s #%s; %s)\n", t.ID, t.Summary, t.Prompt, t.TargetPlatform, t.TargetLabel, status)
+			case t.TargetLabel != "":
+				fmt.Fprintf(&taskBlock, "- #%d: %s (prompt: %s; push: #%s; %s)\n", t.ID, t.Summary, t.Prompt, t.TargetLabel, status)
+			case t.TargetPlatform != "":
 				fmt.Fprintf(&taskBlock, "- #%d: %s (prompt: %s; push: %s only; %s)\n", t.ID, t.Summary, t.Prompt, t.TargetPlatform, status)
-			} else {
+			default:
 				fmt.Fprintf(&taskBlock, "- #%d: %s (prompt: %s; %s)\n", t.ID, t.Summary, t.Prompt, status)
 			}
 		}
 	}
 	return fmt.Sprintf(`Current local time: %s %s (%s, %s).%s%s
-Turn the scheduling request below into JSON (fill unused string fields with "", unused array fields with [], and unused integer fields with 0).
+Turn the scheduling request below into JSON (set unused "kind" or "target_platform" enum fields to "none", fill other unused string fields with "", unused array fields with [], and unused integer fields with 0).
 - To create a new scheduled task, set "action" to "create":
   - kind "once": set "at" to the local time as YYYY-MM-DD HH:MM.
   - kind "daily": set "time" to HH:MM. If multiple specific times of day are requested (e.g. "每天早上6点1分，11点2分，16点3分"), set "times" to ["06:01","11:02","16:03"] and "time" to the first time "06:01" (do NOT use kind "cron" when different hours have different minutes).
@@ -120,18 +142,19 @@ Turn the scheduling request below into JSON (fill unused string fields with "", 
   - kind "interval": set "every_minutes".
   - kind "dates": when the request says to run according to dates in a file, set "date_file" to the file path and "time" to HH:MM (or "times" if multiple times per day; default "09:00" if no time of day is specified).
   - kind "cron": when the user provides a 5-field cron expression or a recurring schedule where all hours share the same minute pattern (e.g. "每小时整点", "工作日9点到15点每小时"), set "cron" to a standard 5-field cron expression "min hour dom month dow".
-  - "target_platform": leave "" by default (pushes to all configured platforms). Set to "telegram" (TG), "discord" (DC), "slack", "feishu" (飞书/Lark), or "dingtalk" (钉钉) ONLY if the user asks to push to a single platform (e.g. "只推TG", "仅发Discord", "只发飞书", "仅推钉钉", "只发Slack", or "只推当前平台"/"只发这里" resolved from Current chat platform); set to "all" if explicitly requesting all platforms.
+  - "target_platform": set to "none" by default (pushes to all configured platforms). Set to "telegram" (TG), "discord" (DC), "slack", "feishu" (飞书/Lark), or "dingtalk" (钉钉) ONLY if the user asks to push to a single platform (e.g. "只推TG", "仅发Discord", "只发飞书", "仅推钉钉", "只发Slack", or "只推当前平台"/"只发这里" resolved from Current chat platform); set to "all" if explicitly requesting all platforms.
+  - "target_destination": leave "" by default (private DM delivery). Set to the topic/group name (e.g. "技术", "Amazon") when the user asks to push to a specific named topic or group (e.g. "发到技术话题", "推到Amazon话题", "只发到 Telegram 的技术话题"), set to "here" when asking to push to the current topic/group (e.g. "发到当前话题", "发到本群", "发到这里"), or set to "dm" when asking to switch back to private DM delivery (e.g. "改成发私聊").
   - "prompt": what Codex should do each time the task runs, as an instruction in the user's language, without the schedule or platform routing instruction.
   - "summary": one short Chinese line such as "每天 09:00：总结科技新闻" or "每天 06:01/11:02/16:03：发送测试消息".
 - To manage an existing task in natural language:
   - "action" = "run": immediately run/test an existing task once right now without changing its schedule (e.g. "现在试跑一下定时任务", "请试运行一下任务2", "运行一下#2", "马上执行一次任务1", "跑一下抽单词那个任务").
-  - "action" = "update": change an existing task's schedule/time, prompt, and/or target platform (e.g. "把定时任务改到每天 10:00", "把任务2改成每个工作日 09:30", "把任务1改成只推送TG", "把任务1改成只推飞书", "把任务1改成全平台推送"); fill the new schedule fields ("kind", "at"/"time"/"times"/"weekdays"/"month_days"/"every_minutes"/"date_file"/"cron") and set "summary" when changing the schedule, or leave "kind" as "" when ONLY changing "target_platform" or "prompt" ("target_platform" = "telegram" / "discord" / "slack" / "feishu" / "dingtalk" / "all", or "" if unchanged).
+  - "action" = "update": change an existing task's schedule/time, prompt, target platform, and/or target topic destination (e.g. "把定时任务改到每天 10:00", "把任务2改成每个工作日 09:30", "把任务1改成只推送TG", "把任务1改发到技术话题", "把任务2发到Amazon话题", "把任务1改成发私聊", "把任务1改成全平台推送"); fill the new schedule fields ("kind", "at"/"time"/"times"/"weekdays"/"month_days"/"every_minutes"/"date_file"/"cron") and set "summary" when changing the schedule, or set "kind" to "none" when ONLY changing "target_platform", "target_destination", or "prompt" ("target_platform" = "telegram" / "discord" / "slack" / "feishu" / "dingtalk" / "all", or "none" if unchanged; "target_destination" = "<topic name>" / "here" / "dm", or "" if unchanged).
   - "action" = "skip": cancel/skip only the next run (e.g. "取消明天的定时任务", "明天不用执行了", "跳过下次"), keeping future runs.
   - "action" = "pause": pause an active task until resumed (e.g. "暂停定时任务", "先停一下任务2").
   - "action" = "resume": resume a paused task (e.g. "恢复定时任务", "恢复任务2").
   - "action" = "delete": permanently cancel/remove a task (e.g. "删除定时任务", "删掉任务2", "取消#2").
   - Set "task_id" to the matching task's ID from the existing tasks list ("任务2" / "#2" -> task_id 2; if there is only one existing task and no ID is given, use its ID; if multiple tasks exist and the target is ambiguous, set "error" to "请说明要操作哪个定时任务").
-- If the message is an ordinary chat question or conversation rather than creating/running/modifying/deleting a scheduled task, set "action" to "none".
+- If the message is an ordinary chat question or conversation rather than creating/running/modifying/deleting a scheduled task (including meta-questions asking whether a scheduled-task feature is implemented, how to use it, or explaining examples such as "这个功能是否已经实现" / "怎么用"), set "action" to "none" (with "kind" and "target_platform" set to "none").
 - If the user clearly intends to create or update a scheduled task but gives an invalid or missing time, set "error" to "<short reason in Chinese>".
 
 Request: %s`, local.Format(atLayout), local.Weekday(), local.Format("MST"), loc.String(), platLine, taskBlock.String(), text)
@@ -147,9 +170,11 @@ func Decode(structured json.RawMessage, text string) (Parsed, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return Parsed{}, fmt.Errorf("decode schedule: %w", err)
 	}
+	p.Kind = normalizeKind(p.Kind)
 	p.DateFile = strings.TrimSpace(p.DateFile)
 	p.Cron = strings.TrimSpace(p.Cron)
 	p.TargetPlatform = normalizeTargetPlatform(p.TargetPlatform)
+	p.TargetDestination = normalizeTargetDestination(p.TargetDestination)
 	p.normalizeTimes()
 	if p.DateFile != "" {
 		p.Kind = "dates"
@@ -162,16 +187,46 @@ func Decode(structured json.RawMessage, text string) (Parsed, error) {
 	return p, nil
 }
 
+func normalizeKind(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" || k == "none" {
+		return ""
+	}
+	return k
+}
+
 func normalizeTargetPlatform(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none":
+		return ""
 	case "telegram", "tg":
 		return "telegram"
 	case "discord", "dc":
 		return "discord"
-	case "all", "both", "全平台", "双端", "双平台", "全部":
+	case "slack":
+		return "slack"
+	case "feishu", "lark", "fs", "飞书":
+		return "feishu"
+	case "dingtalk", "ding", "dt", "钉钉":
+		return "dingtalk"
+	case "all", "both", "全平台", "双端", "双平台", "多平台", "全部":
 		return "all"
 	default:
 		return ""
+	}
+}
+
+func normalizeTargetDestination(raw string) string {
+	trimmed := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), "#＃"))
+	switch strings.ToLower(trimmed) {
+	case "", "none":
+		return ""
+	case "here", "current", "this", "当前", "当前话题", "本话题", "这个话题", "当前群", "本群", "当前频道", "这里":
+		return "here"
+	case "dm", "private", "私聊", "私信":
+		return "dm"
+	default:
+		return trimmed
 	}
 }
 
