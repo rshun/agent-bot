@@ -896,6 +896,15 @@ func (s *Service) RunDesktopUpgrade(ctx context.Context, target, expectedTag str
 				if _, commitErr := upgrade.CommitBinary(staged.TargetPath, staged.StagedPath); commitErr != nil {
 					return out, fmt.Errorf("替换 agent-bot 二进制失败: %s", engine.RedactSensitive(commitErr.Error()))
 				}
+				s.savePendingNotice(ctx, pendingUpgradeNotice{
+					Platform:      platform.Desktop,
+					OldBotVersion: staged.OldVersion,
+					TargetBotVer:  staged.NewVersion,
+					CLIOldVersion: out.CLIOldVer,
+					CLINewVersion: out.CLINewVer,
+					Auto:          false,
+					CreatedAt:     s.now().UTC().Format(time.RFC3339),
+				})
 				s.upgrading.Store(true)
 				restartExe := staged.LaunchPath
 				if restartExe == "" {

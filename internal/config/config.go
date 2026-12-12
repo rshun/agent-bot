@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -591,8 +592,11 @@ func Load() (Config, error) {
 	switch groupMode {
 	case "", "mention", "at":
 		groupMode = "mention"
+	case "roundtable":
+		slog.Warn("GROUP_MODE=roundtable is deprecated for compliance; automatically coerced to mention")
+		groupMode = "mention"
 	default:
-		return Config{}, fmt.Errorf("GROUP_MODE must be \"mention\" (automatic roundtable polling is disabled for compliance)")
+		return Config{}, fmt.Errorf("GROUP_MODE must be \"mention\" (got %q)", groupMode)
 	}
 	groupTrainingOptOut := false
 	if raw := strings.TrimSpace(os.Getenv("GROUP_TRAINING_OPT_OUT")); raw != "" {

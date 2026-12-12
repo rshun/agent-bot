@@ -559,4 +559,72 @@ func TestDesktopUpgradeCheckAndRun(t *testing.T) {
 	if _, badErr := svc.RunDesktopUpgrade(context.Background(), "invalid_target", ""); badErr == nil {
 		t.Fatal("expected error for invalid upgrade target")
 	}
+
+	// Verify RunDesktopUpgrade("bot") persists pending_upgrade_notice so Desktop chat receives
+	// post-restart completion confirmation once the new binary starts.
+	payload := []byte("MZ-fake-windows-pe-v0.9.2")
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/rshun/agent-bot/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.9.2",
+			"html_url": srv.URL + "/releases/tag/v0.9.2",
+			"assets": []map[string]string{
+				{"name": "agent-bot-windows-amd64.exe", "browser_download_url": srv.URL + "/dl/agent-bot-windows-amd64.exe"},
+				{"name": "SHA256SUMS", "browser_download_url": srv.URL + "/dl/SHA256SUMS"},
+			},
+		})
+	})
+	mux.HandleFunc("/dl/agent-bot-windows-amd64.exe", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	})
+	mux.HandleFunc("/dl/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s  agent-bot-windows-amd64.exe\n", sumHex)
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "agy-bot-windows-amd64.exe")
+	if err := os.WriteFile(binPath, []byte("MZ-old-v0.8.2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	desktopOut := &buttonCaptureOut{}
+	svc.Version = "v0.8.2"
+	svc.Senders = map[string]platform.Replier{platform.Desktop: desktopOut}
+	if err := svc.Store.SetModel(context.Background(), platform.Desktop, "dm:bot_agy", "gpt-5.4"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	svc.Upgrader = &upgrade.Upgrader{
+		CurrentVersion:    "v0.8.2",
+		Paths:             upgrade.ExePaths{LaunchPath: binPath, TargetPath: binPath},
+		GOOS:              "windows",
+		GOARCH:            "amd64",
+		APIBase:           srv.URL,
+		HTTP:              srv.Client(),
+		AllowInsecureHTTP: true,
+		SkipSmokeExec:     true,
+	}
+
+	botRes, err := svc.RunDesktopUpgrade(context.Background(), "bot", "v0.9.2")
+	if err != nil {
+		t.Fatalf("RunDesktopUpgrade bot: %v", err)
+	}
+	if !botRes.BotChanged || !botRes.Restarting || botRes.RestartExe != binPath {
+		t.Fatalf("unexpected RunDesktopUpgrade bot result: %+v", botRes)
+	}
+
+	svcRestarted := &Service{
+		Store:   svc.Store,
+		Engine:  eng,
+		Senders: map[string]platform.Replier{platform.Desktop: desktopOut},
+		Version: "v0.9.2",
+	}
+	svcRestarted.SendPendingUpgradeNotice(context.Background())
+	gotNotice, _ := desktopOut.last()
+	if !strings.Contains(gotNotice, "✅ 升级已完成") || !strings.Contains(gotNotice, "v0.9.2") {
+		t.Fatalf("expected post-restart upgrade notice on desktop chat, got: %q", gotNotice)
+	}
 }

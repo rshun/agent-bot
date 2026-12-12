@@ -349,8 +349,17 @@ func TestLoadGroupAndSTTSettings(t *testing.T) {
 	}
 
 	t.Setenv("GROUP_MODE", "roundtable")
+	coercedCfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected legacy GROUP_MODE=roundtable to coerce cleanly for smooth upgrades, got: %v", err)
+	}
+	if coercedCfg.GroupMode != "mention" {
+		t.Fatalf("expected legacy GROUP_MODE=roundtable to coerce to mention, got %q", coercedCfg.GroupMode)
+	}
+
+	t.Setenv("GROUP_MODE", "invalid-mode")
 	if _, err := Load(); err == nil {
-		t.Fatal("expected error when GROUP_MODE=roundtable")
+		t.Fatal("expected error when GROUP_MODE=invalid-mode")
 	}
 }
 
