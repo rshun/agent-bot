@@ -319,6 +319,7 @@ type Allowance struct {
 	Tier           string
 	PlanType       string
 	AccountEmail   string
+	Note           string
 	UsedPercent    float64
 	HasUsedPercent bool
 	PeriodKind     string

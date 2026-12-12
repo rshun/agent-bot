@@ -29,6 +29,22 @@ type UsageReport struct {
 	Tokens *UsageTokens `json:"tokens,omitempty"`
 }
 
+// UsageWindowSummary aggregates recorded CLI token usage across a rolling or calendar window.
+type UsageWindowSummary struct {
+	Turns                 int64
+	InputTokens           int64
+	CachedInputTokens     int64
+	OutputTokens          int64
+	ReasoningOutputTokens int64
+}
+
+// UsageLedgerSummary holds Today, Last 7 Days, and Last 30 Days local token statistics.
+type UsageLedgerSummary struct {
+	Today      UsageWindowSummary
+	Last7Days  UsageWindowSummary
+	Last30Days UsageWindowSummary
+}
+
 // Chat is the Codex session and model for one platform conversation.
 type Chat struct {
 	SessionID string
@@ -412,6 +428,18 @@ func (s *Store) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS audit_logs_created ON audit_logs (created_at DESC, id DESC);
 		CREATE INDEX IF NOT EXISTS audit_logs_cat ON audit_logs (category, id DESC);
+		CREATE TABLE IF NOT EXISTS usage_ledger (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_ms INTEGER NOT NULL,
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			model TEXT NOT NULL DEFAULT '',
+			input_tokens INTEGER NOT NULL DEFAULT 0,
+			cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+			output_tokens INTEGER NOT NULL DEFAULT 0,
+			reasoning_output_tokens INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE INDEX IF NOT EXISTS usage_ledger_time ON usage_ledger (created_ms);
 	`)
 	if err != nil {
 		return err
@@ -692,13 +720,81 @@ func (s *Store) StartSession(ctx context.Context, platform, chatID, sessionID, s
 	return s.upsert(ctx, platform, chatID, sessionID, chat.Model, sandbox, chat.LastUsage, chat.IsGroup)
 }
 
-// SetLastUsage updates the saved CLI token usage report for a chat.
+// SetLastUsage updates the saved CLI token usage report for a chat and appends completed
+// token reports into the local rolling usage ledger.
 func (s *Store) SetLastUsage(ctx context.Context, platform, chatID string, rep *UsageReport) error {
 	chat, err := s.Chat(ctx, platform, chatID)
 	if err != nil {
 		return err
 	}
-	return s.upsert(ctx, platform, chatID, chat.SessionID, chat.Model, chat.Sandbox, rep, chat.IsGroup)
+	if err := s.upsert(ctx, platform, chatID, chat.SessionID, chat.Model, chat.Sandbox, rep, chat.IsGroup); err != nil {
+		return err
+	}
+	if rep != nil && rep.Tokens != nil && (rep.Status == "completed" || rep.Status == "succeeded") {
+		at := rep.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		deref := func(p *int64) int64 {
+			if p == nil || *p < 0 {
+				return 0
+			}
+			return *p
+		}
+		_, _ = s.db.ExecContext(ctx, `
+			INSERT INTO usage_ledger (created_ms, platform, chat_id, model, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, at.UnixMilli(), platform, chatID, chat.Model,
+			deref(rep.Tokens.InputTokens),
+			deref(rep.Tokens.CachedInputTokens),
+			deref(rep.Tokens.OutputTokens),
+			deref(rep.Tokens.ReasoningOutputTokens),
+		)
+		cutoffMS := at.Add(-95 * 24 * time.Hour).UnixMilli()
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM usage_ledger WHERE created_ms < ?`, cutoffMS)
+	}
+	return nil
+}
+
+// SummarizeUsageLedger aggregates recorded local CLI token consumption for Today, Last 7 Days, and Last 30 Days.
+func (s *Store) SummarizeUsageLedger(ctx context.Context, now time.Time, loc *time.Location) (UsageLedgerSummary, error) {
+	if loc == nil {
+		loc = time.Local
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	localNow := now.In(loc)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc).UnixMilli()
+	d7Start := now.Add(-7 * 24 * time.Hour).UnixMilli()
+	d30Start := now.Add(-30 * 24 * time.Hour).UnixMilli()
+
+	queryWindow := func(sinceMS int64) (UsageWindowSummary, error) {
+		var w UsageWindowSummary
+		err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*),
+			       COALESCE(SUM(input_tokens), 0),
+			       COALESCE(SUM(cached_input_tokens), 0),
+			       COALESCE(SUM(output_tokens), 0),
+			       COALESCE(SUM(reasoning_output_tokens), 0)
+			FROM usage_ledger
+			WHERE created_ms >= ?
+		`, sinceMS).Scan(&w.Turns, &w.InputTokens, &w.CachedInputTokens, &w.OutputTokens, &w.ReasoningOutputTokens)
+		return w, err
+	}
+
+	var out UsageLedgerSummary
+	var err error
+	if out.Today, err = queryWindow(todayStart); err != nil {
+		return out, err
+	}
+	if out.Last7Days, err = queryWindow(d7Start); err != nil {
+		return out, err
+	}
+	if out.Last30Days, err = queryWindow(d30Start); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func (s *Store) ClearSession(ctx context.Context, platform, chatID string) error {

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rshun/agent-bot/internal/platform/desktop"
@@ -272,8 +273,9 @@ func (ins *Installer) Install(ctx context.Context, req InstallRequest) (InstallR
 	nowISO := nowFn().Format(time.RFC3339)
 
 	var (
-		results []InstalledItemResult
-		records []InstanceRecord
+		results      []InstalledItemResult
+		records      []InstanceRecord
+		startedIndex []int
 	)
 	for _, item := range plan {
 		instDir := filepath.Join(absRoot, item.spec.FolderName)
@@ -322,7 +324,7 @@ func (ins *Installer) Install(ctx context.Context, req InstallRequest) (InstallR
 			}
 		}
 
-		running := false
+		startedOK := false
 		if req.StartNow {
 			starter := ins.StartProcess
 			if starter == nil {
@@ -331,13 +333,14 @@ func (ins *Installer) Install(ctx context.Context, req InstallRequest) (InstallR
 			if err := starter(targetExe, instDir); err != nil {
 				warnings = append(warnings, "后台启动失败："+err.Error())
 			} else {
-				running = ins.waitHealthOnline(ctx, item.listen, 3500*time.Millisecond)
-				if !running {
-					warnings = append(warnings, "进程已拉起，等待端口就绪超时（请检查 "+logPath+"）")
-				}
+				startedOK = true
 			}
 		}
 
+		idx := len(results)
+		if startedOK {
+			startedIndex = append(startedIndex, idx)
+		}
 		results = append(results, InstalledItemResult{
 			ID:           item.spec.ID,
 			DisplayName:  item.spec.DisplayName,
@@ -348,7 +351,7 @@ func (ins *Installer) Install(ctx context.Context, req InstallRequest) (InstallR
 			LogPath:      logPath,
 			Listen:       item.listen,
 			AutoStart:    autoEnabled,
-			Running:      running,
+			Running:      false,
 			StartWarning: strings.Join(warnings, "；"),
 		})
 		records = append(records, InstanceRecord{
@@ -365,6 +368,29 @@ func (ins *Installer) Install(ctx context.Context, req InstallRequest) (InstallR
 			AutoStart:   autoEnabled,
 			UpdatedAt:   nowISO,
 		})
+	}
+
+	// Wait concurrently up to 12 seconds for all spawned daemons to bind their ports
+	// (accounting for the 5-second startup CLI default-model probe on cold starts).
+	if len(startedIndex) > 0 {
+		var wg sync.WaitGroup
+		for _, idx := range startedIndex {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				if ins.waitHealthOnline(ctx, results[i].Listen, 12*time.Second) {
+					results[i].Running = true
+					return
+				}
+				msg := "进程已拉起，等待端口就绪超时（请检查 " + results[i].LogPath + "）"
+				if results[i].StartWarning != "" {
+					results[i].StartWarning += "；" + msg
+				} else {
+					results[i].StartWarning = msg
+				}
+			}(idx)
+		}
+		wg.Wait()
 	}
 
 	manifestPath := strings.TrimSpace(ins.ManifestPath)
@@ -514,9 +540,9 @@ func writeInstanceEnvWithBackup(envPath string, oldEnv map[string]string, p envR
 	if prev := strings.TrimSpace(oldEnv["LINK_PREFETCH"]); prev != "" {
 		linkPrefetch = prev
 	}
-	groupMode := "roundtable"
-	if prev := strings.TrimSpace(oldEnv["GROUP_MODE"]); prev != "" {
-		groupMode = prev
+	groupMode := "mention"
+	if prev := strings.ToLower(strings.TrimSpace(oldEnv["GROUP_MODE"])); prev == "mention" || prev == "at" {
+		groupMode = "mention"
 	}
 	groupMaxTurns := "4"
 	if prev := strings.TrimSpace(oldEnv["GROUP_MAX_TURNS"]); prev != "" {

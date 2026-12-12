@@ -46,15 +46,10 @@ type Client struct {
 	DenyPaths         []string
 	Timeout           time.Duration
 	IdleTimeout       time.Duration
-	MaxTurns          int
-	HTTP              *http.Client
-	ManifestBaseURL   string
-	AllowInsecureHTTP bool
-	SkipSmokeExec     bool
-	SkipBuiltinUpdate bool
-	GOOS              string
-	GOARCH            string
-	RunUpdateCmd      func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
+	MaxTurns     int
+	HTTP         *http.Client
+	GOOS         string
+	RunUpdateCmd func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
 
 	modelMu sync.RWMutex
 }
@@ -597,8 +592,10 @@ func envWithoutSecrets() []string {
 		case "DATA_DIR", "DEFAULT_MODEL", "WEB_SEARCH", "LINK_PREFETCH", "ALLOW_SHELL",
 			"SHOW_PROGRESS", "TIMEZONE", "QUEUE_LIMIT", "TASK_LIMIT", "TASK_MIN_INTERVAL",
 			"SCRIPT_DIRS", "SCRIPT_TIMEOUT", "STT_API_KEY", "STT_BASE_URL", "STT_MODEL",
-			"STT_LANG", "GROQ_API_KEY", "GROUP_BUS_DIR", "ALLOWED_GROUP_IDS",
-			"DISCORD_ALLOWED_GROUP_IDS", "DISCORD_ENABLE_GROUPS", "GROUP_MAX_TURNS", "GROUP_MODE":
+			"STT_LANG", "TTS_API_KEY", "TTS_BASE_URL", "TTS_MODEL", "TTS_VOICE",
+			"GROQ_API_KEY", "GROUP_BUS_DIR", "ALLOWED_GROUP_IDS",
+			"DISCORD_ALLOWED_GROUP_IDS", "DISCORD_ENABLE_GROUPS", "GROUP_MAX_TURNS", "GROUP_MODE",
+			"GROUP_TRAINING_OPT_OUT":
 			continue
 		}
 		out = append(out, kv)

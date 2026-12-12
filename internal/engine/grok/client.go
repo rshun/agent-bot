@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,15 +108,13 @@ var baseDisallowed = []string{
 	"Agent",
 }
 
-// Client talks to the local grok CLI and the account billing endpoint.
+// Client talks to the local grok CLI.
 type Client struct {
 	Bin          string
 	Workspace    string
 	AuthPath     string
 	DefaultModel string
 	ModelsList   []string
-	BillingURL   string
-	UserURL      string
 	Timeout      time.Duration
 	IdleTimeout  time.Duration
 	// MaxTurns caps agent turns per chat run; 0 means DefaultMaxTurns, < 0 means unlimited.
@@ -125,10 +122,6 @@ type Client struct {
 	HTTP     *http.Client
 	// InboxDir holds the temporary prompt files of turns that carry images.
 	InboxDir string
-	// ReleaseChannelBaseURL overrides DefaultReleaseChannelBaseURL when checking Grok CLI updates (primarily for testing).
-	ReleaseChannelBaseURL string
-	// AllowInsecureHTTP permits http://127.0.0.1 / localhost update manifest URLs in unit tests.
-	AllowInsecureHTTP bool
 	// RunUpdateCmd overrides command execution in CheckCLIUpgrade / UpgradeCLI for deterministic unit tests.
 	RunUpdateCmd func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error)
 
@@ -622,195 +615,18 @@ func (c *Client) ResetLeader(ctx context.Context) {
 	_ = cmd.Run()
 }
 
-type statusError struct {
-	code int
-}
-
-func (e statusError) Error() string {
-	return fmt.Sprintf("billing http %d", e.code)
-}
-
-func isAuthStatus(err error) bool {
-	var se statusError
-	return errors.As(err, &se) && (se.code == http.StatusUnauthorized || se.code == http.StatusForbidden)
-}
-
+// Allowance returns a compliant local quota summary pointer without reading or forwarding
+// private session tokens from ~/.grok/auth.json or calling undocumented proxy endpoints.
+// Rolling local token totals are rendered alongside this summary by core.Service.
 func (c *Client) Allowance(ctx context.Context) (Allowance, error) {
-	tokens, err := readTokens(c.AuthPath)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return Allowance{}, err
 	}
-	billing, usedToken, err := c.fetchBillingWithTokens(ctx, tokens)
-	if err != nil && isAuthStatus(err) && c.Bin != "" {
-		// An idle access token in auth.json may have expired; running `grok models` triggers
-		// the CLI's built-in refresh_token exchange before we re-read auth.json once.
-		_ = c.refreshAuth(ctx)
-		if fresh, readErr := readTokens(c.AuthPath); readErr == nil && len(fresh) > 0 {
-			billing, usedToken, err = c.fetchBillingWithTokens(ctx, fresh)
-		}
-	}
-	if err != nil {
-		return Allowance{}, err
-	}
-	userBody, userErr := c.getJSON(ctx, c.UserURL, usedToken)
-	if userErr != nil {
-		userBody = nil
-	}
-	return ParseAllowance(billing, userBody)
-}
-
-func (c *Client) fetchBillingWithTokens(ctx context.Context, tokens []string) ([]byte, string, error) {
-	var lastErr error
-	for _, token := range tokens {
-		body, err := c.getJSON(ctx, c.BillingURL, token)
-		if err == nil {
-			return body, token, nil
-		}
-		lastErr = err
-		if !isAuthStatus(err) {
-			return nil, "", err
-		}
-	}
-	return nil, "", lastErr
-}
-
-func (c *Client) refreshAuth(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Bin, "models")
-	procutil.HideWindow(cmd)
-	cmd.Env = envWithoutUpdate()
-	return cmd.Run()
-}
-
-func (c *Client) getJSON(ctx context.Context, url, token string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-XAI-Token-Auth", "xai-grok-cli")
-	req.Header.Set("Accept", "application/json")
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
-	}
-	res, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode != http.StatusOK {
-		return nil, statusError{code: res.StatusCode}
-	}
-	return body, nil
-}
-
-type tokenCandidate struct {
-	key        string
-	preferGrok bool
-	expiresAt  int64
-}
-
-func readTokens(path string) ([]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read grok auth: %w", err)
-	}
-	var doc any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse grok auth: %w", err)
-	}
-	var cands []tokenCandidate
-	collectTokens(doc, "", &cands)
-	if len(cands) == 0 {
-		return nil, fmt.Errorf("grok auth has no session token")
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		if cands[i].preferGrok != cands[j].preferGrok {
-			return cands[i].preferGrok
-		}
-		return cands[i].expiresAt > cands[j].expiresAt
-	})
-	seen := make(map[string]bool, len(cands))
-	out := make([]string, 0, len(cands))
-	for _, c := range cands {
-		if !seen[c.key] {
-			seen[c.key] = true
-			out = append(out, c.key)
-		}
-	}
-	return out, nil
-}
-
-func collectTokens(v any, parentKey string, out *[]tokenCandidate) {
-	switch node := v.(type) {
-	case map[string]any:
-		if key, _ := node["key"].(string); len(key) > 20 {
-			if _, hasRefresh := node["refresh_token"]; hasRefresh {
-				lowerParent := strings.ToLower(parentKey)
-				*out = append(*out, tokenCandidate{
-					key:        key,
-					preferGrok: strings.Contains(lowerParent, "grok"),
-					expiresAt:  extractExpiry(node, key),
-				})
-			}
-		}
-		keys := make([]string, 0, len(node))
-		for k := range node {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			nextParent := k
-			if parentKey != "" {
-				nextParent = parentKey + "." + k
-			}
-			collectTokens(node[k], nextParent, out)
-		}
-	case []any:
-		for _, item := range node {
-			collectTokens(item, parentKey, out)
-		}
-	}
-}
-
-func extractExpiry(node map[string]any, key string) int64 {
-	for _, field := range []string{"expires_at", "expiresAt", "expiry", "exp", "updated_at", "updatedAt"} {
-		switch val := node[field].(type) {
-		case float64:
-			if val > 1e12 {
-				return int64(val / 1000)
-			}
-			return int64(val)
-		case string:
-			if t, err := time.Parse(time.RFC3339, val); err == nil {
-				return t.Unix()
-			}
-			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
-				if n > 1e12 {
-					return n / 1000
-				}
-				return n
-			}
-		}
-	}
-	// Fall back to JWT exp claim when key is a 3-part JWT.
-	if parts := strings.Split(key, "."); len(parts) == 3 {
-		if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
-			var claims struct {
-				Exp int64 `json:"exp"`
-			}
-			if json.Unmarshal(payload, &claims) == nil && claims.Exp > 0 {
-				return claims.Exp
-			}
-		}
-	}
-	return 0
+	return Allowance{
+		Tier:      "Grok CLI（本地 Token 账本模式）",
+		Note:      "官方实时额度看板：https://grok.com/dashboard/usage",
+		QueriedAt: time.Now(),
+	}, nil
 }
 
 // botEnvKeys are the bot's own settings from config.Load. grok and its MCP
@@ -863,8 +679,13 @@ var botEnvKeys = map[string]bool{
 	"STT_BASE_URL":               true,
 	"STT_MODEL":                  true,
 	"STT_LANG":                   true,
+	"TTS_API_KEY":                true,
+	"TTS_BASE_URL":               true,
+	"TTS_MODEL":                  true,
+	"TTS_VOICE":                  true,
 	"GROQ_API_KEY":               true,
 	"GROUP_BUS_DIR":              true,
+	"GROUP_TRAINING_OPT_OUT":     true,
 	"ALLOWED_GROUP_IDS":          true,
 	"DISCORD_ALLOWED_GROUP_IDS":  true,
 	"SLACK_ALLOWED_GROUP_IDS":    true,

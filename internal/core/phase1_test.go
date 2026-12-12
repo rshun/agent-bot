@@ -129,7 +129,7 @@ func TestTopicLevelSessionAndModelIsolation(t *testing.T) {
 
 	svc.Handle(ctxBus, platform.Inbound{
 		Platform: platform.Telegram, ChatID: groupID, ThreadID: "42", TopicName: "技术",
-		MessageID: "10", UserID: "u1", SenderName: "Alice", IsGroup: true, Text: "话题内多Bot测试", TextMessage: true,
+		MessageID: "10", UserID: "u1", SenderName: "Alice", IsGroup: true, Text: "@agent 话题内多Bot测试", TextMessage: true,
 	}, out)
 	busOut := out.waitCount(t, 1)
 	if busOut[0].chatID != "-100556677#topic:42" {

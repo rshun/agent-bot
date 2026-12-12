@@ -367,26 +367,23 @@ func TestRebuiltSessionOffersFilesAndDropsFailedResumeFiles(t *testing.T) {
 	}
 }
 
-func TestTaskSendsFilesAfterResult(t *testing.T) {
-	svc, engine, ts := grantService(t)
-	path := writeTemp(t, "report.txt", "data")
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		if !opts.SendFile {
-			t.Error("task run did not offer send_file")
-		}
-		callSendFile(t, ts, tokenFrom(t, opts.Env), path, "日报")
-		return engpkg.HeadlessResult{Text: "今天的新闻", SessionID: opts.SessionID}, nil
-	}
+func TestTaskSendsStaticReminderWithoutAICall(t *testing.T) {
+	svc, engine, _ := grantService(t)
 	ev := &progressEvents{}
 	svc.Senders = map[string]platform.Replier{"telegram": filePlain{reactingPlain: reactingPlain{ev: ev}, limit: 1 << 20}}
 	svc.Location = taskZone
 	svc.Now = func() time.Time { return taskNow }
 	addTask(t, svc, "9", dailyNews, "每天 09:00：看新闻", taskNow.Add(-10*time.Second))
 	svc.runDue(context.Background())
-	ev.waitFor(t, 2)
-	time.Sleep(50 * time.Millisecond)
-	// A task has no message to quote.
-	want := "send:⏰ 定时任务 #1：每天 09:00：看新闻\n\n今天的新闻|file:report.txt|日报||data|4"
+	ev.waitFor(t, 1)
+	time.Sleep(30 * time.Millisecond)
+	engine.mu.Lock()
+	calls := len(engine.calls)
+	engine.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 AI calls on scheduled runDue, got %d", calls)
+	}
+	want := "send:⏰ 定时任务 #1：每天 09:00：看新闻\n\n看新闻"
 	if got := joined(ev.snapshot()); got != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}

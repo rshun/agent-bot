@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -18,38 +15,12 @@ import (
 	"github.com/rshun/agent-bot/internal/procutil"
 )
 
-const (
-	// DefaultReleaseChannelBaseURL is the official xAI Grok CLI channel pointer base URL.
-	DefaultReleaseChannelBaseURL = "https://storage.googleapis.com/grok-build-public-artifacts/cli"
-	maxChannelPointerBytes       = 4 << 10
-)
-
-var allowedChannelPointerHosts = map[string]bool{
-	"storage.googleapis.com": true,
-	"x.ai":                   true,
-	"grok.com":               true,
-}
-
 type grokUpdateCheckJSON struct {
 	CurrentVersion  string  `json:"currentVersion"`
 	LatestVersion   *string `json:"latestVersion"`
 	UpdateAvailable *bool   `json:"updateAvailable"`
 	Channel         string  `json:"channel"`
 	Error           *string `json:"error"`
-}
-
-func (c *Client) releaseChannelBase() string {
-	if u := strings.TrimSpace(c.ReleaseChannelBaseURL); u != "" {
-		return strings.TrimRight(u, "/")
-	}
-	return DefaultReleaseChannelBaseURL
-}
-
-func (c *Client) updateHTTPClient(timeout time.Duration) *http.Client {
-	if c.HTTP != nil {
-		return c.HTTP
-	}
-	return &http.Client{Timeout: timeout}
 }
 
 func (c *Client) execUpdateCmd(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
@@ -131,8 +102,7 @@ func sameCLIVersion(a, b string) bool {
 }
 
 // CheckCLIUpgrade inspects the installed Grok CLI version, binary directory write
-// permissions, and remote latest release (via `grok update --check --json` with
-// official GCS channel pointer fallback).
+// permissions, and remote latest release strictly via the official `grok update --check --json` command.
 func (c *Client) CheckCLIUpgrade(ctx context.Context) engine.CLIStatus {
 	var st engine.CLIStatus
 	curVer, err := c.readLocalCLIVersion(ctx)
@@ -150,18 +120,18 @@ func (c *Client) CheckCLIUpgrade(ctx context.Context) engine.CLIStatus {
 		st.WriteHint = RedactSensitive(pfErr.Error())
 	}
 
-	latest, updateAvail, checkErr := c.fetchLatestCLIVersion(ctx, st.Current)
+	latest, updateAvail, directReady, checkErr := c.fetchLatestCLIVersion(ctx, st.Current)
 	if checkErr != nil {
 		st.Error = RedactSensitive(checkErr.Error())
 		return st
 	}
 	st.Latest = latest
 	st.UpdateAvailable = updateAvail
+	st.DirectUpdateReady = directReady && st.Writable
 	return st
 }
 
-// UpgradeCLI implements engine.CLIUpgrader using Grok CLI's built-in `grok update`
-// when a newer version is actually available.
+// UpgradeCLI implements engine.CLIUpgrader using Grok CLI's official built-in `grok update`.
 func (c *Client) UpgradeCLI(ctx context.Context) (engine.CLIUpgradeResult, error) {
 	st := c.CheckCLIUpgrade(ctx)
 	if st.Error != "" {
@@ -224,15 +194,9 @@ func (c *Client) UpgradeCLI(ctx context.Context) (engine.CLIUpgradeResult, error
 	}, err
 }
 
-func (c *Client) fetchLatestCLIVersion(ctx context.Context, current string) (latest string, updateAvail bool, err error) {
-	channel := "stable"
-	var cliCheckErr error
-
+func (c *Client) fetchLatestCLIVersion(ctx context.Context, current string) (latest string, updateAvail bool, directReady bool, err error) {
 	rawOut, cmdErr := c.execUpdateCmd(ctx, 15*time.Second, c.bin(), "update", "--check", "--json")
 	if parsed, ok := parseUpdateCheckJSON(rawOut); ok {
-		if ch := normalizeReleaseChannel(parsed.Channel); ch != "" {
-			channel = ch
-		}
 		var parsedErr string
 		if parsed.Error != nil {
 			parsedErr = strings.TrimSpace(*parsed.Error)
@@ -244,36 +208,25 @@ func (c *Client) fetchLatestCLIVersion(ctx context.Context, current string) (lat
 		if parsedErr == "" && parsedLatest != "" {
 			normLatest := normalizeCLIVersion(parsedLatest)
 			if parsed.UpdateAvailable != nil {
-				return normLatest, *parsed.UpdateAvailable && !sameCLIVersion(normLatest, current), nil
+				return normLatest, *parsed.UpdateAvailable && !sameCLIVersion(normLatest, current), false, nil
 			}
 			if cmp, cmpOK := engine.CompareSemver(normLatest, current); cmpOK {
-				return normLatest, cmp > 0, nil
+				return normLatest, cmp > 0, false, nil
 			}
-			return normLatest, !sameCLIVersion(normLatest, current), nil
+			return normLatest, !sameCLIVersion(normLatest, current), false, nil
 		}
 		if parsedErr != "" {
-			cliCheckErr = errors.New(firstLine(RedactSensitive(parsedErr)))
+			return "", false, false, fmt.Errorf("查询 Grok CLI 最新版本失败：%s", firstLine(RedactSensitive(parsedErr)))
 		}
 	}
-	if cliCheckErr == nil && cmdErr != nil {
-		cliCheckErr = cmdErr
-	}
-
-	fallbackVer, fbErr := c.fetchChannelPointerVersion(ctx, channel)
-	if fbErr == nil {
-		avail := false
-		if channel != "stable" || engine.IsStable(fallbackVer) {
-			if cmp, cmpOK := engine.CompareSemver(fallbackVer, current); cmpOK && cmp > 0 {
-				avail = true
-			}
+	if cmdErr != nil {
+		if isUnsupportedUpdateCheckFlag(cmdErr.Error()) {
+			// Older official CLI without `--check` can still run `grok update` directly.
+			return "", false, true, nil
 		}
-		return fallbackVer, avail, nil
+		return "", false, false, fmt.Errorf("查询 Grok CLI 最新版本失败：%s", RedactSensitive(cmdErr.Error()))
 	}
-
-	if cliCheckErr != nil && !isUnsupportedUpdateCheckFlag(cliCheckErr.Error()) {
-		return "", false, fmt.Errorf("查询 Grok CLI 最新版本失败：%s", RedactSensitive(cliCheckErr.Error()))
-	}
-	return "", false, fbErr
+	return "", false, true, nil
 }
 
 func parseUpdateCheckJSON(raw string) (grokUpdateCheckJSON, bool) {
@@ -302,17 +255,6 @@ func parseUpdateCheckJSON(raw string) (grokUpdateCheckJSON, bool) {
 	return grokUpdateCheckJSON{}, false
 }
 
-func normalizeReleaseChannel(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "alpha":
-		return "alpha"
-	case "stable":
-		return "stable"
-	default:
-		return ""
-	}
-}
-
 func isUnsupportedUpdateCheckFlag(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "unexpected argument") ||
@@ -320,62 +262,4 @@ func isUnsupportedUpdateCheckFlag(msg string) bool {
 		strings.Contains(lower, "unknown flag") ||
 		strings.Contains(lower, "unrecognized option") ||
 		strings.Contains(lower, "flag provided but not defined")
-}
-
-func (c *Client) fetchChannelPointerVersion(ctx context.Context, channel string) (string, error) {
-	if channel == "" {
-		channel = "stable"
-	}
-	endpoint := fmt.Sprintf("%s/%s", c.releaseChannelBase(), channel)
-	if err := c.validateChannelPointerURL(endpoint); err != nil {
-		return "", err
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "text/plain")
-	req.Header.Set("User-Agent", "agent-bot-upgrader")
-
-	resp, err := c.updateHTTPClient(12 * time.Second).Do(req)
-	if err != nil {
-		return "", fmt.Errorf("查询 Grok CLI 最新版本失败：%w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("查询 Grok CLI 最新版本失败（HTTP %d）", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChannelPointerBytes))
-	if err != nil {
-		return "", fmt.Errorf("读取 Grok CLI 版本清单失败：%w", err)
-	}
-	sem, ok := engine.ParseSemver(firstLine(string(body)))
-	if !ok {
-		return "", fmt.Errorf("Grok CLI 渠道清单返回了无效版本号：%q", firstLine(string(body)))
-	}
-	return sem.String(), nil
-}
-
-func (c *Client) validateChannelPointerURL(rawURL string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return errors.New("非法的 Grok CLI 版本查询地址")
-	}
-	if c.AllowInsecureHTTP && u.Scheme == "http" {
-		host := strings.ToLower(u.Hostname())
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-			return nil
-		}
-	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("拒绝非 HTTPS 版本查询地址 (%s)", u.Scheme)
-	}
-	host := strings.ToLower(u.Hostname())
-	if !allowedChannelPointerHosts[host] {
-		return fmt.Errorf("版本查询域名 %q 不在 Grok CLI 官方白名单内", host)
-	}
-	return nil
 }

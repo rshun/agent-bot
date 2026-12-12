@@ -333,20 +333,23 @@ func TestTaskTurnHasNoReact(t *testing.T) {
 		t.Fatal("a replier that cannot react must not offer react")
 	}
 
-	// End to end: a scheduled run reaches the engine without the react tool.
+	// End to end: a scheduled run delivers directly on the system without calling the AI engine.
 	engine := svc.Engine.(*fakeEngine)
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		if opts.React {
-			t.Error("task run offered react")
-		}
-		return engpkg.HeadlessResult{Text: "done", SessionID: opts.SessionID}, nil
-	}
+	engine.mu.Lock()
+	beforeCalls := len(engine.calls)
+	engine.mu.Unlock()
 	svc.Senders = map[string]platform.Replier{"telegram": out}
 	svc.Location = taskZone
 	svc.Now = func() time.Time { return taskNow }
 	addTask(t, svc, "9", dailyNews, "每天 09:00：看新闻", taskNow.Add(-10*time.Second))
 	svc.runDue(context.Background())
 	ev.waitFor(t, 1)
+	engine.mu.Lock()
+	afterCalls := len(engine.calls)
+	engine.mu.Unlock()
+	if afterCalls != beforeCalls {
+		t.Fatalf("expected 0 engine calls during scheduled runDue, got %d", afterCalls-beforeCalls)
+	}
 }
 
 func TestReactOnlyOldSessionWorksWithoutReminder(t *testing.T) {

@@ -340,25 +340,25 @@ func TestCrossPlatformTaskSyncAndDualDelivery(t *testing.T) {
 	svc.dmChannels = nil
 	svc.mu.Unlock()
 
-	// 3. RunTaskByID (crontab mode) executes Codex ONCE and pushes simultaneously to Telegram AND Discord!
+	// 3. RunTaskByID (crontab mode) delivers the system reminder directly WITHOUT invoking the AI engine at trigger time, and pushes simultaneously to Telegram AND Discord!
 	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
 	if err := svc.RunTaskByID(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
 	gotTG := tgSent.wait(t, 1)
 	gotDC := dcRec.wait(t, 1)
-	if !strings.Contains(gotTG[0], "⏰ 定时任务 #1") || !strings.Contains(gotTG[0], "今天的新闻") {
+	if !strings.Contains(gotTG[0], "⏰ 定时任务 #1") || !strings.Contains(gotTG[0], "看新闻") {
 		t.Fatalf("TG did not receive scheduled task: %#v", gotTG)
 	}
-	if !strings.HasPrefix(gotDC[0], "dm-dc_u1:⏰ 定时任务 #1") || !strings.Contains(gotDC[0], "今天的新闻") {
+	if !strings.HasPrefix(gotDC[0], "dm-dc_u1:⏰ 定时任务 #1") || !strings.Contains(gotDC[0], "看新闻") {
 		t.Fatalf("Discord did not receive scheduled task via OpenDM: %#v", gotDC)
 	}
 	engine.mu.Lock()
-	// 1 structured parse call + 1 task execution call = 2 total engine calls (not 3!).
+	// Only 1 structured parse call at task creation time; 0 AI calls at scheduled execution time!
 	callCount := len(engine.calls)
 	engine.mu.Unlock()
-	if callCount != 2 {
-		t.Fatalf("expected task to execute Codex once across both platforms (2 total calls), got %d", callCount)
+	if callCount != 1 {
+		t.Fatalf("expected 1 creation parse call and 0 AI calls during RunTaskByID, got %d", callCount)
 	}
 
 	// 4. Delete the task from Discord -> removed globally on both platforms.
@@ -383,14 +383,14 @@ func TestRunDueSendsWithFreshSession(t *testing.T) {
 	id := addTask(t, svc, "9", dailyNews, "每天 09:00：看新闻", taskNow.Add(-10*time.Second))
 	svc.runDue(ctx)
 	got := sent.wait(t, 1)
-	if !strings.HasPrefix(got[0], "⏰ 定时任务 #1：每天 09:00：看新闻") || !strings.Contains(got[0], "今天的新闻") {
+	if !strings.HasPrefix(got[0], "⏰ 定时任务 #1：每天 09:00：看新闻") || !strings.Contains(got[0], "看新闻") {
 		t.Fatalf("%#v", got)
 	}
 	engine.mu.Lock()
-	call := engine.calls[0]
+	calls := len(engine.calls)
 	engine.mu.Unlock()
-	if !call.NewSession || call.SessionID == "chat-session" || call.Prompt != "看新闻" {
-		t.Fatalf("%#v", call)
+	if calls != 0 {
+		t.Fatalf("expected OS-driven task execution to invoke AI 0 times, got %d calls", calls)
 	}
 	chat, _ := svc.Store.Chat(ctx, "telegram", "9")
 	if chat.SessionID != "chat-session" {
@@ -459,18 +459,21 @@ func TestTaskEmptyAnswerSuppressesAndErrorReportsFailure(t *testing.T) {
 	ctx := context.Background()
 	svc, engine, sent := taskService(t, dailyNews)
 
-	// 1. runErr == nil with empty/whitespace text and no attachments -> silently suppressed, NextRun advances.
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		return engpkg.HeadlessResult{Text: "  \n", SessionID: opts.SessionID}, nil
+	// 1. Empty/whitespace reminder prompt -> silently suppressed, NextRun advances, 0 AI calls.
+	id, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: "telegram", ChatID: "9", UserID: "1", Spec: dailyNews,
+		Prompt: "  \n", Summary: "每天 09:00：静默任务", NextRun: time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	id := addTask(t, svc, "9", dailyNews, "每天 09:00：看新闻", time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone))
 	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
 	if err := svc.RunTaskByID(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	sent.mu.Lock()
 	if len(sent.msgs) != 0 {
-		t.Fatalf("expected 0 messages for empty successful task run, got %#v", sent.msgs)
+		t.Fatalf("expected 0 messages for empty reminder task run, got %#v", sent.msgs)
 	}
 	sent.mu.Unlock()
 	task, ok, _ := svc.Store.TaskByID(ctx, id)
@@ -478,18 +481,23 @@ func TestTaskEmptyAnswerSuppressesAndErrorReportsFailure(t *testing.T) {
 		t.Fatalf("expected NextRun to advance to 10-20 09:00, got %#v", task)
 	}
 
-	// 2. runErr != nil -> pushes failure alert normally.
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		return engpkg.HeadlessResult{}, &engpkg.RunError{Message: "upstream timeout"}
+	// 2. Non-empty reminder text pushes directly without calling AI engine.
+	if err := svc.Store.UpdateTask(ctx, id, dailyNews, "请查看监控面板", "每天 09:00：看新闻", time.Date(2026, 10, 20, 9, 0, 0, 0, taskZone)); err != nil {
+		t.Fatal(err)
 	}
 	svc.Now = func() time.Time { return time.Date(2026, 10, 20, 9, 0, 0, 0, taskZone) }
 	if err := svc.RunTaskByID(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	got := sent.wait(t, 1)
-	want := "⏰ 定时任务 #1：每天 09:00：看新闻\n\n" + engpkg.UserFacing(&engpkg.RunError{Message: "upstream timeout"})
+	want := "⏰ 定时任务 #1：每天 09:00：看新闻\n\n请查看监控面板"
 	if got[0] != want {
 		t.Fatalf("got %q, want %q", got[0], want)
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.calls) != 0 {
+		t.Fatalf("expected 0 AI calls during RunTaskByID, got %d", len(engine.calls))
 	}
 }
 
@@ -662,7 +670,7 @@ func TestCrontabSyncAndRunTaskByID(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := sent.wait(t, 1)
-	if !strings.Contains(got[0], "今天的新闻") {
+	if !strings.Contains(got[0], "看新闻") {
 		t.Fatalf("RunTaskByID output: %#v", got)
 	}
 
@@ -695,12 +703,12 @@ func TestTaskRunNowAndUpdateSchedule(t *testing.T) {
 		}
 	}
 
-	// 1. Test-run immediately in natural language without changing NextRun
+	// 1. Test-run immediately in natural language without changing NextRun (delivers static reminder directly)
 	setStructured(`{"action":"run","task_id":` + strconv.FormatInt(id, 10) + `}`)
 	rec := &recorder{}
 	say(svc, rec, "现在试跑一下定时任务")
 	got := rec.wait(t, 1)
-	if !strings.Contains(got[0], "⏰ 定时任务 #1") || !strings.Contains(got[0], "立即试跑结果") {
+	if !strings.Contains(got[0], "⏰ 定时任务 #1") || !strings.Contains(got[0], "看新闻") {
 		t.Fatalf("run got %#v", got)
 	}
 	tasks, _ := svc.Store.Tasks(ctx, "telegram", "9")
@@ -935,21 +943,24 @@ func TestTaskNoReplySuppressesScheduledPush(t *testing.T) {
 	svc.AllowedUsers[platform.Discord] = map[string]struct{}{"dc_u1": {}}
 	svc.Senders[platform.Discord] = &fakeDiscordSender{rec: dcRec}
 
-	id := addTask(t, svc, "9", dailyNews, "每天 09:00：条件巡检", time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone))
-
-	// 1. Scheduled run returning [[NO_REPLY]] passes ScheduledTask=true, suppresses push on both TG & Discord, and advances NextRun.
-	var sawScheduledOpt bool
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		sawScheduledOpt = opts.ScheduledTask
-		return engpkg.HeadlessResult{Text: "  [[NO_REPLY]]\n", SessionID: opts.SessionID}, nil
+	id, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: "telegram", ChatID: "9", UserID: "1", Spec: dailyNews,
+		Prompt: "[[NO_REPLY]]", Summary: "每天 09:00：条件巡检", NextRun: time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	// 1. Scheduled run with [[NO_REPLY]] suppresses push on both TG & Discord, advances NextRun, and calls AI 0 times.
 	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
 	if err := svc.RunTaskByID(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if !sawScheduledOpt {
-		t.Fatal("expected ScheduledTask=true in ReplyOptions")
+	engine.mu.Lock()
+	if len(engine.calls) != 0 {
+		t.Fatalf("expected 0 AI calls on scheduled RunTaskByID, got %d", len(engine.calls))
 	}
+	engine.mu.Unlock()
 	tgSent.mu.Lock()
 	tgCount := len(tgSent.msgs)
 	tgSent.mu.Unlock()
@@ -977,9 +988,9 @@ func TestTaskNoReplySuppressesScheduledPush(t *testing.T) {
 	}
 	dcRec.mu.Unlock()
 
-	// 3. Normal output on next scheduled run pushes to both TG & Discord.
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		return engpkg.HeadlessResult{Text: "发现异常：队列积压", SessionID: opts.SessionID}, nil
+	// 3. Normal static reminder output on next scheduled run pushes to both TG & Discord without calling AI.
+	if err := svc.Store.UpdateTask(ctx, id, dailyNews, "发现异常：队列积压", "每天 09:00：条件巡检", time.Date(2026, 10, 20, 9, 0, 0, 0, taskZone)); err != nil {
+		t.Fatal(err)
 	}
 	svc.Now = func() time.Time { return time.Date(2026, 10, 20, 9, 0, 0, 0, taskZone) }
 	if err := svc.RunTaskByID(ctx, id); err != nil {
@@ -1234,15 +1245,6 @@ func TestGroupTaskCreationPreservesCreatorAndErrorsWhenDMUnavailable(t *testing.
 func TestRunTaskByIDConcurrentAtomicClaim(t *testing.T) {
 	ctx := context.Background()
 	svc, engine, sent := taskService(t, dailyNews)
-	var execCount int64
-	var countMu sync.Mutex
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		countMu.Lock()
-		execCount++
-		countMu.Unlock()
-		time.Sleep(30 * time.Millisecond)
-		return engpkg.HeadlessResult{Text: "一次性任务执行成功", SessionID: opts.SessionID}, nil
-	}
 
 	runAt := time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone)
 	onceSpec := `{"kind":"once","at":"2026-10-19 09:00"}`
@@ -1268,15 +1270,19 @@ func TestRunTaskByIDConcurrentAtomicClaim(t *testing.T) {
 			t.Fatalf("runner %d returned error: %v", i, e)
 		}
 	}
-	countMu.Lock()
-	gotExec := execCount
-	countMu.Unlock()
-	if gotExec != 1 {
-		t.Fatalf("expected concurrent one-shot task to execute strictly once, got %d runs", gotExec)
+	engine.mu.Lock()
+	gotAICalls := len(engine.calls)
+	engine.mu.Unlock()
+	if gotAICalls != 0 {
+		t.Fatalf("expected 0 AI calls during concurrent RunTaskByID, got %d", gotAICalls)
 	}
 	gotMsgs := sent.wait(t, 1)
-	if len(gotMsgs) != 1 {
-		t.Fatalf("expected 1 delivered message, got %#v", gotMsgs)
+	time.Sleep(30 * time.Millisecond)
+	sent.mu.Lock()
+	totalSent := len(sent.msgs)
+	sent.mu.Unlock()
+	if len(gotMsgs) != 1 || totalSent != 1 {
+		t.Fatalf("expected strictly 1 delivered message across 4 concurrent runners, got %d: %#v", totalSent, gotMsgs)
 	}
 }
 

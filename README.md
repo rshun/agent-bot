@@ -20,9 +20,9 @@ A unified personal AI assistant gateway for **Telegram**, **Discord**, **Slack**
 - **Same-Engine Session Export/Import & Operation Audit (`/export`, `/import`, `/audit`)**:
   - Export redacted conversation transcripts as `.agentbot.md` files with YAML Frontmatter (`/export`); `/import` enforces **strict same-engine binding** (`codex` exports can only be imported by `codex`; `antigravity` exports only by `antigravity`), restoring native local sessions or seeding cross-machine history cleanly without ever escalating `/shell` or `/dir` permissions.
   - Automatically logs redacted file writes, shell tool commands, permission toggles, workspace switches, global model updates, and approval decisions, queryable anytime via `/audit [today|shell|write|perm|project|approval|export]`.
-- **Multimodal & Two-Way Voice Tutor**: Understands uploaded images, documents, and inbound voice notes (via OpenAI/Groq Whisper-compatible `STT_API_KEY` or native Antigravity audio reading), replies with both text and synthesized audio by default on voice turns (`/voice`, `/tutor`), and supports US/UK pronunciation bars (`agentbot__pronounce`), AI image generation, and SSRF-safe web images (`agentbot__send_web_image`).
-- **Multi-Agent Group Chat (`/group`) & Async Background Tasks (`/bg`)**: Built-in local SQLite WAL shared group bus (`GROUP_BUS_DIR`) bridges multiple isolated `agent-bot` instances (`grok`, `codex`, `antigravity`, `opencode`) inside the same Telegram group or Discord channel with smart roundtable relay, `@mention` routing, `[[NO_REPLY]]` silent passes, and loop-guard turn caps. Long-running tasks can run asynchronously via `/bg` without blocking foreground chat.
-- **OS-Native Scheduled Tasks with Per-Task Topic Routing (`/task`, `/dest`)**: Integrates with Linux `crontab`, macOS `launchd`, and Windows Task Scheduler, supporting multiple daily trigger times (e.g., `daily 09:30, 15:00`), single-platform filters (`-p tg|dc|slack|feishu|dingtalk`), **per-task named group/topic destinations** (e.g., task 1 -> Telegram `#Tech` topic, task 2 -> `#Amazon` topic via `-d <dest|here>`, `/task dest <id> <dest>`, or natural language, shown directly in `/task list`), and `agent-bot send` CLI piping.
+- **Multimodal & Compliant Two-Way Voice Tutor**: Understands uploaded images, documents, and inbound voice notes (via standard OpenAI/Groq Whisper-compatible `STT_API_KEY` or native Antigravity audio reading), synthesizes outbound speech via standard OpenAI-compatible `/v1/audio/speech` (`TTS_API_KEY`) for `/voice` and `/tutor`, and supports Free Dictionary word pronunciation (`agentbot__pronounce`), AI image generation, and SSRF-safe web images (`agentbot__send_web_image`).
+- **Human-Directed Multi-Agent Group Chat (`/group`) & Async Background Tasks (`/bg`)**: Enforces single-owner account binding (`ALLOWED_USER_ID`) and uses a local SQLite WAL group bus (`GROUP_BUS_DIR`) for explicit human `@mention` routing across `grok`, `codex`, `antigravity`, and `opencode` (no automatic roundtable polling or AI-to-AI chaining, with `GROUP_TRAINING_OPT_OUT` / commercial API-key isolation for cross-provider outputs). Long-running tasks run asynchronously via `/bg`.
+- **Pure OS-Driven Scheduled Tasks with Per-Task Topic Routing (`/task`, `/dest`)**: AI is used only interactively at creation/update time to translate natural language into OS schedule rules; Linux `crontab`, macOS `launchd`, and Windows Task Scheduler execute static reminders and `SCRIPT_DIRS` scripts directly with zero trigger-time AI calls, supporting multi-slot schedules, platform filters (`-p`), per-task named topic destinations (`-d`, `/task dest`), and `agent-bot send` piping.
 - **Zero-Privilege Self-Upgrade (`/upgrade`)**:
   - Each service user runs its own writable copy of the binary (e.g., `/home/grok/bin/agent-bot`, `/home/codex/bin/agent-bot`, `/home/antigravity/bin/agent-bot`) with zero `sudo` or `root` privileges required at runtime.
   - Running `/upgrade` inspects bot and CLI versions plus directory write permissions and presents version-locked confirmation buttons (`/upgrade confirm <bot|cli|all> <tag>`), alongside `/upgrade run [all|bot|cli]` and `/upgrade auto [on|off]` for idle daily auto-upgrades.
@@ -101,7 +101,7 @@ sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /e
 sudo chown root:opencode /etc/agent-bot/opencode.env && sudo chmod 0640 /etc/agent-bot/opencode.env
 ```
 
-Edit `/etc/agent-bot/*.env` with your placeholder-replaced `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, and `ALLOWED_USER_IDS` (never commit real secrets or `.env` files). Leave `DEFAULT_MODEL=auto` (or empty / `latest`) to follow each CLI's latest default model automatically, or set an explicit model slug to pin it.
+Edit `/etc/agent-bot/*.env` with your placeholder-replaced `TELEGRAM_BOT_TOKEN`, `DISCORD_BOT_TOKEN`, and single owner `ALLOWED_USER_ID` (multi-user sharing is disabled for AI terms compliance; never commit real secrets or `.env` files). Leave `DEFAULT_MODEL=auto` (or empty / `latest`) to follow each CLI's latest default model automatically, or set an explicit model slug to pin it.
 
 > **Optional: Multi-Agent Group Bus (`GROUP_BUS_DIR`) & Inbound Voice (`STT_API_KEY`)**
 > To let `grok`, `codex`, and `antigravity` converse with each other in the same Telegram group or Discord channel while keeping per-user isolation, create a shared group directory:
@@ -159,11 +159,11 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/export [id]` / `/import` | Export redacted session Markdown with engine lock / restore a session exported by the **same engine** |
 | `/audit [today \| N \| shell\|write\|perm\|project\|approval \| export]` | Inspect or export redacted audit logs of file writes, shell commands, permission changes, and risk approvals |
 | `/memory` | Manage cross-platform shared long-term memory (persists across `/reset`) |
-| `/voice [auto\|on\|tutor\|off]` | Switch two-way voice intercom and spoken-English tutor mode (or `/tutor` shortcut) |
-| `/group` / `/discuss <topic>` | Enable and manage multi-agent group chat, turn limits, and roundtable discussions |
-| `/task` / `/dest` | Create, test-run, pause, resume, or delete scheduled tasks and bind per-task group/topic destinations (`/dest bind <name>`, `/task dest <id> <name\|here\|dm>`) |
+| `/voice [auto\|on\|tutor\|off]` | Switch two-way voice intercom and spoken-English tutor mode (outbound sentence TTS requires standard `TTS_API_KEY`) |
+| `/group` | Enable and manage human-directed `@mention` multi-agent group chat and cross-provider context isolation |
+| `/task` / `/dest` | Manage pure OS-driven scheduled reminders & script tasks and bind per-task group/topic destinations |
 | `/mcp` | List, diagnose (`doctor`), add, enable/disable, or remove MCP servers |
-| `/usage` / `/quota` | Check remaining subscription allowance windows and recent token usage |
+| `/usage` / `/quota` | Check allowance windows, local rolling token ledger (Today / 7d / 30d), and recent turn token usage |
 | `/dir` / `/shell` | Manage sandbox writable directory allowlists / toggle server shell execution permission (high-risk operations prompt interactive `/approve` buttons) |
 | `/stop` / `/reset` | Abort the active turn and queued messages / clear current conversation context and session-scoped risk grants |
 

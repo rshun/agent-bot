@@ -61,30 +61,36 @@ func TestLoadSlackFeishuDingTalkStandaloneAndCombined(t *testing.T) {
 		t.Fatal("expected error when SLACK_ALLOWED_USER_IDS is missing")
 	}
 
+	// Multi-user whitelist is rejected for AI terms compliance.
 	t.Setenv("SLACK_ALLOWED_USER_IDS", "U01ABC,U02DEF")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when SLACK_ALLOWED_USER_IDS lists multiple users")
+	}
+
+	t.Setenv("SLACK_ALLOWED_USER_IDS", "U01ABC")
 	t.Setenv("SLACK_ADMIN_USER_IDS", "U01ABC")
-	t.Setenv("SLACK_ALLOWED_GROUP_IDS", "C01CHAN")
+	t.Setenv("SLACK_ALLOWED_GROUP_IDS", "C01CHAN,C02CHAN")
 	t.Setenv("FEISHU_APP_ID", "cli_placeholder")
 	t.Setenv("FEISHU_APP_SECRET", "feishu_secret_placeholder")
 	t.Setenv("FEISHU_BASE_URL", "https://open.larksuite.com/")
-	t.Setenv("FEISHU_ALLOWED_USER_IDS", "ou_12345,user_abc")
+	t.Setenv("FEISHU_ALLOWED_USER_IDS", "ou_12345")
 	t.Setenv("FEISHU_ALLOWED_GROUP_IDS", "oc_group1")
 	t.Setenv("DINGTALK_APP_KEY", "ding_key_placeholder")
 	t.Setenv("DINGTALK_APP_SECRET", "ding_secret_placeholder")
-	t.Setenv("DINGTALK_ALLOWED_USER_IDS", "staff_001,$:LWCP_v1:$abc")
+	t.Setenv("DINGTALK_ALLOWED_USER_IDS", "$:LWCP_v1:$abc")
 	t.Setenv("DINGTALK_ALLOWED_GROUP_IDS", "cidGroup123==")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.SlackBotToken != "xoxb-placeholder" || cfg.SlackAppToken != "xapp-placeholder" || len(cfg.SlackUsers) != 2 {
+	if cfg.SlackBotToken != "xoxb-placeholder" || cfg.SlackAppToken != "xapp-placeholder" || len(cfg.SlackUsers) != 1 || len(cfg.SlackGroups) != 2 {
 		t.Fatalf("unexpected Slack config: %#v", cfg)
 	}
-	if cfg.FeishuAppID != "cli_placeholder" || cfg.FeishuBaseURL != "https://open.larksuite.com" || len(cfg.FeishuUsers) != 2 {
+	if cfg.FeishuAppID != "cli_placeholder" || cfg.FeishuBaseURL != "https://open.larksuite.com" || len(cfg.FeishuUsers) != 1 {
 		t.Fatalf("unexpected Feishu config: %#v", cfg)
 	}
-	if cfg.DingTalkClientID != "ding_key_placeholder" || cfg.DingTalkRobotCode != "ding_key_placeholder" || len(cfg.DingTalkUsers) != 2 {
+	if cfg.DingTalkClientID != "ding_key_placeholder" || cfg.DingTalkRobotCode != "ding_key_placeholder" || len(cfg.DingTalkUsers) != 1 {
 		t.Fatalf("unexpected DingTalk config: %#v", cfg)
 	}
 }
@@ -171,15 +177,20 @@ func TestLoadEngineRoutingAndLegacyEnvCompat(t *testing.T) {
 	}
 }
 
-func TestLoadDiscordStripsBotPrefixAndAdminIDs(t *testing.T) {
+func TestLoadDiscordStripsBotPrefixAndSingleOwnerEnforcement(t *testing.T) {
 	clearEngineEnvs(t)
 	t.Setenv("BOT_ENGINE", "grok")
 	t.Setenv("TELEGRAM_BOT_TOKEN", "placeholder-tg")
 	t.Setenv("ALLOWED_USER_IDS", "10,20")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when ALLOWED_USER_IDS lists multiple users")
+	}
+
+	t.Setenv("ALLOWED_USER_IDS", "10")
 	t.Setenv("ADMIN_USER_IDS", "10")
 	t.Setenv("DISCORD_BOT_TOKEN", "Bot abc.def")
-	t.Setenv("DISCORD_ALLOWED_USER_IDS", "99,100")
-	t.Setenv("DISCORD_ADMIN_USER_IDS", "100")
+	t.Setenv("DISCORD_ALLOWED_USER_IDS", "100")
+	t.Setenv("DISCORD_ADMIN_USER_IDS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -193,6 +204,11 @@ func TestLoadDiscordStripsBotPrefixAndAdminIDs(t *testing.T) {
 	}
 	if _, ok := cfg.DiscordAdmins["100"]; !ok || len(cfg.DiscordAdmins) != 1 {
 		t.Fatalf("DiscordAdmins=%#v", cfg.DiscordAdmins)
+	}
+
+	t.Setenv("ADMIN_USER_IDS", "20")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when ADMIN_USER_IDS differs from owner ID")
 	}
 
 	t.Setenv("ADMIN_USER_IDS", "not-a-number")
@@ -313,9 +329,13 @@ func TestLoadGroupAndSTTSettings(t *testing.T) {
 	t.Setenv("DISCORD_ALLOWED_GROUP_IDS", "1122334455")
 	t.Setenv("GROUP_BUS_DIR", "/var/lib/agent-bot-group")
 	t.Setenv("GROUP_MAX_TURNS", "6")
-	t.Setenv("GROUP_MODE", "mention")
+	t.Setenv("GROUP_MODE", "")
+	t.Setenv("GROUP_TRAINING_OPT_OUT", "true")
 	t.Setenv("STT_API_KEY", "placeholder-stt-key")
 	t.Setenv("STT_MODEL", "whisper-large-v3-turbo")
+	t.Setenv("TTS_API_KEY", "placeholder-tts-key")
+	t.Setenv("TTS_MODEL", "tts-1")
+	t.Setenv("TTS_VOICE", "nova")
 
 	cfg, err := Load()
 	if err != nil {
@@ -324,8 +344,13 @@ func TestLoadGroupAndSTTSettings(t *testing.T) {
 	if _, ok := cfg.TelegramGroups["-100123456"]; !ok {
 		t.Fatalf("missing negative Telegram group ID: %#v", cfg.TelegramGroups)
 	}
-	if !cfg.DiscordEnableGroups || cfg.GroupMaxTurns != 6 || cfg.GroupMode != "mention" || cfg.STTAPIKey != "placeholder-stt-key" {
-		t.Fatalf("unexpected group/STT config: %#v", cfg)
+	if !cfg.DiscordEnableGroups || cfg.GroupMaxTurns != 6 || cfg.GroupMode != "mention" || !cfg.GroupTrainingOptOut || cfg.STTAPIKey != "placeholder-stt-key" || cfg.TTSAPIKey != "placeholder-tts-key" || cfg.TTSVoice != "nova" {
+		t.Fatalf("unexpected group/STT/TTS config: %#v", cfg)
+	}
+
+	t.Setenv("GROUP_MODE", "roundtable")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when GROUP_MODE=roundtable")
 	}
 }
 

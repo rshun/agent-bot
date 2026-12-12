@@ -307,8 +307,6 @@ func main() {
 			AuthPath:     cfg.AuthPath,
 			DefaultModel: cfg.DefaultModel,
 			ModelsList:   cfg.CandidateModels,
-			BillingURL:   cfg.BillingURL,
-			UserURL:      cfg.UserURL,
 			Timeout:      cfg.EngineTimeout,
 			IdleTimeout:  cfg.EngineIdleTimeout,
 			MaxTurns:     cfg.EngineMaxTurns,
@@ -319,53 +317,55 @@ func main() {
 		if mcpEng, ok := eng.(engine.MCPEngine); ok {
 			mcpEng.ResetLeader(context.Background())
 		}
-	}
-	if persistedModel, ok := core.ApplyPersistedDefaultModel(context.Background(), eng, db); ok {
-		cfg.DefaultModel = persistedModel
-	} else if cfg.AutoDefaultModel {
-		cfg.DefaultModel = core.ResolveStartupDefaultModel(context.Background(), eng, db, cfg.DefaultModel, core.DefaultStartupModelProbeTimeout)
+		if persistedModel, ok := core.ApplyPersistedDefaultModel(context.Background(), eng, db); ok {
+			cfg.DefaultModel = persistedModel
+		} else if cfg.AutoDefaultModel {
+			cfg.DefaultModel = core.ResolveStartupDefaultModel(context.Background(), eng, db, cfg.DefaultModel, core.DefaultStartupModelProbeTimeout)
+		}
 	}
 
-	// The local MCP server lets the CLI act on the chat during a turn. Chat keeps working without it.
+	// The local MCP server lets the CLI act on the chat during a turn. One-shot OS scheduled task runs never invoke AI CLI.
 	var actionsForSvc *actions.Server
-	if actionsSrv, err := actions.Listen("127.0.0.1:0"); err != nil {
-		slog.Error("actions listen; chat actions are off", "err", err)
-	} else {
-		switch cfg.Engine {
-		case "antigravity":
-			switch err := actions.WriteAntigravityMCPConfig(workspace, botBin, actionsSrv.Port()); {
-			case err == nil:
-				actionsForSvc = actionsSrv
-			case errors.Is(err, actions.ErrUnmanaged):
-				slog.Warn("workspace .agents/mcp_config.json was not written by the bot; chat actions are off", "dir", workspace)
-			default:
-				slog.Error("write antigravity mcp config; chat actions are off", "err", err)
-			}
-		case "opencode":
-			switch err := actions.WriteOpenCodeMCPConfig(workspace, botBin, actionsSrv.Port()); {
-			case err == nil:
-				if opencodeClient != nil {
-					opencodeClient.MCPURL = fmt.Sprintf("http://127.0.0.1:%d/mcp", actionsSrv.Port())
+	if !isTaskRun {
+		if actionsSrv, err := actions.Listen("127.0.0.1:0"); err != nil {
+			slog.Error("actions listen; chat actions are off", "err", err)
+		} else {
+			switch cfg.Engine {
+			case "antigravity":
+				switch err := actions.WriteAntigravityMCPConfig(workspace, botBin, actionsSrv.Port()); {
+				case err == nil:
+					actionsForSvc = actionsSrv
+				case errors.Is(err, actions.ErrUnmanaged):
+					slog.Warn("workspace .agents/mcp_config.json was not written by the bot; chat actions are off", "dir", workspace)
+				default:
+					slog.Error("write antigravity mcp config; chat actions are off", "err", err)
 				}
-				actionsForSvc = actionsSrv
-			case errors.Is(err, actions.ErrUnmanaged):
-				slog.Warn("workspace opencode.json was not written by the bot; chat actions are off", "dir", workspace)
+			case "opencode":
+				switch err := actions.WriteOpenCodeMCPConfig(workspace, botBin, actionsSrv.Port()); {
+				case err == nil:
+					if opencodeClient != nil {
+						opencodeClient.MCPURL = fmt.Sprintf("http://127.0.0.1:%d/mcp", actionsSrv.Port())
+					}
+					actionsForSvc = actionsSrv
+				case errors.Is(err, actions.ErrUnmanaged):
+					slog.Warn("workspace opencode.json was not written by the bot; chat actions are off", "dir", workspace)
+				default:
+					slog.Error("write opencode mcp config; chat actions are off", "err", err)
+				}
 			default:
-				slog.Error("write opencode mcp config; chat actions are off", "err", err)
+				cfgPath := filepath.Join(workspace, "."+cfg.Engine, "config.toml")
+				switch err := actions.WriteConfigForEngine(cfgPath, actionsSrv.Port(), cfg.Engine); {
+				case err == nil:
+					actionsForSvc = actionsSrv
+				case errors.Is(err, actions.ErrUnmanaged):
+					slog.Warn("workspace engine config.toml was not written by the bot; chat actions are off", "path", cfgPath)
+				default:
+					slog.Error("write engine config; chat actions are off", "err", err)
+				}
 			}
-		default:
-			cfgPath := filepath.Join(workspace, "."+cfg.Engine, "config.toml")
-			switch err := actions.WriteConfigForEngine(cfgPath, actionsSrv.Port(), cfg.Engine); {
-			case err == nil:
-				actionsForSvc = actionsSrv
-			case errors.Is(err, actions.ErrUnmanaged):
-				slog.Warn("workspace engine config.toml was not written by the bot; chat actions are off", "path", cfgPath)
-			default:
-				slog.Error("write engine config; chat actions are off", "err", err)
+			if actionsForSvc == nil {
+				_ = actionsSrv.Close()
 			}
-		}
-		if actionsForSvc == nil {
-			_ = actionsSrv.Close()
 		}
 	}
 	if actionsForSvc != nil {
@@ -388,6 +388,15 @@ func main() {
 			APIKey:   cfg.STTAPIKey,
 			Model:    cfg.STTModel,
 			Language: cfg.STTLanguage,
+		}
+	}
+	var synthesizer *media.Synthesizer
+	if cfg.TTSAPIKey != "" || cfg.TTSBaseURL != "" || cfg.TTSModel != "" || cfg.TTSVoice != "" {
+		synthesizer = &media.Synthesizer{
+			TTSBaseURL: cfg.TTSBaseURL,
+			TTSAPIKey:  cfg.TTSAPIKey,
+			TTSModel:   cfg.TTSModel,
+			TTSVoice:   cfg.TTSVoice,
 		}
 	}
 	var groupBus *group.Bus
@@ -422,7 +431,9 @@ func main() {
 		GroupBus:            groupBus,
 		GroupMaxTurns:       cfg.GroupMaxTurns,
 		GroupMode:           cfg.GroupMode,
+		GroupTrainingOptOut: cfg.GroupTrainingOptOut,
 		Transcriber:         transcriber,
+		Synthesizer:         synthesizer,
 		QueueLimit:          cfg.QueueLimit,
 		Version:             cfg.Version,
 		WebSearch:           cfg.WebSearch,

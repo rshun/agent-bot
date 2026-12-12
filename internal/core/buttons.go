@@ -470,40 +470,19 @@ func voiceModeButtons(current string) [][]platform.Button {
 	}
 }
 
-func groupControlButtons(enabled bool, mode string, maxTurns int) [][]platform.Button {
+func groupControlButtons(enabled bool, _ string, _ int) [][]platform.Button {
 	toggle := platform.Button{Label: "🟢 开启本群互聊", Command: "/group on", Style: platform.ButtonSuccess}
 	if enabled {
 		toggle = platform.Button{Label: "🔴 暂停本群互聊", Command: "/group off", Style: platform.ButtonDanger}
 	}
-	roundStyle, mentionStyle := platform.ButtonSecondary, platform.ButtonSecondary
-	roundLabel, mentionLabel := "🔄 圆桌接力", "🎯 仅点名触发"
-	if mode == "mention" {
-		mentionStyle = platform.ButtonSuccess
-		mentionLabel = "✓ 🎯 仅点名触发"
-	} else {
-		roundStyle = platform.ButtonSuccess
-		roundLabel = "✓ 🔄 圆桌接力"
-	}
 	return [][]platform.Button{
 		{
 			toggle,
-			{Label: "⏹ 停止当前讨论", Command: "/stop", Style: platform.ButtonSecondary},
+			{Label: "⏹ 停止当前发言", Command: "/stop", Style: platform.ButtonSecondary},
 		},
 		{
-			{Label: roundLabel, Command: "/group mode roundtable", Style: roundStyle},
-			{Label: mentionLabel, Command: "/group mode mention", Style: mentionStyle},
-		},
-		{
-			{Label: fmt.Sprintf("🔢 轮数上限 (%d→4)", maxTurns), Command: "/group max 4", Style: platform.ButtonSecondary},
-			{Label: "🔢 轮数上限 (6)", Command: "/group max 6", Style: platform.ButtonSecondary},
+			{Label: "✓ 🎯 人工 @点名触发", Command: "/group mode mention", Style: platform.ButtonSuccess},
 			{Label: "🧹 清空群上下文", Command: "/reset", Style: platform.ButtonSecondary},
 		},
 	}
-}
-
-func groupContinueButtons() [][]platform.Button {
-	return [][]platform.Button{{
-		{Label: "▶️ 继续讨论 3 轮", Command: "/group continue 3", Style: platform.ButtonPrimary},
-		{Label: "⏹ 结束本轮", Command: "/stop", Style: platform.ButtonSecondary},
-	}}
 }

@@ -42,12 +42,19 @@ func TestDetectorWindowsLocationsAndTargetNames(t *testing.T) {
 	localApp := filepath.Join(tmp, "LocalAppData")
 	appData := filepath.Join(tmp, "AppData")
 
-	// 1. Simulate Microsoft Store Codex bundled binary
-	codexStoreBin := filepath.Join(localApp, "Packages", "OpenAI.Codex_2p2nqsd0c76g0", "LocalCache", "Local", "OpenAI", "Codex", "bin", "codex.exe")
-	if err := os.MkdirAll(filepath.Dir(codexStoreBin), 0o755); err != nil {
+	// 1. Official standalone npm Codex CLI is detected, while bundled Store/VSCode extension paths are ignored for compliance.
+	codexNPM := filepath.Join(appData, "npm", "codex.cmd")
+	if err := os.MkdirAll(filepath.Dir(codexNPM), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(codexStoreBin, []byte("MZ-fake-codex"), 0o755); err != nil {
+	if err := os.WriteFile(codexNPM, []byte("@echo off"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexVSCodeExt := filepath.Join(home, ".vscode", "extensions", "openai.chatgpt-1.0.0", "bin", "windows-x86_64", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(codexVSCodeExt), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexVSCodeExt, []byte("MZ-ext-codex"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,8 +86,8 @@ func TestDetectorWindowsLocationsAndTargetNames(t *testing.T) {
 			return "", errors.New("not in PATH")
 		},
 		ProbeVersion: func(ctx context.Context, binPath string) string {
-			if strings.Contains(binPath, "codex.exe") {
-				return "codex-cli 0.128.0"
+			if binPath == codexNPM {
+				return "codex-cli 0.177.1"
 			}
 			return "1.0.0"
 		},
@@ -96,8 +103,8 @@ func TestDetectorWindowsLocationsAndTargetNames(t *testing.T) {
 		byID[item.Spec.ID] = item
 	}
 
-	if c := byID["codex"]; !c.Found || c.BinPath != codexStoreBin || c.Version != "codex-cli 0.128.0" || c.TargetBinary != "codex-bot-windows-amd64.exe" {
-		t.Fatalf("unexpected codex detection: %+v", c)
+	if c := byID["codex"]; !c.Found || c.BinPath != codexNPM || c.Version != "codex-cli 0.177.1" || c.TargetBinary != "codex-bot-windows-amd64.exe" {
+		t.Fatalf("unexpected codex detection (expected official npm CLI): %+v", c)
 	}
 	if a := byID["agy"]; a.Found || !a.DesktopAppOnly || a.TargetBinary != "agy-bot-windows-amd64.exe" {
 		t.Fatalf("expected agy DesktopAppOnly=true and TargetBinary=agy-bot-windows-amd64.exe, got %+v", a)

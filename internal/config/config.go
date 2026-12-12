@@ -18,8 +18,6 @@ const (
 	defaultCodexModel       = "gpt-5.4"
 	defaultAntigravityModel = "gemini-4-hydrogen-medium"
 	defaultOpenCodeModel    = "openai/gpt-5.4"
-	defaultBilling          = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
-	defaultUserURL          = "https://cli-chat-proxy.grok.com/v1/user?include=subscription"
 	defaultUpgradeRepo      = "rshun/agent-bot"
 )
 
@@ -63,8 +61,6 @@ type Config struct {
 	EngineBin            string
 	EngineHome           string
 	AuthPath             string
-	BillingURL           string
-	UserURL              string
 	EngineTimeout        time.Duration
 	EngineIdleTimeout    time.Duration
 	EngineMaxTurns       int
@@ -95,7 +91,12 @@ type Config struct {
 	STTBaseURL  string
 	STTModel    string
 	STTLanguage string
-	// Group* configures multi-agent group chats and the shared local SQLite WAL group bus.
+	// TTS* configures optional OpenAI-compatible text-to-speech (/v1/audio/speech) for outbound voice synthesis.
+	TTSAPIKey  string
+	TTSBaseURL string
+	TTSModel   string
+	TTSVoice   string
+	// Group* configures human-directed multi-agent group chats and the shared local SQLite WAL group bus.
 	GroupBusDir         string
 	TelegramGroups      map[string]struct{}
 	DiscordGroups       map[string]struct{}
@@ -105,6 +106,7 @@ type Config struct {
 	DiscordEnableGroups bool
 	GroupMaxTurns       int
 	GroupMode           string
+	GroupTrainingOptOut bool
 	Version             string
 }
 
@@ -127,7 +129,7 @@ func resolveEngine() (string, error) {
 		if firstNonEmptyEnv("OPENCODE_BIN", "OPENCODE_MODEL", "OPENCODE_MODELS", "OPENCODE_HOME", "OPENCODE_AUTH_PATH") != "" {
 			return "opencode", nil
 		}
-		if firstNonEmptyEnv("GROK_BIN", "GROK_MODEL", "GROK_MODELS", "GROK_HOME", "GROK_AUTH_PATH", "GROK_BILLING_URL", "GROK_USER_URL") != "" {
+		if firstNonEmptyEnv("GROK_BIN", "GROK_MODEL", "GROK_MODELS", "GROK_HOME", "GROK_AUTH_PATH") != "" {
 			return "grok", nil
 		}
 		if strings.EqualFold(strings.TrimSpace(os.Getenv("USER")), "codex") || strings.EqualFold(strings.TrimSpace(os.Getenv("LOGNAME")), "codex") {
@@ -224,12 +226,16 @@ func Load() (Config, error) {
 	var desktopUsers map[string]struct{}
 	var desktopAdmins map[string]struct{}
 	if token != "" {
-		rawUsers := firstNonEmptyEnv("ALLOWED_USER_IDS", "ALLOWED_USER_ID")
-		allowed, err = parseUsers(rawUsers, "ALLOWED_USER_IDS", "Telegram")
+		rawUsers := firstNonEmptyEnv("ALLOWED_USER_ID", "ALLOWED_USER_IDS")
+		allowed, err = parseUsers(rawUsers, "ALLOWED_USER_ID", "Telegram")
 		if err != nil {
 			return Config{}, err
 		}
 		tgAdmins, err = parseOptionalUsers(os.Getenv("ADMIN_USER_IDS"), "ADMIN_USER_IDS", "Telegram")
+		if err != nil {
+			return Config{}, err
+		}
+		tgAdmins, err = validateSingleOwnerAdmin(allowed, tgAdmins, "ADMIN_USER_IDS")
 		if err != nil {
 			return Config{}, err
 		}
@@ -239,12 +245,16 @@ func Load() (Config, error) {
 		}
 	}
 	if discordToken != "" {
-		rawUsers := firstNonEmptyEnv("DISCORD_ALLOWED_USER_IDS", "DISCORD_ALLOWED_USER_ID")
-		discordUsers, err = parseUsers(rawUsers, "DISCORD_ALLOWED_USER_IDS", "Discord")
+		rawUsers := firstNonEmptyEnv("DISCORD_ALLOWED_USER_ID", "DISCORD_ALLOWED_USER_IDS")
+		discordUsers, err = parseUsers(rawUsers, "DISCORD_ALLOWED_USER_ID", "Discord")
 		if err != nil {
 			return Config{}, err
 		}
 		discordAdmins, err = parseOptionalUsers(os.Getenv("DISCORD_ADMIN_USER_IDS"), "DISCORD_ADMIN_USER_IDS", "Discord")
+		if err != nil {
+			return Config{}, err
+		}
+		discordAdmins, err = validateSingleOwnerAdmin(discordUsers, discordAdmins, "DISCORD_ADMIN_USER_IDS")
 		if err != nil {
 			return Config{}, err
 		}
@@ -254,8 +264,8 @@ func Load() (Config, error) {
 		}
 	}
 	if slackBotToken != "" {
-		rawUsers := firstNonEmptyEnv("SLACK_ALLOWED_USER_IDS", "SLACK_ALLOWED_USER_ID")
-		slackUsers, err = parseStringIDs(rawUsers, "SLACK_ALLOWED_USER_IDS", "Slack")
+		rawUsers := firstNonEmptyEnv("SLACK_ALLOWED_USER_ID", "SLACK_ALLOWED_USER_IDS")
+		slackUsers, err = parseStringIDs(rawUsers, "SLACK_ALLOWED_USER_ID", "Slack")
 		if err != nil {
 			return Config{}, err
 		}
@@ -263,14 +273,18 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		slackGroups, err = parseOptionalStringIDs(os.Getenv("SLACK_ALLOWED_GROUP_IDS"), "SLACK_ALLOWED_GROUP_IDS", "Slack")
+		slackAdmins, err = validateSingleOwnerAdmin(slackUsers, slackAdmins, "SLACK_ADMIN_USER_IDS")
+		if err != nil {
+			return Config{}, err
+		}
+		slackGroups, err = parseOptionalGroupStringIDs(os.Getenv("SLACK_ALLOWED_GROUP_IDS"), "SLACK_ALLOWED_GROUP_IDS", "Slack")
 		if err != nil {
 			return Config{}, err
 		}
 	}
 	if feishuAppID != "" {
-		rawUsers := firstNonEmptyEnv("FEISHU_ALLOWED_USER_IDS", "FEISHU_ALLOWED_USER_ID")
-		feishuUsers, err = parseStringIDs(rawUsers, "FEISHU_ALLOWED_USER_IDS", "Feishu")
+		rawUsers := firstNonEmptyEnv("FEISHU_ALLOWED_USER_ID", "FEISHU_ALLOWED_USER_IDS")
+		feishuUsers, err = parseStringIDs(rawUsers, "FEISHU_ALLOWED_USER_ID", "Feishu")
 		if err != nil {
 			return Config{}, err
 		}
@@ -278,14 +292,18 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		feishuGroups, err = parseOptionalStringIDs(os.Getenv("FEISHU_ALLOWED_GROUP_IDS"), "FEISHU_ALLOWED_GROUP_IDS", "Feishu")
+		feishuAdmins, err = validateSingleOwnerAdmin(feishuUsers, feishuAdmins, "FEISHU_ADMIN_USER_IDS")
+		if err != nil {
+			return Config{}, err
+		}
+		feishuGroups, err = parseOptionalGroupStringIDs(os.Getenv("FEISHU_ALLOWED_GROUP_IDS"), "FEISHU_ALLOWED_GROUP_IDS", "Feishu")
 		if err != nil {
 			return Config{}, err
 		}
 	}
 	if dingTalkClientID != "" {
-		rawUsers := firstNonEmptyEnv("DINGTALK_ALLOWED_USER_IDS", "DINGTALK_ALLOWED_USER_ID")
-		dingTalkUsers, err = parseStringIDs(rawUsers, "DINGTALK_ALLOWED_USER_IDS", "DingTalk")
+		rawUsers := firstNonEmptyEnv("DINGTALK_ALLOWED_USER_ID", "DINGTALK_ALLOWED_USER_IDS")
+		dingTalkUsers, err = parseStringIDs(rawUsers, "DINGTALK_ALLOWED_USER_ID", "DingTalk")
 		if err != nil {
 			return Config{}, err
 		}
@@ -293,17 +311,21 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		dingTalkGroups, err = parseOptionalStringIDs(os.Getenv("DINGTALK_ALLOWED_GROUP_IDS"), "DINGTALK_ALLOWED_GROUP_IDS", "DingTalk")
+		dingTalkAdmins, err = validateSingleOwnerAdmin(dingTalkUsers, dingTalkAdmins, "DINGTALK_ADMIN_USER_IDS")
+		if err != nil {
+			return Config{}, err
+		}
+		dingTalkGroups, err = parseOptionalGroupStringIDs(os.Getenv("DINGTALK_ALLOWED_GROUP_IDS"), "DINGTALK_ALLOWED_GROUP_IDS", "DingTalk")
 		if err != nil {
 			return Config{}, err
 		}
 	}
 	if desktopListen != "" {
-		rawUsers := firstNonEmptyEnv("DESKTOP_ALLOWED_USER_IDS", "DESKTOP_USER_ID")
+		rawUsers := firstNonEmptyEnv("DESKTOP_USER_ID", "DESKTOP_ALLOWED_USER_IDS")
 		if rawUsers == "" {
 			rawUsers = "local-user"
 		}
-		desktopUsers, err = parseStringIDs(rawUsers, "DESKTOP_ALLOWED_USER_IDS", "Desktop")
+		desktopUsers, err = parseStringIDs(rawUsers, "DESKTOP_USER_ID", "Desktop")
 		if err != nil {
 			return Config{}, err
 		}
@@ -311,8 +333,9 @@ func Load() (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		if len(desktopAdmins) == 0 {
-			desktopAdmins = desktopUsers
+		desktopAdmins, err = validateSingleOwnerAdmin(desktopUsers, desktopAdmins, "DESKTOP_ADMIN_USER_IDS")
+		if err != nil {
+			return Config{}, err
 		}
 	}
 
@@ -512,15 +535,6 @@ func Load() (Config, error) {
 		}
 	}
 
-	billing := strings.TrimSpace(os.Getenv("GROK_BILLING_URL"))
-	if billing == "" {
-		billing = defaultBilling
-	}
-	userURL := strings.TrimSpace(os.Getenv("GROK_USER_URL"))
-	if userURL == "" {
-		userURL = defaultUserURL
-	}
-
 	scriptDirs := parseScriptDirs(os.Getenv("SCRIPT_DIRS"), home)
 	scriptTimeout := 30 * time.Minute
 	if raw := strings.TrimSpace(os.Getenv("SCRIPT_TIMEOUT")); raw != "" {
@@ -561,6 +575,11 @@ func Load() (Config, error) {
 	sttModel := strings.TrimSpace(os.Getenv("STT_MODEL"))
 	sttLang := strings.TrimSpace(os.Getenv("STT_LANG"))
 
+	ttsAPIKey := strings.TrimSpace(os.Getenv("TTS_API_KEY"))
+	ttsBaseURL := strings.TrimSpace(os.Getenv("TTS_BASE_URL"))
+	ttsModel := strings.TrimSpace(os.Getenv("TTS_MODEL"))
+	ttsVoice := strings.TrimSpace(os.Getenv("TTS_VOICE"))
+
 	groupBusDir := strings.TrimSpace(os.Getenv("GROUP_BUS_DIR"))
 	groupMaxTurns := 4
 	if raw := strings.TrimSpace(os.Getenv("GROUP_MAX_TURNS")); raw != "" {
@@ -571,12 +590,17 @@ func Load() (Config, error) {
 	}
 	groupMode := strings.ToLower(strings.TrimSpace(os.Getenv("GROUP_MODE")))
 	switch groupMode {
-	case "", "roundtable":
-		groupMode = "roundtable"
-	case "mention", "at":
+	case "", "mention", "at":
 		groupMode = "mention"
 	default:
-		return Config{}, fmt.Errorf("GROUP_MODE must be \"roundtable\" or \"mention\"")
+		return Config{}, fmt.Errorf("GROUP_MODE must be \"mention\" (automatic roundtable polling is disabled for compliance)")
+	}
+	groupTrainingOptOut := false
+	if raw := strings.TrimSpace(os.Getenv("GROUP_TRAINING_OPT_OUT")); raw != "" {
+		groupTrainingOptOut, err = strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("GROUP_TRAINING_OPT_OUT must be true or false")
+		}
 	}
 	discordEnableGroups := len(discordGroups) > 0 || groupBusDir != ""
 	if raw := strings.TrimSpace(os.Getenv("DISCORD_ENABLE_GROUPS")); raw != "" {
@@ -625,8 +649,6 @@ func Load() (Config, error) {
 		EngineBin:            bin,
 		EngineHome:           engineHome,
 		AuthPath:             auth,
-		BillingURL:           billing,
-		UserURL:              userURL,
 		EngineTimeout:        timeout,
 		EngineIdleTimeout:    idleTimeout,
 		EngineMaxTurns:       maxTurns,
@@ -649,6 +671,10 @@ func Load() (Config, error) {
 		STTBaseURL:           sttBaseURL,
 		STTModel:             sttModel,
 		STTLanguage:          sttLang,
+		TTSAPIKey:            ttsAPIKey,
+		TTSBaseURL:           ttsBaseURL,
+		TTSModel:             ttsModel,
+		TTSVoice:             ttsVoice,
 		GroupBusDir:          groupBusDir,
 		TelegramGroups:       tgGroups,
 		DiscordGroups:        discordGroups,
@@ -658,6 +684,7 @@ func Load() (Config, error) {
 		DiscordEnableGroups:  discordEnableGroups,
 		GroupMaxTurns:        groupMaxTurns,
 		GroupMode:            groupMode,
+		GroupTrainingOptOut:  groupTrainingOptOut,
 	}, nil
 }
 
@@ -742,6 +769,18 @@ func parseOptionalGroupIDs(raw, envName, platformName string) (map[string]struct
 	return out, nil
 }
 
+func validateSingleOwnerAdmin(owner, admins map[string]struct{}, envName string) (map[string]struct{}, error) {
+	if len(admins) == 0 {
+		return owner, nil
+	}
+	for id := range admins {
+		if _, ok := owner[id]; !ok {
+			return nil, fmt.Errorf("%s must match the single configured owner user id", envName)
+		}
+	}
+	return admins, nil
+}
+
 func parseUsers(raw, envName, platformName string) (map[string]struct{}, error) {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
@@ -757,6 +796,9 @@ func parseUsers(raw, envName, platformName string) (map[string]struct{}, error) 
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%s is required", envName)
 	}
+	if len(out) > 1 {
+		return nil, fmt.Errorf("%s supports only a single owner %s user id (multi-user sharing is disabled for compliance)", envName, platformName)
+	}
 	return out, nil
 }
 
@@ -765,6 +807,24 @@ func parseOptionalStringIDs(raw, envName, platformName string) (map[string]struc
 		return nil, nil
 	}
 	return parseStringIDs(raw, envName, platformName)
+}
+
+func parseOptionalGroupStringIDs(raw, envName, platformName string) (map[string]struct{}, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			continue
+		}
+		if !validPlatformStringID(id) {
+			return nil, fmt.Errorf("%s contains %q, which is not a valid %s id", envName, id, platformName)
+		}
+		out[id] = struct{}{}
+	}
+	return out, nil
 }
 
 func parseStringIDs(raw, envName, platformName string) (map[string]struct{}, error) {
@@ -781,6 +841,9 @@ func parseStringIDs(raw, envName, platformName string) (map[string]struct{}, err
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%s is required", envName)
+	}
+	if len(out) > 1 {
+		return nil, fmt.Errorf("%s supports only a single owner %s id (multi-user sharing is disabled for compliance)", envName, platformName)
 	}
 	return out, nil
 }

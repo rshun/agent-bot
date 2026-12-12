@@ -273,13 +273,9 @@ func (b *Bus) migrate() error {
 	return err
 }
 
-func normalizeMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case ModeMention, "at":
-		return ModeMention
-	default:
-		return ModeRoundtable
-	}
+func normalizeMode(_ string) string {
+	// Compliance policy: group rooms operate strictly in human-directed @mention mode.
+	return ModeMention
 }
 
 func clampMaxTurns(n int) int {
@@ -530,7 +526,7 @@ func (b *Bus) SetRoomMode(ctx context.Context, platform, chatID, mode string, de
 func (b *Bus) SetRoomMaxTurns(ctx context.Context, platform, chatID string, maxTurns int) (RoomState, error) {
 	var st RoomState
 	err := b.withRawTx(ctx, func(tx *txConn) error {
-		if _, err := b.ensureRoomTx(tx, platform, chatID, false, ModeRoundtable, maxTurns); err != nil {
+		if _, err := b.ensureRoomTx(tx, platform, chatID, false, ModeMention, maxTurns); err != nil {
 			return err
 		}
 		clamped := clampMaxTurns(maxTurns)
@@ -556,7 +552,7 @@ func (b *Bus) ExtendBudget(ctx context.Context, platform, chatID string, extra i
 	}
 	var st RoomState
 	err := b.withRawTx(ctx, func(tx *txConn) error {
-		cur, err := b.ensureRoomTx(tx, platform, chatID, false, ModeRoundtable, DefaultMaxTurns)
+		cur, err := b.ensureRoomTx(tx, platform, chatID, false, ModeMention, DefaultMaxTurns)
 		if err != nil {
 			return err
 		}
@@ -597,7 +593,7 @@ func (b *Bus) StopRoom(ctx context.Context, platform, chatID string) (RoomState,
 		hadWork bool
 	)
 	err := b.withRawTx(ctx, func(tx *txConn) error {
-		cur, err := b.ensureRoomTx(tx, platform, chatID, false, ModeRoundtable, DefaultMaxTurns)
+		cur, err := b.ensureRoomTx(tx, platform, chatID, false, ModeMention, DefaultMaxTurns)
 		if err != nil {
 			return err
 		}
@@ -731,7 +727,7 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 		inserted bool
 	)
 	err := b.withRawTx(ctx, func(tx *txConn) error {
-		if _, err := b.ensureRoomTx(tx, platform, chatID, false, ModeRoundtable, DefaultMaxTurns); err != nil {
+		if _, err := b.ensureRoomTx(tx, platform, chatID, false, ModeMention, DefaultMaxTurns); err != nil {
 			return err
 		}
 		if extMsgID != "" {
@@ -760,9 +756,7 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 						UPDATE group_messages SET mentions_json = ? WHERE id = ?
 					`, string(mBytes), existingID)
 				}
-				if forceDiscuss {
-					_, _ = tx.Exec(`UPDATE group_rooms SET round_force_all = 1 WHERE platform = ? AND chat_id = ?`, platform, chatID)
-				}
+				_ = forceDiscuss
 				out = Message{
 					ID:         existingID,
 					Platform:   platform,
@@ -793,15 +787,12 @@ func (b *Bus) RecordUserMessage(ctx context.Context, platform, chatID, extMsgID,
 		if err != nil {
 			return err
 		}
-		forceInt := 0
-		if forceDiscuss {
-			forceInt = 1
-		}
+		_ = forceDiscuss
 		if _, err := tx.Exec(`
 			UPDATE group_rooms
-			SET turn_count = 0, round_force_all = ?, updated_ms = ?
+			SET turn_count = 0, round_force_all = 0, updated_ms = ?
 			WHERE platform = ? AND chat_id = ?
-		`, forceInt, nowMS, platform, chatID); err != nil {
+		`, nowMS, platform, chatID); err != nil {
 			return err
 		}
 		inserted = true
@@ -887,63 +878,20 @@ func (b *Bus) TryAcquireTurn(ctx context.Context, platform, chatID, agentID stri
 			sort.Slice(peers, func(i, j int) bool { return peers[i].AgentID < peers[j].AgentID })
 		}
 
-		latestTargets := resolveMentionedAgents(latest, peers)
+		// Strict human-directed @mention policy: only explicit @mentions in the human owner's latest message
+		// may trigger an agent turn (at most once per human message). Agent-to-agent @mentions and automatic
+		// roundtable polling are never executed.
 		userTargets := resolveMentionedAgents(lastUserMsg, peers)
-		if len(latestTargets) > 0 {
-			if !containsString(latestTargets, agentID) {
+		if len(userTargets) == 0 || !containsString(userTargets, agentID) || lastRepliedID >= lastUserID {
+			return nil
+		}
+		for _, otherID := range userTargets {
+			if otherID == agentID {
+				break
+			}
+			_, otherReplied, cErr := loadCursorTx(tx, platform, chatID, otherID)
+			if cErr == nil && otherReplied < lastUserID {
 				return nil
-			}
-			// Deterministic ordering among co-mentioned agents: wait if an earlier mentioned peer hasn't evaluated latest.ID yet.
-			for _, otherID := range latestTargets {
-				if otherID == agentID {
-					break
-				}
-				_, otherReplied, cErr := loadCursorTx(tx, platform, chatID, otherID)
-				if cErr == nil && otherReplied < latest.ID {
-					return nil
-				}
-			}
-		} else if !room.RoundForceAll && len(userTargets) > 0 {
-			// When the user's latest message explicitly @mentioned specific bot(s), restrict this round
-			// strictly to those mentioned bot(s) even in roundtable mode (unless an agent reply above
-			// actively @mentioned another peer in latestTargets to hand off the baton).
-			if !containsString(userTargets, agentID) || lastRepliedID >= lastUserID {
-				return nil
-			}
-			for _, otherID := range userTargets {
-				if otherID == agentID {
-					break
-				}
-				_, otherReplied, cErr := loadCursorTx(tx, platform, chatID, otherID)
-				if cErr == nil && otherReplied < lastUserID {
-					return nil
-				}
-			}
-		} else {
-			if room.Mode == ModeMention && !room.RoundForceAll {
-				return nil
-			}
-			// Roundtable mode: each active peer speaks at most once per human message unless explicitly @mentioned later.
-			spokeThisRound, sErr := hasSpokenSinceTx(tx, platform, chatID, agentID, lastUserID)
-			if sErr != nil {
-				return sErr
-			}
-			if spokeThisRound {
-				return nil
-			}
-			// Deterministic turn order: let lower-ordered active peers take their turn on this round first.
-			for _, p := range peers {
-				if p.AgentID == agentID {
-					break
-				}
-				otherSpoke, _ := hasSpokenSinceTx(tx, platform, chatID, p.AgentID, lastUserID)
-				if otherSpoke {
-					continue
-				}
-				_, otherReplied, _ := loadCursorTx(tx, platform, chatID, p.AgentID)
-				if otherReplied < latest.ID {
-					return nil
-				}
 			}
 		}
 

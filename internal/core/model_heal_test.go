@@ -339,7 +339,7 @@ func TestGroupChatModelSelfHealSeamless(t *testing.T) {
 			Engine:        eng,
 			GroupBus:      bus,
 			GroupMaxTurns: 4,
-			GroupMode:     group.ModeRoundtable,
+			GroupMode:     group.ModeMention,
 			AllowedUsers:  map[string]map[string]struct{}{platform.Telegram: {"u1": {}}},
 			AllowedGroups: map[string]map[string]struct{}{platform.Telegram: {groupID: {}}},
 			BotProfiles:   map[string]group.PeerInfo{platform.Telegram: {BotUsername: "codex_bot"}},
@@ -354,7 +354,7 @@ func TestGroupChatModelSelfHealSeamless(t *testing.T) {
 			UserID:      "u1",
 			SenderName:  "Alice",
 			IsGroup:     true,
-			Text:        "大家怎么看？",
+			Text:        "@codex_bot 大家怎么看？",
 			TextMessage: true,
 		}, replier)
 

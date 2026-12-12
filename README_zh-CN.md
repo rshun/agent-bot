@@ -20,9 +20,9 @@
 - **同引擎绑定会话导出/导入与轻量操作审计 (`/export` / `/import` / `/audit`)**：
   - `/export` 一键将脱敏后的对话导出为带 YAML Frontmatter 的 `.agentbot.md` 文件发回聊天；`/import` **严格强制同引擎绑定**（`codex` 导出的记录仅允许 `codex` 导入，`antigravity` 导出的仅允许 `antigravity` 导入），支持本机原生会话直接激活与跨机器上下文种子无缝续聊，且绝不自动越权开启 `/shell` 或 `/dir`。
   - 自动脱敏记录 Bot 执行过的写文件、Shell 命令、权限开关、项目切换、全局模型变更与高风险审批决策，随时通过 `/audit [today|shell|write|perm|project|approval|export]` 查询或导出审计报告。
-- **多模态与双向语音外教**：支持图片/文档上传理解、入站语音条识别（对接 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、发语音默认「文字+语音」双回与 `/tutor` 随身英语口语纠错外教模式，以及标准美音/英音语音合成条（`agentbot__pronounce`）、AI 生图与合规联网配图（`agentbot__send_web_image`）。
-- **多 Agent 群聊圆桌互通 (`/group`) 与异步后台任务 (`/bg`)**：内置基于 SQLite WAL 的本地共享群组总线（`GROUP_BUS_DIR`），破除 Telegram 群内 Bot 互不可见限制，支持四引擎在同一群/话题内智能圆桌或 `@` 点名接力讨论；长耗时任务可通过 `/bg` 转入后台异步运行，跑完自动推送且支持引用回复多轮交互。
-- **系统原生定时任务与按条独立话题推送 (`/task` / `/dest`)**：自动对接 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler`，支持一日多时段（如 `每天 09:30, 15:00`）、单平台定向推送（`-p tg|dc|slack|feishu|dingtalk`）、**每条任务单独指定推送群/话题位置**（如任务 1 发到 Telegram「技术」话题、Amazon 通知发到「Amazon」话题，支持自动发现话题名、`/dest bind <名称>`、`-d <名称|here>`、`/task dest <编号> <名称|here|dm>` 及自然语言指定，`/task list` 直接显示目的地）以及 `agent-bot send` 管道推送。
+- **多模态与合规语音外教**：支持图片/文档上传理解、入站语音条识别（对接标准 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、基于标准 OpenAI 兼容 `/v1/audio/speech` 接口（`TTS_API_KEY`）的出站语音回复与 `/tutor` 口语外教模式、开源词典单词发音（`agentbot__pronounce`）、AI 生图与安全联网配图（`agentbot__send_web_image`）。
+- **人工点名多 Agent 群聊协作 (`/group`) 与异步后台任务 (`/bg`)**：严格锁定单人 Owner 账号绑定（`ALLOWED_USER_ID`），内置本地 SQLite WAL 共享群组总线（`GROUP_BUS_DIR`），支持多引擎在同一群/话题内由本人显式 `@指定Bot` 单次 1:1 点名发言（禁用自动轮询与 AI 互相唤醒，并提供 `GROUP_TRAINING_OPT_OUT` / 商业 API Key 跨引擎上下文隔离保护）；长耗时任务可通过 `/bg` 转入后台异步运行。
+- **纯系统驱动定时任务与按条独立话题推送 (`/task` / `/dest`)**：AI 仅在创建/修改阶段将自然语言转换为系统时间规则，到点完全由 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler` 本地驱动推送提醒或执行 `SCRIPT_DIRS` 受控脚本（到点 0 次 AI 调用），支持一日多时段、单平台定向推送（`-p`）、每条任务单独指定群/话题目的地（`/dest bind`、`-d`、`/task dest`）及 `agent-bot send` 管道推送。
 - **零特权安全自升级 (`/upgrade`)**：
   - 每个服务用户在各自目录拥有独立的二进制副本（如 `/home/grok/bin/agent-bot`、`/home/codex/bin/agent-bot` 与 `/home/antigravity/bin/agent-bot`），全程无需 `sudo` 或 `root` 权限。
   - 默认 `/upgrade` 先展示版本与写权限检查面板，提供带版本锁的确认按钮（`/upgrade confirm <bot|cli|all> <tag>`）；同时支持 `/upgrade run [all|bot|cli]` 直跑与 `/upgrade auto [on|off]` 每日定时自动升级。
@@ -101,7 +101,7 @@ sudo chown root:antigravity /etc/agent-bot/antigravity.env && sudo chmod 0640 /e
 sudo chown root:opencode /etc/agent-bot/opencode.env && sudo chmod 0640 /etc/agent-bot/opencode.env
 ```
 
-编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与 `ALLOWED_USER_IDS`（切勿将真实密钥提交到代码库）。`DEFAULT_MODEL` 默认设为 `auto`（留空或填 `latest` 同样生效），启动时会自动跟随底层 CLI 的最新默认模型；如需固定版本也可填入具体模型名。
+编辑 `/etc/agent-bot/*.env`，填入各自的 `TELEGRAM_BOT_TOKEN`、`DISCORD_BOT_TOKEN` 与唯一本人 ID `ALLOWED_USER_ID`（严禁配置多用户共享，切勿将真实密钥提交到代码库）。`DEFAULT_MODEL` 默认设为 `auto`（留空或填 `latest` 同样生效），启动时会自动跟随底层 CLI 的最新默认模型；如需固定版本也可填入具体模型名。
 
 > **可选：开启多 Agent 群聊共享总线（`GROUP_BUS_DIR`）与双向语音（`STT_API_KEY`）**
 > 若希望 `grok`、`codex`、`antigravity` 三个独立服务在同一个 Telegram 群组或 Discord 频道中互相看见并接力聊天，可创建一个共享用户组与目录：
@@ -159,11 +159,11 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/export [编号]` / `/import` | 将当前或指定会话导出为脱敏 Markdown 文件 / 附带文件导入恢复**同引擎**导出的会话上下文 |
 | `/audit [today \| 条数 \| shell\|write\|perm\|project\|approval \| export]` | 查看或导出写文件、Shell 命令、权限变更与高风险审批的脱敏审计记录 |
 | `/memory` | 管理跨平台共享长期记忆（`/reset` 后仍保留） |
-| `/voice [auto\|on\|tutor\|off]` | 切换双向语音对讲与随身口语外教模式（或用 `/tutor` 快捷开关口语纠错外教） |
-| `/group` / `/discuss <议题>` | 在群组/话题开启或管理多 Agent 互聊、切换圆桌/点名模式与发起圆桌讨论 |
-| `/task` / `/dest` | 自然语言或 Cron 管理原生定时任务，并支持按任务单独绑定推送群/话题位置（`/dest bind <名称>`、`/task dest <编号> <名称\|here\|dm>`） |
+| `/voice [auto\|on\|tutor\|off]` | 切换双向语音对讲与随身口语外教模式（出站句子语音需配置标准 `TTS_API_KEY`） |
+| `/group` | 在群组/话题开启或管理多 Agent 人工 `@点名` 互通与跨引擎上下文隔离状态 |
+| `/task` / `/dest` | 自然语言或 Cron 管理纯系统驱动定时提醒与脚本任务，并支持按任务绑定推送群/话题位置 |
 | `/mcp` | 查看、诊断（`doctor`）、添加、启停、删除 MCP 服务 |
-| `/usage` / `/quota` | 查看订阅剩余额度窗口与最近一轮 Token 消耗 |
+| `/usage` / `/quota` | 查看额度窗口、本地滚动窗口（今日/近 7 天/近 30 天）Token 消耗账本与最近一轮消耗明细 |
 | `/dir` / `/shell` | 管理沙箱可写目录白名单 / 开关服务器 Shell 执行权限（高风险操作自动弹出聊天内 `/approve` 确认按钮） |
 | `/stop` / `/reset` | 立即中断当前对话与排队队列 / 清空当前会话上下文及本会话高风险临时授权 |
 
