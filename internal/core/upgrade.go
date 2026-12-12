@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -769,4 +770,150 @@ func parseNaturalUpgradeIntent(text string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// DesktopUpgradeCheckResult carries structured version and writability details for desktop clients.
+type DesktopUpgradeCheckResult struct {
+	Bot          upgrade.BotStatus
+	CLI          engine.CLIStatus
+	CLISupported bool
+	CLIDisplay   string
+	AutoUpgrade  bool
+	AutoClock    string
+}
+
+// DesktopUpgradeRunResult describes the result of a desktop-triggered upgrade.
+type DesktopUpgradeRunResult struct {
+	Target     string
+	BotChanged bool
+	BotOldVer  string
+	BotNewVer  string
+	CLIChanged bool
+	CLIOldVer  string
+	CLINewVer  string
+	Restarting bool
+	RestartExe string
+	Summary    string
+}
+
+// CheckDesktopUpgrade queries current and latest versions for both agent-bot and its backend CLI.
+func (s *Service) CheckDesktopUpgrade(ctx context.Context) DesktopUpgradeCheckResult {
+	botSt := s.botUpgrader().CheckBot(ctx)
+	var cliSt engine.CLIStatus
+	hasCLI := false
+	if cliUpg, ok := s.Engine.(engine.CLIUpgrader); ok {
+		hasCLI = true
+		cliSt = cliUpg.CheckCLIUpgrade(ctx)
+	} else if mcpEng, mcpOK := s.Engine.(MCPEngine); mcpOK {
+		ver, _ := mcpEng.Version(ctx)
+		cliSt.Current = ver
+	}
+	return DesktopUpgradeCheckResult{
+		Bot:          botSt,
+		CLI:          cliSt,
+		CLISupported: hasCLI,
+		CLIDisplay:   s.cliDisplayName(),
+		AutoUpgrade:  s.autoUpgradeEnabled(ctx),
+		AutoClock:    s.autoUpgradeClock(),
+	}
+}
+
+// RunDesktopUpgrade performs a guarded in-place upgrade of the backend CLI and/or agent-bot binary.
+// When RestartExe is non-empty, the caller should flush its HTTP response first and then invoke s.RequestRestart.
+func (s *Service) RunDesktopUpgrade(ctx context.Context, target, expectedTag string) (DesktopUpgradeRunResult, error) {
+	norm := strings.ToLower(strings.TrimSpace(target))
+	if norm == "" {
+		norm = "all"
+	}
+	if norm != "all" && norm != "bot" && norm != "cli" {
+		return DesktopUpgradeRunResult{}, fmt.Errorf("target must be \"all\", \"bot\", or \"cli\" (got %q)", target)
+	}
+	if !s.upgradeMu.TryLock() {
+		return DesktopUpgradeRunResult{}, errors.New("当前已有升级任务正在进行中，请稍候再试")
+	}
+	defer s.upgradeMu.Unlock()
+
+	if drained, rem := s.waitOtherLanesIdle(ctx, "", s.drainTimeout()); !drained {
+		return DesktopUpgradeRunResult{}, fmt.Errorf("当前仍有 %d 个进行中的对话或任务尚未结束，请稍后再试", rem)
+	}
+
+	out := DesktopUpgradeRunResult{Target: norm}
+	cliName := s.cliDisplayName()
+	wantCLI := norm == "all" || norm == "cli"
+	wantBot := norm == "all" || norm == "bot"
+	var notes []string
+
+	if wantCLI {
+		cliUpg, ok := s.Engine.(engine.CLIUpgrader)
+		if !ok {
+			if norm == "cli" {
+				return out, fmt.Errorf("当前运行引擎不支持 %s 在线升级", cliName)
+			}
+		} else {
+			res, err := cliUpg.UpgradeCLI(ctx)
+			if err != nil {
+				redacted := engine.RedactSensitive(err.Error())
+				if norm == "cli" {
+					return out, fmt.Errorf("%s 升级失败: %s", cliName, redacted)
+				}
+				notes = append(notes, fmt.Sprintf("%s 升级未完成：%s", cliName, redacted))
+			} else {
+				if mcpEng, ok := s.Engine.(MCPEngine); ok {
+					mcpEng.ResetLeader(ctx)
+				}
+				out.CLIOldVer = res.OldVersion
+				out.CLINewVer = res.NewVersion
+				if res.Changed {
+					out.CLIChanged = true
+					notes = append(notes, fmt.Sprintf("%s 已升级：%s -> %s", cliName, res.OldVersion, res.NewVersion))
+				} else if norm == "cli" {
+					ver := res.NewVersion
+					if ver == "" {
+						ver = res.OldVersion
+					}
+					notes = append(notes, fmt.Sprintf("%s 已是最新版本 (%s)", cliName, ver))
+				}
+			}
+		}
+	}
+
+	if wantBot {
+		upg := s.botUpgrader()
+		staged, err := upg.StageBotUpgrade(ctx, strings.TrimSpace(expectedTag))
+		if err != nil {
+			redacted := engine.RedactSensitive(err.Error())
+			if norm == "bot" && len(notes) == 0 {
+				return out, fmt.Errorf("agent-bot 升级失败: %s", redacted)
+			}
+			notes = append(notes, "agent-bot 升级未完成："+redacted)
+		} else {
+			out.BotOldVer = staged.OldVersion
+			out.BotNewVer = staged.NewVersion
+			if staged.Changed {
+				if bakErr := s.backupStoreBeforeUpgrade(ctx, staged.OldVersion); bakErr != nil {
+					return out, fmt.Errorf("升级前备份数据库失败: %s", engine.RedactSensitive(bakErr.Error()))
+				}
+				if _, commitErr := upgrade.CommitBinary(staged.TargetPath, staged.StagedPath); commitErr != nil {
+					return out, fmt.Errorf("替换 agent-bot 二进制失败: %s", engine.RedactSensitive(commitErr.Error()))
+				}
+				s.upgrading.Store(true)
+				restartExe := staged.LaunchPath
+				if restartExe == "" {
+					restartExe = staged.TargetPath
+				}
+				out.BotChanged = true
+				out.Restarting = true
+				out.RestartExe = restartExe
+				notes = append(notes, fmt.Sprintf("agent-bot 已更新 (%s -> %s)，正在重启切换", staged.OldVersion, staged.NewVersion))
+			} else if norm == "bot" {
+				notes = append(notes, fmt.Sprintf("agent-bot 已是最新版本 (%s)", staged.NewVersion))
+			}
+		}
+	}
+
+	if len(notes) == 0 {
+		notes = append(notes, "当前均已是最新版本，无需升级")
+	}
+	out.Summary = strings.Join(notes, "；")
+	return out, nil
 }

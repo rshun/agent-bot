@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 var (
@@ -115,6 +116,7 @@ func (c *Client) UpdateCLI(ctx context.Context) (CLIUpdateResult, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, c.Bin, "update")
+	procutil.HideWindow(cmd)
 	cmd.Env = envForCLIUpdate()
 	cmd.Stdin = nil
 	if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
@@ -428,6 +430,7 @@ func (c *Client) runAdmin(ctx context.Context, timeout time.Duration, args ...st
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutUpdate()
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cmd.Dir = home

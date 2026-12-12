@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // checkDirWritable verifies that dir exists and is not marked read-only on Windows.
@@ -31,6 +33,7 @@ func RestartProcess(launchPath string, argv []string, envv []string) error {
 		passArgs = argv[1:]
 	}
 	cmd := exec.Command(launchPath, passArgs...)
+	procutil.HideWindow(cmd)
 	cmd.Env = envv
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

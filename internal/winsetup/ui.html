@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent-Bot Windows 安装与配置向导</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="shortcut icon" href="/favicon.ico">
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --card: #ffffff;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-soft: #eff6ff;
+    --ok: #16a34a;
+    --ok-bg: #dcfce7;
+    --warn: #d97706;
+    --warn-bg: #fef3c7;
+    --err: #dc2626;
+    --err-bg: #fee2e2;
+    --code-bg: #f1f5f9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1120;
+      --card: #131c2e;
+      --border: #24324a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --primary-soft: rgba(59, 130, 246, 0.14);
+      --ok: #22c55e;
+      --ok-bg: rgba(34, 197, 94, 0.16);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.16);
+      --err: #ef4444;
+      --err-bg: rgba(239, 68, 68, 0.16);
+      --code-bg: #1e293b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 24px 32px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .title-box h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.2px;
+  }
+  .title-box p {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .ver-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: var(--primary);
+    font-size: 12px;
+    font-weight: 600;
+    margin-left: 8px;
+    vertical-align: middle;
+  }
+  .section {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .sec-title {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0;
+  }
+  .engine-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .engine-card {
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .engine-card.checked {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+  }
+  .engine-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .engine-top input[type="checkbox"] {
+    width: 17px;
+    height: 17px;
+    margin-top: 3px;
+    accent-color: var(--primary);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .engine-main { flex: 1; min-width: 0; }
+  .engine-name-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .engine-name { font-weight: 600; font-size: 14.5px; cursor: pointer; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .badge-ok { background: var(--ok-bg); color: var(--ok); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn); }
+  .badge-muted { background: var(--code-bg); color: var(--muted); }
+  .engine-desc {
+    color: var(--muted);
+    font-size: 12.5px;
+    margin-top: 3px;
+  }
+  .target-preview {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: Consolas, "Cascadia Mono", monospace;
+    word-break: break-all;
+  }
+  .hint-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--code-bg);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 5px;
+  }
+  .cmd-code {
+    flex: 1;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 12px;
+    color: var(--text);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .adv-grid {
+    display: grid;
+    grid-template-columns: 1fr 120px;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .field { margin-bottom: 11px; }
+  .field:last-child { margin-bottom: 0; }
+  .field label {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 550;
+    margin-bottom: 4px;
+  }
+  .field-hint {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 3px;
+  }
+  input[type="text"], input[type="number"], input[type="password"] {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--card);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+  }
+  input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:focus {
+    outline: none;
+    border-color: var(--primary);
+  }
+  .input-row {
+    display: flex;
+    gap: 8px;
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 0;
+    cursor: pointer;
+    user-select: none;
+  }
+  .check-row input {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--primary);
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--code-bg); }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  .btn-primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+    padding: 10px 22px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+  .footer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+  }
+  .alert {
+    padding: 11px 14px;
+    border-radius: 10px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    display: none;
+  }
+  .alert-err { background: var(--err-bg); color: var(--err); display: block; }
+  .alert-ok { background: var(--ok-bg); color: var(--ok); display: block; }
+  .result-item {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    margin-top: 9px;
+    font-size: 12.5px;
+  }
+  .result-item code {
+    font-family: Consolas, "Cascadia Mono", monospace;
+    background: var(--code-bg);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--primary);
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div style="display:flex;align-items:center;gap:12px">
+      <img src="/icon.png" alt="Agent-Bot" style="width:42px;height:42px;border-radius:10px;flex-shrink:0">
+      <div class="title-box">
+        <h1>Agent-Bot Windows 部署向导 <span id="verTag" class="ver-tag"></span></h1>
+        <p>自动检测已安装的 AI 引擎，创建独立运行目录与配置，全程后台无窗口静默运行</p>
+      </div>
+    </div>
+    <button id="btnRescan" class="btn" type="button">重新检测 AI</button>
+  </div>
+
+  <div id="alertBox" class="alert"></div>
+
+  <div id="formContainer">
+    <div class="section">
+      <div class="sec-head">
+        <h2 class="sec-title">1. 选择要部署的 AI 引擎</h2>
+        <span id="scanSummary" style="font-size:12px;color:var(--muted)">正在检测本机环境…</span>
+      </div>
+      <div id="engineList" class="engine-list"></div>
+    </div>
+
+    <div class="section">
+      <div class="sec-head">
+        <h2 class="sec-title">2. 安装目录与本地桌面连接</h2>
+      </div>
+      <div class="field">
+        <label for="installRoot">安装根目录</label>
+        <input id="installRoot" type="text" placeholder="例如 C:\Users\用户名\AppData\Local\AgentBot">
+        <div class="field-hint">将为每个勾选的 AI 自动创建独立子目录（如 <code>codex-bot</code>、<code>agy-bot</code>）与共享群聊总线 <code>group-bus</code>。</div>
+      </div>
+
+      <div class="field">
+        <label for="desktopToken">本地桌面管理通信口令 (DESKTOP_TOKEN)</label>
+        <div class="input-row">
+          <input id="desktopToken" type="text" autocomplete="off">
+          <button id="btnGenToken" class="btn" type="button">随机生成</button>
+          <button id="btnCopyToken" class="btn" type="button">复制</button>
+        </div>
+        <div id="tokenHint" class="field-hint">供本地桌面管理客户端连接各 Bot 时鉴权使用；所有勾选的 Bot 将统一写入该口令。</div>
+      </div>
+
+      <details style="margin-top:8px">
+        <summary>可选网络代理配置（如访问海外 AI 模型需通过本地代理）</summary>
+        <div class="field" style="margin-top:8px">
+          <label for="httpsProxy">HTTPS_PROXY（留空则直连或走系统透明代理）</label>
+          <input id="httpsProxy" type="text" placeholder="例如 http://127.0.0.1:7890">
+        </div>
+      </details>
+    </div>
+
+    <div class="section">
+      <div class="sec-head">
+        <h2 class="sec-title">3. 后台无窗口运行与自启动</h2>
+      </div>
+      <label class="check-row">
+        <input id="chkAutoStart" type="checkbox" checked>
+        <span><strong>开机自动静默启动</strong>（写入当前用户启动项，免管理员权限，全程不弹出任何黑框窗口）</span>
+      </label>
+      <label class="check-row">
+        <input id="chkStartNow" type="checkbox" checked>
+        <span><strong>安装完成后立即在后台启动</strong>（运行日志自动轮转保存至各目录下的 <code>data\bot.log</code>）</span>
+      </label>
+    </div>
+
+    <div class="footer-bar">
+      <button id="btnCancel" class="btn" type="button">退出向导</button>
+      <button id="btnInstall" class="btn btn-primary" type="button">一键安装并配置</button>
+    </div>
+  </div>
+
+  <div id="resultContainer" style="display:none">
+    <div class="section">
+      <div class="sec-head">
+        <h2 class="sec-title">部署完成</h2>
+        <span class="badge badge-ok">全部配置已就绪</span>
+      </div>
+      <div id="resultMeta" style="font-size:13px;color:var(--muted);margin-bottom:8px"></div>
+      <div id="resultItems"></div>
+      <div class="footer-bar" style="margin-top:18px">
+        <button id="btnBackEdit" class="btn" type="button">返回修改配置</button>
+        <button id="btnFinishClose" class="btn btn-primary" type="button">完成并关闭窗口</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get("s") || "";
+  const headers = { "Content-Type": "application/json", "X-Setup-Token": token };
+
+  let currentEngines = [];
+  let existingStates = {};
+  let hasExistingToken = false;
+
+  const elAlert = document.getElementById("alertBox");
+  const elEngineList = document.getElementById("engineList");
+  const elInstallRoot = document.getElementById("installRoot");
+  const elDesktopToken = document.getElementById("desktopToken");
+  const elTokenHint = document.getElementById("tokenHint");
+  const elHttpsProxy = document.getElementById("httpsProxy");
+  const elAutoStart = document.getElementById("chkAutoStart");
+  const elStartNow = document.getElementById("chkStartNow");
+  const elBtnInstall = document.getElementById("btnInstall");
+
+  function showAlert(msg, ok) {
+    if (!msg) {
+      elAlert.className = "alert";
+      elAlert.textContent = "";
+      return;
+    }
+    elAlert.className = ok ? "alert alert-ok" : "alert alert-err";
+    elAlert.textContent = msg;
+  }
+
+  function joinWinPath(root, sub) {
+    const clean = (root || "").replace(/[\\/]+$/, "");
+    const sep = clean.includes("/") && !clean.includes("\\") ? "/" : "\\";
+    return clean ? (clean + sep + sub) : sub;
+  }
+
+  function renderEngines() {
+    const rootVal = elInstallRoot.value.trim();
+    elEngineList.innerHTML = "";
+    let foundCount = 0;
+
+    currentEngines.forEach((item) => {
+      if (item.found) foundCount++;
+      const ex = existingStates[item.spec.id] || {};
+      const card = document.createElement("div");
+      const defaultChecked = ex.installed ? true : !!item.found;
+      card.className = "engine-card" + (defaultChecked ? " checked" : "");
+      card.dataset.id = item.spec.id;
+
+      let badgeHTML = "";
+      if (item.found) {
+        const ver = item.version ? (" · " + item.version) : "";
+        const src = item.source ? (" (" + item.source + ")") : "";
+        badgeHTML = `<span class="badge badge-ok">已检测到 CLI${escapeHTML(ver)}${escapeHTML(src)}</span>`;
+      } else if (item.desktop_app_only) {
+        badgeHTML = `<span class="badge badge-warn">仅检测到图形版（需补装 CLI）</span>`;
+      } else {
+        badgeHTML = `<span class="badge badge-muted">未检测到</span>`;
+      }
+      if (ex.installed) {
+        badgeHTML += ` <span class="badge badge-ok">${ex.running ? "已安装 · 运行中" : "已安装"}</span>`;
+      }
+
+      const binVal = ex.bin_path || item.bin_path || "";
+      const portVal = ex.port || item.spec.default_port;
+      const previewPath = joinWinPath(joinWinPath(rootVal, item.spec.folder_name), item.target_binary);
+
+      let hintBlock = "";
+      if (!item.found && item.spec.install_cmd) {
+        hintBlock = `
+          <div class="hint-box">
+            <div>${escapeHTML(item.note || item.spec.install_note)}</div>
+            <div class="cmd-row">
+              <div class="cmd-code">${escapeHTML(item.spec.install_cmd)}</div>
+              <button type="button" class="btn btn-sm btn-copy-cmd" data-cmd="${escapeAttr(item.spec.install_cmd)}">复制安装命令</button>
+            </div>
+          </div>`;
+      }
+
+      card.innerHTML = `
+        <div class="engine-top">
+          <input type="checkbox" class="eng-chk" id="chk_${item.spec.id}" ${defaultChecked ? "checked" : ""}>
+          <div class="engine-main">
+            <div class="engine-name-row">
+              <label class="engine-name" for="chk_${item.spec.id}">${escapeHTML(item.spec.display_name)}</label>
+              ${badgeHTML}
+            </div>
+            <div class="engine-desc">${escapeHTML(item.spec.description)}</div>
+            <div class="target-preview" data-folder="${escapeAttr(item.spec.folder_name)}" data-bin="${escapeAttr(item.target_binary)}">
+              部署目标：${escapeHTML(previewPath)}
+            </div>
+            ${hintBlock}
+            <details style="margin-top:6px" ${(!item.found && ex.installed) ? "open" : ""}>
+              <summary>高级：自定义 CLI 路径与本地监听端口 (${portVal})</summary>
+              <div class="adv-grid">
+                <div>
+                  <label style="font-size:12px;color:var(--muted)">CLI 可执行文件路径 (${escapeHTML(item.spec.bin_env_key)})</label>
+                  <input type="text" class="eng-bin" value="${escapeAttr(binVal)}" placeholder="${escapeAttr(item.spec.default_bin)}">
+                </div>
+                <div>
+                  <label style="font-size:12px;color:var(--muted)">本地端口</label>
+                  <input type="number" class="eng-port" min="1024" max="65535" value="${portVal}">
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      `;
+
+      const chk = card.querySelector(".eng-chk");
+      chk.addEventListener("change", () => {
+        card.classList.toggle("checked", chk.checked);
+      });
+      const copyBtn = card.querySelector(".btn-copy-cmd");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard.writeText(copyBtn.dataset.cmd || "");
+          copyBtn.textContent = "已复制";
+          setTimeout(() => { copyBtn.textContent = "复制安装命令"; }, 1400);
+        });
+      }
+      elEngineList.appendChild(card);
+    });
+
+    document.getElementById("scanSummary").textContent =
+      `共检测到 ${foundCount} / ${currentEngines.length} 个已就绪的 AI CLI`;
+  }
+
+  function updatePathPreviews() {
+    const rootVal = elInstallRoot.value.trim();
+    document.querySelectorAll(".target-preview").forEach((el) => {
+      const folder = el.dataset.folder || "";
+      const bin = el.dataset.bin || "";
+      el.textContent = "部署目标：" + joinWinPath(joinWinPath(rootVal, folder), bin);
+    });
+  }
+
+  elInstallRoot.addEventListener("input", updatePathPreviews);
+
+  async function loadState(isRescan) {
+    showAlert("");
+    const btn = document.getElementById("btnRescan");
+    btn.disabled = true;
+    btn.textContent = "正在检测…";
+    try {
+      const q = elInstallRoot.value.trim() ? ("?root=" + encodeURIComponent(elInstallRoot.value.trim())) : "";
+      const resp = await fetch("/api/state" + q, { headers });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "加载环境信息失败");
+
+      document.getElementById("verTag").textContent = data.version || "dev";
+      if (!elInstallRoot.value.trim()) {
+        elInstallRoot.value = data.default_root || "";
+      }
+      currentEngines = data.engines || [];
+      existingStates = data.existing || {};
+      hasExistingToken = !!data.has_existing_token;
+
+      if (hasExistingToken) {
+        if (!isRescan) elDesktopToken.value = "";
+        elDesktopToken.placeholder = "留空则自动沿用已安装的本地口令（填写新口令将统一更新并备份 .env.bak）";
+        elTokenHint.textContent = "检测到目标目录已有配置：留空可保持原 DESKTOP_TOKEN 不变，填写新值则会统一替换（自动备份原 .env.bak）。";
+      } else if (!elDesktopToken.value.trim()) {
+        elDesktopToken.value = data.suggested_token || "";
+      }
+      renderEngines();
+    } catch (err) {
+      showAlert(err.message || String(err), false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "重新检测 AI";
+    }
+  }
+
+  document.getElementById("btnRescan").addEventListener("click", () => loadState(true));
+  document.getElementById("btnGenToken").addEventListener("click", () => {
+    const arr = new Uint8Array(18);
+    window.crypto.getRandomValues(arr);
+    elDesktopToken.value = "ab_local_" + Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
+  });
+  document.getElementById("btnCopyToken").addEventListener("click", () => {
+    if (!elDesktopToken.value.trim()) return;
+    navigator.clipboard.writeText(elDesktopToken.value.trim());
+    const b = document.getElementById("btnCopyToken");
+    b.textContent = "已复制";
+    setTimeout(() => { b.textContent = "复制"; }, 1200);
+  });
+
+  elBtnInstall.addEventListener("click", async () => {
+    showAlert("");
+    const selections = [];
+    document.querySelectorAll(".engine-card").forEach((card) => {
+      const chk = card.querySelector(".eng-chk");
+      if (chk && chk.checked) {
+        selections.push({
+          id: card.dataset.id,
+          bin_path: card.querySelector(".eng-bin").value.trim(),
+          port: parseInt(card.querySelector(".eng-port").value, 10) || 0,
+        });
+      }
+    });
+    if (selections.length === 0) {
+      showAlert("请至少勾选一个要安装部署的 AI 引擎。", false);
+      return;
+    }
+
+    elBtnInstall.disabled = true;
+    elBtnInstall.textContent = "正在部署并启动后台服务…";
+    try {
+      const payload = {
+        install_root: elInstallRoot.value.trim(),
+        desktop_token: elDesktopToken.value.trim(),
+        https_proxy: elHttpsProxy.value.trim(),
+        auto_start: elAutoStart.checked,
+        start_now: elStartNow.checked,
+        selections,
+      };
+      const resp = await fetch("/api/install", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (!resp.ok) throw new Error(res.error || "安装失败");
+      renderResult(res);
+    } catch (err) {
+      showAlert(err.message || String(err), false);
+    } finally {
+      elBtnInstall.disabled = false;
+      elBtnInstall.textContent = "一键安装并配置";
+    }
+  });
+
+  function renderResult(res) {
+    document.getElementById("formContainer").style.display = "none";
+    document.getElementById("resultContainer").style.display = "block";
+    document.getElementById("resultMeta").innerHTML =
+      `安装根目录：<code>${escapeHTML(res.install_root)}</code><br>` +
+      `共享群聊目录：<code>${escapeHTML(res.group_bus_dir)}</code><br>` +
+      `客户端自动发现清单：<code>${escapeHTML(res.manifest_path)}</code>`;
+
+    const box = document.getElementById("resultItems");
+    box.innerHTML = "";
+    (res.items || []).forEach((it) => {
+      const div = document.createElement("div");
+      div.className = "result-item";
+      let statusBadge = "";
+      if (it.running) {
+        statusBadge = `<span class="badge badge-ok">后台无窗口运行中 (${escapeHTML(it.listen)})</span>`;
+      } else if (it.start_warning) {
+        statusBadge = `<span class="badge badge-warn">${escapeHTML(it.start_warning)}</span>`;
+      } else {
+        statusBadge = `<span class="badge badge-muted">已就绪（未立即启动，本地端口 ${escapeHTML(it.listen)}）</span>`;
+      }
+      const autoBadge = it.auto_start
+        ? `<span class="badge badge-ok">开机自启动已启用</span>`
+        : `<span class="badge badge-muted">开机自启动未开启</span>`;
+      const bakLine = it.env_backup
+        ? `<div style="color:var(--muted);margin-top:3px">原配置已自动备份：<code>${escapeHTML(it.env_backup)}</code></div>`
+        : "";
+      div.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px">
+          <strong>${escapeHTML(it.display_name)}</strong>
+          ${statusBadge}
+          ${autoBadge}
+        </div>
+        <div>可执行文件：<code>${escapeHTML(it.exe_path)}</code></div>
+        <div>配置文件：<code>${escapeHTML(it.env_path)}</code></div>
+        <div>运行日志：<code>${escapeHTML(it.log_path)}</code></div>
+        ${bakLine}
+      `;
+      box.appendChild(div);
+    });
+  }
+
+  document.getElementById("btnBackEdit").addEventListener("click", () => {
+    document.getElementById("resultContainer").style.display = "none";
+    document.getElementById("formContainer").style.display = "block";
+    loadState(true);
+  });
+
+  async function requestClose() {
+    try {
+      await fetch("/api/close", { method: "POST", headers, keepalive: true });
+    } catch (_) {}
+    window.close();
+    document.body.innerHTML = `<div style="max-width:480px;margin:80px auto;text-align:center;color:var(--muted)"><h3>向导已完成退出，可直接关闭此窗口。</h3></div>`;
+  }
+
+  document.getElementById("btnCancel").addEventListener("click", requestClose);
+  document.getElementById("btnFinishClose").addEventListener("click", requestClose);
+
+  window.addEventListener("pagehide", () => {
+    try {
+      const blob = new Blob([JSON.stringify({ s: token })], { type: "application/json" });
+      navigator.sendBeacon("/api/close?s=" + encodeURIComponent(token), blob);
+    } catch (_) {}
+  });
+
+  setInterval(() => {
+    fetch("/api/heartbeat", { method: "POST", headers }).catch(() => {});
+  }, 3000);
+
+  function escapeHTML(s) {
+    return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+  }
+  function escapeAttr(s) { return escapeHTML(s); }
+
+  loadState(false);
+})();
+</script>
+</body>
+</html>

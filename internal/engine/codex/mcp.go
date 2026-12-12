@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 var (
@@ -422,6 +424,7 @@ func (c *Client) runAdmin(ctx context.Context, timeout time.Duration, args ...st
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutUpdate()
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cmd.Dir = home

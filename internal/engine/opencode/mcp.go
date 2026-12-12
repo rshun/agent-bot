@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // RedactSensitive masks tokens, API keys, passwords, and auth headers in CLI outputs.
@@ -402,6 +403,7 @@ func (c *Client) probeStdioMCP(ctx context.Context, entry mcpServerEntry) error 
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, entry.Command[0], entry.Command[1:]...)
+	procutil.HideWindow(cmd)
 	if entry.Cwd != "" {
 		cmd.Dir = entry.Cwd
 	}
@@ -739,6 +741,7 @@ func (c *Client) runAdmin(ctx context.Context, timeout time.Duration, args ...st
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...)
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutSecrets()
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		cmd.Dir = home

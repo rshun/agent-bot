@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 const (
@@ -54,6 +55,7 @@ func (c *Client) execUpdateCmd(ctx context.Context, timeout time.Duration, name 
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, name, args...)
+	procutil.HideWindow(cmd)
 	cmd.Env = engine.ScrubbedEnv()
 	cmd.Stdin = nil
 

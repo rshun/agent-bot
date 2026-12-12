@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // DefaultModels is the built-in fallback catalog when `grok models` is unavailable
@@ -199,6 +200,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	// The prompt file holds the user's pictures, so it goes as soon as the grok process is over.
 	defer cleanup()
 	cmd := exec.CommandContext(runCtx, c.bin(), args...)
+	procutil.HideWindow(cmd)
 	env := envWithoutUpdate()
 	if opts.ImageGen && opts.JSONSchema == "" {
 		env = append(env, "GROK_IMAGE_GEN=1", "GROK_IMAGE_EDIT=1")
@@ -573,6 +575,7 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, c.bin(), "models")
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutUpdate()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -614,6 +617,7 @@ func (c *Client) ResetLeader(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Bin, "leader", "kill")
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutUpdate()
 	_ = cmd.Run()
 }
@@ -674,6 +678,7 @@ func (c *Client) refreshAuth(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.Bin, "models")
+	procutil.HideWindow(cmd)
 	cmd.Env = envWithoutUpdate()
 	return cmd.Run()
 }

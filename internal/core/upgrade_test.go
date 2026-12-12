@@ -532,3 +532,31 @@ func TestUpgradePanelWhenBotOutdatedAndGrokCLIAlreadyLatest(t *testing.T) {
 		t.Fatalf("unexpected CLI or combined upgrade buttons when Grok CLI is already latest: %#v", panelBtns)
 	}
 }
+
+func TestDesktopUpgradeCheckAndRun(t *testing.T) {
+	eng := &fakeCLIUpgraderEngine{
+		displayName: "Codex CLI",
+		cliVer:      "0.120.0",
+		latestVer:   "0.128.0",
+		writable:    true,
+	}
+	svc, _ := newMemoryService(t, eng)
+	svc.Version = "dev"
+
+	st := svc.CheckDesktopUpgrade(context.Background())
+	if !st.CLISupported || !st.CLI.UpdateAvailable || st.CLI.Latest != "0.128.0" {
+		t.Fatalf("unexpected CheckDesktopUpgrade result: %+v", st)
+	}
+
+	res, err := svc.RunDesktopUpgrade(context.Background(), "cli", "")
+	if err != nil {
+		t.Fatalf("RunDesktopUpgrade cli: %v", err)
+	}
+	if !res.CLIChanged || res.CLINewVer != "0.128.0" || res.Restarting {
+		t.Fatalf("unexpected RunDesktopUpgrade cli result: %+v", res)
+	}
+
+	if _, badErr := svc.RunDesktopUpgrade(context.Background(), "invalid_target", ""); badErr == nil {
+		t.Fatal("expected error for invalid upgrade target")
+	}
+}

@@ -304,3 +304,157 @@ func TestDesktopAuthOriginIdempotencyAndReplay(t *testing.T) {
 		t.Fatalf("unexpected attachment meta: %+v", attMeta)
 	}
 }
+
+func TestDesktopLifecycleAndUpgradeEndpoints(t *testing.T) {
+	shutdownCh := make(chan struct{}, 1)
+	restartCh := make(chan struct{}, 1)
+	upgradeRestartCh := make(chan struct{}, 1)
+
+	bot, err := New(Options{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "desktop-mgmt-token",
+		Meta: BotMeta{
+			AgentID:     "codex",
+			DisplayName: "Codex",
+			BotHandle:   "codex",
+			Engine:      "codex",
+			Version:     "v0.8.0",
+		},
+		OnShutdown: func() {
+			select {
+			case shutdownCh <- struct{}{}:
+			default:
+			}
+		},
+		OnRestart: func() error {
+			select {
+			case restartCh <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+		OnCheckUpgrade: func(ctx context.Context) (UpgradeCheckInfo, error) {
+			return UpgradeCheckInfo{
+				BotCurrent:     "v0.8.0",
+				BotLatest:      "v0.8.1",
+				BotUpdateReady: true,
+				BotWritable:    true,
+				CLIDisplay:     "Codex CLI",
+				CLISupported:   true,
+				CLICurrent:     "0.128.0",
+				CLILatest:      "0.128.0",
+			}, nil
+		},
+		OnRunUpgrade: func(ctx context.Context, req UpgradeRunRequest) (UpgradeRunInfo, func(), error) {
+			target := req.Target
+			if target == "" {
+				target = "all"
+			}
+			return UpgradeRunInfo{
+					Target:     target,
+					BotChanged: true,
+					BotOldVer:  "v0.8.0",
+					BotNewVer:  "v0.8.1",
+					Restarting: true,
+					Summary:    "agent-bot updated",
+				}, func() {
+					select {
+					case upgradeRestartCh <- struct{}{}:
+					default:
+					}
+				}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New desktop bot: %v", err)
+	}
+	srv := httptest.NewServer(bot.HTTPHandler())
+	defer srv.Close()
+
+	// Unauthenticated call must fail with 401.
+	unauthResp, err := http.Get(srv.URL + "/api/v1/upgrade/check")
+	if err != nil {
+		t.Fatalf("unauth check: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauthResp.StatusCode)
+	}
+
+	// Authenticated upgrade check
+	chkReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/upgrade/check", nil)
+	chkReq.Header.Set("Authorization", "Bearer desktop-mgmt-token")
+	chkResp, err := http.DefaultClient.Do(chkReq)
+	if err != nil {
+		t.Fatalf("upgrade check: %v", err)
+	}
+	defer chkResp.Body.Close()
+	if chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", chkResp.StatusCode)
+	}
+	var chkInfo UpgradeCheckInfo
+	if err := json.NewDecoder(chkResp.Body).Decode(&chkInfo); err != nil {
+		t.Fatalf("decode check info: %v", err)
+	}
+	if !chkInfo.BotUpdateReady || chkInfo.BotLatest != "v0.8.1" {
+		t.Fatalf("unexpected upgrade check info: %+v", chkInfo)
+	}
+
+	// Authenticated upgrade run
+	runReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/upgrade/run", bytes.NewBufferString(`{"target":"bot","expected_tag":"v0.8.1"}`))
+	runReq.Header.Set("Authorization", "Bearer desktop-mgmt-token")
+	runReq.Header.Set("Content-Type", "application/json")
+	runResp, err := http.DefaultClient.Do(runReq)
+	if err != nil {
+		t.Fatalf("upgrade run: %v", err)
+	}
+	defer runResp.Body.Close()
+	if runResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", runResp.StatusCode)
+	}
+	var runInfo UpgradeRunInfo
+	if err := json.NewDecoder(runResp.Body).Decode(&runInfo); err != nil {
+		t.Fatalf("decode run info: %v", err)
+	}
+	if !runInfo.BotChanged || !runInfo.Restarting || runInfo.Target != "bot" {
+		t.Fatalf("unexpected run info: %+v", runInfo)
+	}
+	select {
+	case <-upgradeRestartCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-upgrade restart callback")
+	}
+
+	// Lifecycle restart & shutdown
+	rstReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/lifecycle/restart", nil)
+	rstReq.Header.Set("Authorization", "Bearer desktop-mgmt-token")
+	rstResp, err := http.DefaultClient.Do(rstReq)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	_ = rstResp.Body.Close()
+	if rstResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on restart, got %d", rstResp.StatusCode)
+	}
+	select {
+	case <-restartCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for restart callback")
+	}
+
+	sdReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/lifecycle/shutdown", nil)
+	sdReq.Header.Set("Authorization", "Bearer desktop-mgmt-token")
+	sdResp, err := http.DefaultClient.Do(sdReq)
+	if err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	_ = sdResp.Body.Close()
+	if sdResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on shutdown, got %d", sdResp.StatusCode)
+	}
+	select {
+	case <-shutdownCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown callback")
+	}
+}
