@@ -34,7 +34,7 @@ jobs:
             -o dist/agent-bot-linux-arm64 ./cmd/agent-bot
 
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -mod=readonly -trimpath -ldflags "$ldflags" \
+            go build -mod=readonly -trimpath -ldflags "$ldflags -H=windowsgui" \
             -o dist/agent-bot-windows-amd64.exe ./cmd/agent-bot
 
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 const (
@@ -659,6 +660,7 @@ func (u *Upgrader) execSmoke(ctx context.Context, timeout time.Duration, name st
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, name, args...)
+	procutil.HideWindow(cmd)
 	cmd.Env = engine.ScrubbedEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

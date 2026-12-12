@@ -35,20 +35,26 @@ const (
 	modeMCPBridge
 	modeAGYHook
 	modeRiskShim
+	modeSetup
+	modeAutoStart
 )
 
 type cliInvocation struct {
-	Mode      cliMode
-	TaskID    int64
-	DataDir   string
-	EnvFile   string
-	PushArgs  []string
-	BridgeURL string
-	ShimArgs  []string
+	Mode            cliMode
+	ExplicitDaemon  bool
+	AutoStartAction string
+	TaskID          int64
+	DataDir         string
+	EnvFile         string
+	PushArgs        []string
+	BridgeURL       string
+	ShimArgs        []string
 }
 
 const cliUsage = `用法：
-  agent-bot                         启动机器人常驻服务（Telegram / Discord / Slack / 飞书 / 钉钉，由 BOT_ENGINE 驱动 grok、codex、antigravity 或 opencode）
+  agent-bot                         启动机器人常驻服务（Windows 下首次未配置 .env 时自动打开可视化安装向导）
+  agent-bot setup                   打开可视化多 AI 检测与安装配置向导
+  agent-bot autostart [on|off]      查看、开启或关闭当前实例的 Windows 开机无窗口自启动
   agent-bot send [选项] "消息内容"   主动推送文字或文件到私聊（支持管道输入）
   agent-bot run-task <任务编号>      单次执行指定编号的定时任务（供系统调度器调用）
   agent-bot --version               查看版本号
@@ -84,7 +90,11 @@ func parseCLI(args []string) (cliInvocation, error) {
 		case "help", "-h", "--help", "-help":
 			return cliInvocation{Mode: modeHelp}, nil
 		case "serve", "daemon":
-			return cliInvocation{Mode: modeDaemon}, nil
+			return cliInvocation{Mode: modeDaemon, ExplicitDaemon: true}, nil
+		case "setup", "--setup", "-setup", "install", "--install":
+			return cliInvocation{Mode: modeSetup}, nil
+		case "autostart":
+			return cliInvocation{Mode: modeAutoStart, AutoStartAction: "status"}, nil
 		case "send", "notify", "push":
 			return cliInvocation{Mode: modePush}, nil
 		case "run-task":
@@ -94,6 +104,20 @@ func parseCLI(args []string) (cliInvocation, error) {
 		case "risk-shim":
 			return cliInvocation{Mode: modeRiskShim}, nil
 		}
+	}
+	if args[0] == "autostart" {
+		if len(args) == 2 {
+			act := strings.ToLower(strings.TrimSpace(args[1]))
+			switch act {
+			case "on", "enable", "true":
+				return cliInvocation{Mode: modeAutoStart, AutoStartAction: "on"}, nil
+			case "off", "disable", "false":
+				return cliInvocation{Mode: modeAutoStart, AutoStartAction: "off"}, nil
+			case "status":
+				return cliInvocation{Mode: modeAutoStart, AutoStartAction: "status"}, nil
+			}
+		}
+		return cliInvocation{}, errors.New("用法：agent-bot autostart [on|off|status]")
 	}
 	if args[0] == "risk-shim" {
 		return cliInvocation{Mode: modeRiskShim, ShimArgs: args[1:]}, nil

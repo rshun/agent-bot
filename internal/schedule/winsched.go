@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 const (
@@ -545,6 +547,7 @@ func winQuoteArg(s string) string {
 func runSystemSchtasks(args ...string) (string, error) {
 	var out bytes.Buffer
 	cmd := exec.Command("schtasks", args...)
+	procutil.HideWindow(cmd)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // DefaultModels is the curated fallback catalog when `opencode models` is unavailable
@@ -251,6 +252,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	runCtx := wd.Context()
 
 	cmd := exec.CommandContext(runCtx, c.resolvedBin(), args...)
+	procutil.HideWindow(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

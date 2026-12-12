@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/rshun/agent-bot/internal/actions"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 const (
@@ -254,6 +255,7 @@ func RunShim(ctx context.Context, shimArgs []string, stdin io.Reader, stdout, st
 	}
 
 	cmd := exec.CommandContext(ctx, realBin, toolArgs...)
+	procutil.HideWindow(cmd)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

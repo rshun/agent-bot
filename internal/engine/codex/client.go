@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // DefaultMaxTurns bounds agentic tool-call iterations per user message.
@@ -112,6 +113,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	runCtx := wd.Context()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), args...)
+	procutil.HideWindow(cmd)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}
@@ -429,6 +431,7 @@ func (c *Client) Models(ctx context.Context) (ModelList, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), "models")
+	procutil.HideWindow(cmd)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}
@@ -456,6 +459,7 @@ func (c *Client) modelsFromAppServer(ctx context.Context) (ModelList, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), "app-server")
+	procutil.HideWindow(cmd)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}
@@ -584,6 +588,7 @@ func (c *Client) Allowance(ctx context.Context) (Allowance, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, c.bin(), "app-server")
+	procutil.HideWindow(cmd)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}

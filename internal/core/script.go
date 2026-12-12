@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 	"github.com/rshun/agent-bot/internal/store"
 )
 
@@ -135,17 +136,21 @@ func pythonInterpreter() (string, error) {
 }
 
 func scriptCommand(ctx context.Context, path string) (*exec.Cmd, error) {
+	var cmd *exec.Cmd
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".py":
 		bin, err := pythonInterpreter()
 		if err != nil {
 			return nil, err
 		}
-		return exec.CommandContext(ctx, bin, path), nil
+		cmd = exec.CommandContext(ctx, bin, path)
 	case ".sh":
-		return exec.CommandContext(ctx, "/bin/sh", path), nil
+		cmd = exec.CommandContext(ctx, "/bin/sh", path)
+	default:
+		cmd = exec.CommandContext(ctx, path)
 	}
-	return exec.CommandContext(ctx, path), nil
+	procutil.HideWindow(cmd)
+	return cmd, nil
 }
 
 // scriptEnv is the process environment without bot secrets, plus task context for the script.

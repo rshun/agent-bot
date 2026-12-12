@@ -76,6 +76,23 @@ func TestParseCLI(t *testing.T) {
 	if err != nil || inv.Mode != modeRiskShim || !reflect.DeepEqual(inv.ShimArgs, []string{"git", "push", "origin", "feat/demo"}) {
 		t.Fatalf("risk-shim: %#v, err=%v", inv, err)
 	}
+	for _, flag := range []string{"setup", "--setup", "install"} {
+		if inv, err := parseCLI([]string{flag}); err != nil || inv.Mode != modeSetup {
+			t.Fatalf("%s: %#v, err=%v", flag, inv, err)
+		}
+	}
+	if inv, err := parseCLI([]string{"serve"}); err != nil || inv.Mode != modeDaemon || !inv.ExplicitDaemon {
+		t.Fatalf("serve: %#v, err=%v", inv, err)
+	}
+	if inv, err := parseCLI([]string{"autostart", "on"}); err != nil || inv.Mode != modeAutoStart || inv.AutoStartAction != "on" {
+		t.Fatalf("autostart on: %#v, err=%v", inv, err)
+	}
+	if inv, err := parseCLI([]string{"autostart", "off"}); err != nil || inv.Mode != modeAutoStart || inv.AutoStartAction != "off" {
+		t.Fatalf("autostart off: %#v, err=%v", inv, err)
+	}
+	if inv, err := parseCLI([]string{"autostart"}); err != nil || inv.Mode != modeAutoStart || inv.AutoStartAction != "status" {
+		t.Fatalf("autostart default: %#v, err=%v", inv, err)
+	}
 	inv, err = parseCLI([]string{"run-task", "42", "--data-dir", "/srv/data", "--env-file", "/srv/.env"})
 	if err != nil || inv.Mode != modeRunTask || inv.TaskID != 42 || inv.DataDir != "/srv/data" || inv.EnvFile != "/srv/.env" {
 		t.Fatalf("run-task flags after: %#v, err=%v", inv, err)

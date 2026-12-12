@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/rshun/agent-bot/internal/actions"
 	"github.com/rshun/agent-bot/internal/config"
@@ -36,6 +37,7 @@ import (
 	"github.com/rshun/agent-bot/internal/schedule"
 	"github.com/rshun/agent-bot/internal/store"
 	"github.com/rshun/agent-bot/internal/upgrade"
+	"github.com/rshun/agent-bot/internal/winsetup"
 )
 
 var version = "dev"
@@ -46,17 +48,35 @@ func main() {
 
 	inv, err := parseCLI(os.Args[1:])
 	if err != nil {
+		attachParentConsoleForCLI()
 		fmt.Fprintln(os.Stderr, err.Error()+"\n\n"+cliUsage)
 		os.Exit(2)
 	}
 	switch inv.Mode {
 	case modeVersion:
+		attachParentConsoleForCLI()
 		fmt.Printf("agent-bot %s\n", version)
 		return
 	case modeHelp:
+		attachParentConsoleForCLI()
 		fmt.Println(cliUsage)
 		return
+	case modeSetup:
+		if err := runSetupWizard(version); err != nil {
+			attachParentConsoleForCLI()
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	case modeAutoStart:
+		attachParentConsoleForCLI()
+		if err := runAutoStartCLI(inv.AutoStartAction); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	case modePush:
+		attachParentConsoleForCLI()
 		if isPushHelp(inv.PushArgs) {
 			fmt.Println(pushUsage)
 			return
@@ -106,6 +126,14 @@ func main() {
 	if !hasAnyPlatformTokenEnv() {
 		loadedEnv = config.LoadEnvFile(envCandidatePaths(os.Getenv("BOT_ENV_FILE"), exeDirs)...)
 	}
+	if inv.Mode == modeDaemon && !inv.ExplicitDaemon && isWindowsPlatform() && !hasAnyPlatformTokenEnv() {
+		if err := runSetupWizard(version); err != nil {
+			attachParentConsoleForCLI()
+			slog.Error("setup wizard", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		config.LoadUserProfile(home)
 	}
@@ -130,10 +158,16 @@ func main() {
 		slog.Error("data dir", "err", err)
 		os.Exit(1)
 	}
+	var daemonLogFile *os.File
 	if inv.Mode == modeRunTask && taskLogFile == nil {
 		taskLogFile = attachTaskSchedulerLog(dataDir)
 		if taskLogFile != nil {
 			defer taskLogFile.Close()
+		}
+	} else if inv.Mode == modeDaemon {
+		daemonLogFile = attachDaemonLog(dataDir)
+		if daemonLogFile != nil {
+			defer daemonLogFile.Close()
 		}
 	}
 	activeEnvFile := resolveActiveEnvFile(loadedEnv, inv.EnvFile, cfg.EnvFile, exeDirs)
@@ -543,6 +577,21 @@ func main() {
 			return bot.Run(ctx, svc.Handle)
 		}})
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		restartOnce   sync.Once
+		restartTarget string
+	)
+	svc.RequestRestart = func(exePath string) {
+		restartOnce.Do(func() {
+			restartTarget = exePath
+			slog.Info("restarting into upgraded binary", "exe", exePath)
+			stop()
+		})
+	}
+
 	if cfg.DesktopListen != "" {
 		displayName := cfg.DesktopBotName
 		if displayName == "" {
@@ -631,6 +680,66 @@ func main() {
 				}
 				return resp, nil
 			},
+			OnShutdown: func() {
+				slog.Info("desktop client requested graceful shutdown")
+				stop()
+			},
+			OnRestart: func() error {
+				slog.Info("desktop client requested graceful restart", "exe", botBin)
+				if svc.RequestRestart != nil {
+					svc.RequestRestart(botBin)
+				}
+				return nil
+			},
+			OnCheckUpgrade: func(ctx context.Context) (desktop.UpgradeCheckInfo, error) {
+				res := svc.CheckDesktopUpgrade(ctx)
+				return desktop.UpgradeCheckInfo{
+					BotCurrent:     res.Bot.Current,
+					BotLatest:      res.Bot.Latest,
+					BotUpdateReady: res.Bot.UpdateAvailable,
+					BotWritable:    res.Bot.Writable,
+					BotIsDev:       res.Bot.IsDev,
+					BotTargetPath:  res.Bot.TargetPath,
+					BotReleaseURL:  res.Bot.ReleaseURL,
+					BotWriteHint:   res.Bot.WriteHint,
+					BotError:       res.Bot.Error,
+					CLIDisplay:     res.CLIDisplay,
+					CLISupported:   res.CLISupported,
+					CLICurrent:     res.CLI.Current,
+					CLILatest:      res.CLI.Latest,
+					CLIUpdateReady: res.CLI.UpdateAvailable,
+					CLIWritable:    res.CLI.Writable,
+					CLIPath:        res.CLI.Path,
+					CLIWriteHint:   res.CLI.WriteHint,
+					CLIError:       res.CLI.Error,
+					AutoUpgrade:    res.AutoUpgrade,
+					AutoClock:      res.AutoClock,
+				}, nil
+			},
+			OnRunUpgrade: func(ctx context.Context, req desktop.UpgradeRunRequest) (desktop.UpgradeRunInfo, func(), error) {
+				res, runErr := svc.RunDesktopUpgrade(ctx, req.Target, req.ExpectedTag)
+				if runErr != nil {
+					return desktop.UpgradeRunInfo{}, nil, runErr
+				}
+				var afterReply func()
+				if res.Restarting && res.RestartExe != "" && svc.RequestRestart != nil {
+					targetExe := res.RestartExe
+					afterReply = func() {
+						svc.RequestRestart(targetExe)
+					}
+				}
+				return desktop.UpgradeRunInfo{
+					Target:     res.Target,
+					BotChanged: res.BotChanged,
+					BotOldVer:  res.BotOldVer,
+					BotNewVer:  res.BotNewVer,
+					CLIChanged: res.CLIChanged,
+					CLIOldVer:  res.CLIOldVer,
+					CLINewVer:  res.CLINewVer,
+					Restarting: res.Restarting,
+					Summary:    res.Summary,
+				}, afterReply, nil
+			},
 		})
 		if err != nil {
 			slog.Error("desktop", "err", err)
@@ -651,21 +760,6 @@ func main() {
 		runners = append(runners, runner{name: "desktop", run: func(ctx context.Context) error {
 			return bot.Run(ctx, svc.Handle)
 		}})
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	var (
-		restartOnce   sync.Once
-		restartTarget string
-	)
-	svc.RequestRestart = func(exePath string) {
-		restartOnce.Do(func() {
-			restartTarget = exePath
-			slog.Info("restarting into upgraded binary", "exe", exePath)
-			stop()
-		})
 	}
 
 	if actionsForSvc != nil {
@@ -727,6 +821,9 @@ func main() {
 		_ = db.Close()
 		if taskLogFile != nil {
 			_ = taskLogFile.Close()
+		}
+		if daemonLogFile != nil {
+			_ = daemonLogFile.Close()
 		}
 		if mcpEng, ok := eng.(engine.MCPEngine); ok {
 			mcpEng.ResetLeader(context.Background())
@@ -896,26 +993,103 @@ func buildSystemScheduler(home, dataDir, envFile string) (schedule.Backend, erro
 }
 
 func attachTaskSchedulerLog(dataDir string) *os.File {
-	if dataDir == "" {
+	return attachRotatingLogFile(dataDir, "task-scheduler.log", 2<<20)
+}
+
+func attachDaemonLog(dataDir string) *os.File {
+	return attachRotatingLogFile(dataDir, "bot.log", 5<<20)
+}
+
+func attachRotatingLogFile(dataDir, filename string, maxBytes int64) *os.File {
+	if dataDir == "" || filename == "" {
 		return nil
 	}
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil
 	}
-	logPath := filepath.Join(dataDir, "task-scheduler.log")
-	if info, err := os.Stat(logPath); err == nil && info.Size() >= 2<<20 {
+	logPath := filepath.Join(dataDir, filename)
+	if info, err := os.Stat(logPath); err == nil && info.Size() >= maxBytes {
 		_ = os.Rename(logPath, logPath+".1")
 	}
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil
 	}
-	if stderrInfo, sErr := os.Stderr.Stat(); sErr == nil {
+	var dest io.Writer = f
+	if stderrInfo, sErr := os.Stderr.Stat(); sErr == nil && stderrInfo != nil {
 		if logInfo, lErr := f.Stat(); lErr == nil && os.SameFile(stderrInfo, logInfo) {
 			_ = f.Close()
 			return nil
 		}
+		dest = io.MultiWriter(os.Stderr, f)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, f), nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(dest, nil)))
 	return f
+}
+
+func runSetupWizard(ver string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ws, err := winsetup.NewWizardServer(ver, nil, nil)
+	if err != nil {
+		return err
+	}
+	return ws.Run(ctx)
+}
+
+func runAutoStartCLI(action string) error {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return fmt.Errorf("无法定位当前程序路径: %w", err)
+	}
+	if real, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && real != "" {
+		exe = real
+	}
+	exeDirs := executableDirs()
+	_ = config.LoadEnvFile(envCandidatePaths(os.Getenv("BOT_ENV_FILE"), exeDirs)...)
+
+	shortID := inferInstanceShortID(exe)
+	entryName := winsetup.AutoStartEntryName(shortID)
+	auto := winsetup.NewSystemAutoStarter()
+
+	switch action {
+	case "on":
+		if err := auto.Set(entryName, exe, true); err != nil {
+			return err
+		}
+		fmt.Printf("已开启开机无窗口自启动：%s -> %s\n", entryName, exe)
+		return nil
+	case "off":
+		if err := auto.Set(entryName, exe, false); err != nil {
+			return err
+		}
+		fmt.Printf("已关闭开机自启动：%s\n", entryName)
+		return nil
+	default:
+		curPath, enabled, err := auto.Get(entryName)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			fmt.Printf("开机自启动：已开启 (%s -> %s)\n", entryName, curPath)
+		} else {
+			fmt.Printf("开机自启动：未开启 (%s)\n", entryName)
+		}
+		return nil
+	}
+}
+
+func inferInstanceShortID(exePath string) string {
+	base := strings.ToLower(filepath.Base(exePath))
+	for _, spec := range winsetup.BuiltinEngines() {
+		if strings.HasPrefix(base, spec.BinaryPrefix+"-") || base == spec.BinaryPrefix+".exe" || base == spec.BinaryPrefix {
+			return spec.ID
+		}
+	}
+	if rawEng := strings.TrimSpace(os.Getenv("BOT_ENGINE")); rawEng != "" {
+		if spec, ok := winsetup.EngineSpecByID(rawEng); ok {
+			return spec.ID
+		}
+	}
+	return "default"
 }

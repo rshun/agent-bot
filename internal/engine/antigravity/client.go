@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/procutil"
 )
 
 // DefaultModels is the curated fallback catalog when `agy models` is unavailable
@@ -153,6 +154,7 @@ func (c *Client) Reply(ctx context.Context, opts ReplyOptions) (HeadlessResult, 
 	}
 
 	cmd := exec.CommandContext(runCtx, c.bin(), args...)
+	procutil.HideWindow(cmd)
 	if c.Workspace != "" {
 		cmd.Dir = c.Workspace
 	}

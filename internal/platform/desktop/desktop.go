@@ -5,6 +5,7 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -84,6 +85,49 @@ type ContextSyncResponse struct {
 	Room      *group.RoomState  `json:"room,omitempty"`
 }
 
+// UpgradeCheckInfo reports current and latest versions for both agent-bot and its backend CLI.
+type UpgradeCheckInfo struct {
+	BotCurrent     string `json:"bot_current"`
+	BotLatest      string `json:"bot_latest,omitempty"`
+	BotUpdateReady bool   `json:"bot_update_available"`
+	BotWritable    bool   `json:"bot_writable"`
+	BotIsDev       bool   `json:"bot_is_dev"`
+	BotTargetPath  string `json:"bot_target_path,omitempty"`
+	BotReleaseURL  string `json:"bot_release_url,omitempty"`
+	BotWriteHint   string `json:"bot_write_hint,omitempty"`
+	BotError       string `json:"bot_error,omitempty"`
+	CLIDisplay     string `json:"cli_display"`
+	CLISupported   bool   `json:"cli_supported"`
+	CLICurrent     string `json:"cli_current,omitempty"`
+	CLILatest      string `json:"cli_latest,omitempty"`
+	CLIUpdateReady bool   `json:"cli_update_available"`
+	CLIWritable    bool   `json:"cli_writable"`
+	CLIPath        string `json:"cli_path,omitempty"`
+	CLIWriteHint   string `json:"cli_write_hint,omitempty"`
+	CLIError       string `json:"cli_error,omitempty"`
+	AutoUpgrade    bool   `json:"auto_upgrade"`
+	AutoClock      string `json:"auto_clock,omitempty"`
+}
+
+// UpgradeRunRequest specifies which components to upgrade via the desktop API.
+type UpgradeRunRequest struct {
+	Target      string `json:"target,omitempty"`
+	ExpectedTag string `json:"expected_tag,omitempty"`
+}
+
+// UpgradeRunInfo reports the outcome of a triggered upgrade.
+type UpgradeRunInfo struct {
+	Target     string `json:"target"`
+	BotChanged bool   `json:"bot_changed"`
+	BotOldVer  string `json:"bot_old_version,omitempty"`
+	BotNewVer  string `json:"bot_new_version,omitempty"`
+	CLIChanged bool   `json:"cli_changed"`
+	CLIOldVer  string `json:"cli_old_version,omitempty"`
+	CLINewVer  string `json:"cli_new_version,omitempty"`
+	Restarting bool   `json:"restarting"`
+	Summary    string `json:"summary"`
+}
+
 // Options configures a Desktop Adapter instance.
 type Options struct {
 	ListenAddr     string
@@ -96,6 +140,10 @@ type Options struct {
 	OnCancel       func(ctx context.Context, chatID string, isGroup bool) bool
 	OnSyncContext  func(ctx context.Context, chatID string, req ContextSyncRequest) (ContextSyncResponse, error)
 	OnGetContext   func(ctx context.Context, chatID string) (ContextSyncResponse, error)
+	OnShutdown     func()
+	OnRestart      func() error
+	OnCheckUpgrade func(ctx context.Context) (UpgradeCheckInfo, error)
+	OnRunUpgrade   func(ctx context.Context, req UpgradeRunRequest) (UpgradeRunInfo, func(), error)
 }
 
 // ProjectFileRef references a file inside a bound project workspace using portable relative paths.
@@ -182,9 +230,13 @@ type Bot struct {
 	attachmentDir  string
 	meta           BotMeta
 
-	onCancel      func(ctx context.Context, chatID string, isGroup bool) bool
-	onSyncContext func(ctx context.Context, chatID string, req ContextSyncRequest) (ContextSyncResponse, error)
-	onGetContext  func(ctx context.Context, chatID string) (ContextSyncResponse, error)
+	onCancel       func(ctx context.Context, chatID string, isGroup bool) bool
+	onSyncContext  func(ctx context.Context, chatID string, req ContextSyncRequest) (ContextSyncResponse, error)
+	onGetContext   func(ctx context.Context, chatID string) (ContextSyncResponse, error)
+	onShutdown     func()
+	onRestart      func() error
+	onCheckUpgrade func(ctx context.Context) (UpgradeCheckInfo, error)
+	onRunUpgrade   func(ctx context.Context, req UpgradeRunRequest) (UpgradeRunInfo, func(), error)
 
 	mu        sync.RWMutex
 	handler   Handler
@@ -246,6 +298,10 @@ func New(opts Options) (*Bot, error) {
 		onCancel:       opts.OnCancel,
 		onSyncContext:  opts.OnSyncContext,
 		onGetContext:   opts.OnGetContext,
+		onShutdown:     opts.OnShutdown,
+		onRestart:      opts.OnRestart,
+		onCheckUpgrade: opts.OnCheckUpgrade,
+		onRunUpgrade:   opts.OnRunUpgrade,
 		clients:        make(map[*wsClient]struct{}),
 		memIdem:        make(map[string]struct{}),
 	}
@@ -297,6 +353,10 @@ func (b *Bot) HTTPHandler() http.Handler {
 	mux.HandleFunc("/api/v1/attachments", b.requireAuth(b.handleUploadAttachment))
 	mux.HandleFunc("/api/v1/attachments/", b.requireAuth(b.handleGetAttachment))
 	mux.HandleFunc("/api/v1/chats/", b.requireAuth(b.handleChatRoutes))
+	mux.HandleFunc("/api/v1/lifecycle/shutdown", b.requireAuth(b.handleLifecycleShutdown))
+	mux.HandleFunc("/api/v1/lifecycle/restart", b.requireAuth(b.handleLifecycleRestart))
+	mux.HandleFunc("/api/v1/upgrade/check", b.requireAuth(b.handleUpgradeCheck))
+	mux.HandleFunc("/api/v1/upgrade/run", b.requireAuth(b.handleUpgradeRun))
 	mux.HandleFunc("/api/v1/ws", b.handleWS)
 	return b.corsMiddleware(mux)
 }
@@ -449,6 +509,110 @@ func (b *Bot) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	meta := b.currentMeta(r.Context())
 	writeJSON(w, http.StatusOK, meta)
+}
+
+func (b *Bot) handleLifecycleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if b.onShutdown == nil {
+		writeJSONError(w, http.StatusNotImplemented, "shutdown hook not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": "shutting_down",
+	})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	fn := b.onShutdown
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		fn()
+	}()
+}
+
+func (b *Bot) handleLifecycleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if b.onRestart == nil {
+		writeJSONError(w, http.StatusNotImplemented, "restart hook not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": "restarting",
+	})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	fn := b.onRestart
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_ = fn()
+	}()
+}
+
+func (b *Bot) handleUpgradeCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if b.onCheckUpgrade == nil {
+		writeJSONError(w, http.StatusNotImplemented, "upgrade check not configured")
+		return
+	}
+	info, err := b.onCheckUpgrade(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (b *Bot) handleUpgradeRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if b.onRunUpgrade == nil {
+		writeJSONError(w, http.StatusNotImplemented, "upgrade runner not configured")
+		return
+	}
+	var req UpgradeRunRequest
+	if r.Body != nil {
+		defer r.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid json body")
+				return
+			}
+		}
+	}
+	info, afterReply, err := b.onRunUpgrade(r.Context(), req)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	if afterReply != nil {
+		go func() {
+			time.Sleep(120 * time.Millisecond)
+			afterReply()
+		}()
+	}
 }
 
 func (b *Bot) currentMeta(ctx context.Context) BotMeta {
