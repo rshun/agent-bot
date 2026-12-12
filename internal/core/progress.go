@@ -118,6 +118,18 @@ func (s *Service) startProgress(ctx context.Context, it item) *progressView {
 		interval = defaultProgressInterval
 	}
 	eager := s.ShowProgress || s.ProgressInterval > 0
+	if pp, ok := it.out.(platform.ProgressPolicy); ok {
+		pEager, pInterval := pp.ProgressPolicy()
+		eager = pEager
+		interval = pInterval
+	} else if s.PlatformProgressIntervals != nil {
+		if pInterval, ok := s.PlatformProgressIntervals[it.in.Platform]; ok {
+			interval = pInterval
+			if pInterval == 0 {
+				eager = true
+			}
+		}
+	}
 	if !eager && s.AutoProgressDelay <= 0 {
 		return nil
 	}
@@ -255,7 +267,7 @@ func (v *progressView) Show(ctx context.Context, text string) {
 	if text == v.lastText {
 		return
 	}
-	if !v.lastEdit.IsZero() && time.Since(v.lastEdit) < v.interval {
+	if v.interval > 0 && !v.lastEdit.IsZero() && time.Since(v.lastEdit) < v.interval {
 		return
 	}
 	v.lastEdit = time.Now()

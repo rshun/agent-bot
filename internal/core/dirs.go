@@ -11,6 +11,7 @@ import (
 	"github.com/rshun/agent-bot/internal/engine"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/sandbox"
+	"github.com/rshun/agent-bot/internal/store"
 )
 
 const dirUsage = `用法：
@@ -35,19 +36,19 @@ func (s *Service) dirCommand(ctx context.Context, in platform.Inbound, arg strin
 	case fields[0] == "add" && len(fields) == 3 && fields[1] == "ro":
 		return readNotNeeded, nil
 	case fields[0] == "add" && len(fields) == 3 && fields[1] == "rw":
-		path, err := s.grantDir(ctx, fields[2])
+		path, err := s.grantDirForChat(ctx, in.Platform, in.ChatID, fields[2])
 		if err != nil {
 			return err.Error(), nil
 		}
 		s.recordAudit(ctx, in, "", "perm", "dir_grant", path, "rw")
 		reply := fmt.Sprintf("已添加 %s（可读写）。", path)
-		if ready, _, _, reason := s.fileAccess(ctx); !ready {
+		if ready, _, _, reason := s.fileAccessForChat(ctx, in.Platform, in.ChatID); !ready {
 			reply += "\n文件功能当前不可用：" + reason
 		}
 		return reply, nil
 	case fields[0] == "del" && len(fields) >= 2:
 		path := strings.TrimSpace(strings.TrimPrefix(arg, "del"))
-		removed, err := s.revokeDir(ctx, path)
+		removed, err := s.revokeDirForChat(ctx, in.Platform, in.ChatID, path)
 		if err != nil {
 			return "", err
 		}
@@ -62,7 +63,7 @@ func (s *Service) dirCommand(ctx context.Context, in platform.Inbound, arg strin
 }
 
 func (s *Service) dirList(ctx context.Context, in platform.Inbound) (string, error) {
-	rw, err := s.writeDirs(ctx)
+	rw, err := s.writeDirsForChat(ctx, in.Platform, in.ChatID)
 	if err != nil {
 		return "", err
 	}
@@ -76,7 +77,7 @@ func (s *Service) dirList(ctx context.Context, in platform.Inbound) (string, err
 			fmt.Fprintf(&b, "- %s\n", path)
 		}
 	}
-	ready, _, _, reason := s.fileAccess(ctx)
+	ready, _, _, reason := s.fileAccessForChat(ctx, in.Platform, in.ChatID)
 	if !ready {
 		b.WriteString("\n文件功能当前不可用：" + reason)
 	}
@@ -89,11 +90,16 @@ func (s *Service) applyGrants(ctx context.Context, text string) []string {
 	return s.applyGrantsForInbound(ctx, platform.Inbound{}, text)
 }
 
+func (s *Service) applyGrantsForChat(ctx context.Context, plat, chatID, text string) []string {
+	return s.applyGrantsForInbound(ctx, platform.Inbound{Platform: plat, ChatID: chatID}, text)
+}
+
 func (s *Service) applyGrantsForInbound(ctx context.Context, in platform.Inbound, text string) []string {
+	plat, chatID := in.Platform, in.ChatID
 	grant, revoke := parseGrants(text)
 	var notes []string
 	for _, raw := range revoke {
-		removed, err := s.revokeDir(ctx, raw)
+		removed, err := s.revokeDirForChat(ctx, plat, chatID, raw)
 		switch {
 		case err != nil:
 			slog.Error("revoke dir", "err", err)
@@ -106,7 +112,7 @@ func (s *Service) applyGrantsForInbound(ctx context.Context, in platform.Inbound
 		}
 	}
 	for _, raw := range grant {
-		path, err := s.grantDir(ctx, raw)
+		path, err := s.grantDirForChat(ctx, plat, chatID, raw)
 		if err != nil {
 			notes = append(notes, "没有允许写入 "+raw+"："+err.Error())
 			continue
@@ -115,7 +121,7 @@ func (s *Service) applyGrantsForInbound(ctx context.Context, in platform.Inbound
 		notes = append(notes, "已允许写入 "+path+"。")
 	}
 	if len(grant) > 0 {
-		if ready, _, _, reason := s.fileAccess(ctx); !ready {
+		if ready, _, _, reason := s.fileAccessForChat(ctx, plat, chatID); !ready {
 			notes = append(notes, "文件功能当前不可用："+reason)
 		}
 	}
@@ -271,10 +277,184 @@ func (s *Service) fileAccess(ctx context.Context) (ready bool, profile string, r
 	return true, profile, rw, ""
 }
 
+// isScopedDirPlatform reports whether writable directory permissions are isolated by project/chat scope.
+func isScopedDirPlatform(plat string) bool {
+	return plat == platform.Desktop
+}
+
+func (s *Service) dirScopeKey(ctx context.Context, plat, chatID string) string {
+	if s.Store != nil && strings.TrimSpace(chatID) != "" {
+		if cc, ok, err := s.Store.ChatContext(ctx, plat, chatID); err == nil && ok && strings.TrimSpace(cc.ProjectID) != "" {
+			return "project:" + strings.TrimSpace(cc.ProjectID)
+		}
+	}
+	return "chat:" + strings.TrimSpace(chatID)
+}
+
+func (s *Service) grantDirForChat(ctx context.Context, plat, chatID, raw string) (string, error) {
+	if !isScopedDirPlatform(plat) {
+		return s.grantDir(ctx, raw)
+	}
+	if s.Sandbox == nil {
+		return "", errors.New("没有配置沙箱，不能允许写入。")
+	}
+	path, err := s.Sandbox.Policy.CheckDir(raw)
+	if err != nil {
+		return "", err
+	}
+	scopeKey := s.dirScopeKey(ctx, plat, chatID)
+	if err := s.Store.PutScopedDir(ctx, plat, scopeKey, path, "rw"); err != nil {
+		slog.Error("save scoped dir", "err", err)
+		return "", errors.New("保存失败。")
+	}
+	return path, nil
+}
+
+func (s *Service) revokeDirForChat(ctx context.Context, plat, chatID, raw string) (bool, error) {
+	if !isScopedDirPlatform(plat) {
+		return s.revokeDir(ctx, raw)
+	}
+	scopeKey := s.dirScopeKey(ctx, plat, chatID)
+	candidates := []string{raw, filepath.Clean(raw)}
+	if real, err := filepath.EvalSymlinks(filepath.Clean(raw)); err == nil {
+		candidates = append(candidates, real)
+	}
+	for _, path := range candidates {
+		removed, err := s.Store.DeleteScopedDir(ctx, plat, scopeKey, path)
+		if err != nil {
+			return false, err
+		}
+		if removed {
+			_, _, _, _ = s.fileAccessForChat(ctx, plat, chatID)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) writeDirsForChat(ctx context.Context, plat, chatID string) ([]string, error) {
+	if !isScopedDirPlatform(plat) {
+		return s.writeDirs(ctx)
+	}
+	if s.Store == nil {
+		return nil, nil
+	}
+	scopeKey := s.dirScopeKey(ctx, plat, chatID)
+	dirs, err := s.Store.ScopedDirs(ctx, plat, scopeKey)
+	if err != nil {
+		return nil, err
+	}
+	var rw []string
+	for _, d := range dirs {
+		if d.Mode == "rw" {
+			rw = append(rw, d.Path)
+		}
+	}
+	return rw, nil
+}
+
+// fileAccessForChat computes effective writable dirs and sandbox profile for one chat.
+// Non-desktop platforms continue to use process-global directory grants.
+func (s *Service) fileAccessForChat(ctx context.Context, plat, chatID string) (ready bool, profile string, rw []string, reason string) {
+	if !isScopedDirPlatform(plat) {
+		return s.fileAccess(ctx)
+	}
+	if s.Sandbox == nil {
+		return false, "", nil, "没有配置沙箱。"
+	}
+	rw, err := s.writeDirsForChat(ctx, plat, chatID)
+	if err != nil {
+		slog.Error("load scoped dirs", "err", err)
+		return false, "", nil, "读取项目目录权限失败。"
+	}
+	if !s.Sandbox.Enabled {
+		// On Windows where bwrap/sandbox.toml is unavailable, still pass validated scoped WriteDirs
+		// to the engine so project-scoped file boundaries are enforced by engine policies/hooks.
+		return true, "", rw, ""
+	}
+	profile = sandbox.ProfileName
+	if err := s.Sandbox.Sync(rw); err != nil {
+		if errors.Is(err, sandbox.ErrUnmanaged) {
+			slog.Error("sandbox profile is not managed by the bot", "path", s.Sandbox.Path)
+			return false, "", nil, s.Sandbox.Path + " 不是 bot 生成的，请管理员手动合并 codexbot 配置。"
+		}
+		if !errors.Is(err, sandbox.ErrDenyUnavailable) {
+			slog.Error("write sandbox profile", "err", err)
+			return false, "", nil, "写入沙箱配置失败。"
+		}
+		profile = ""
+	}
+	return true, profile, rw, ""
+}
+
+// SyncDesktopChatContext validates and persists project workspace binding and scoped writable directories
+// for one desktop chat/requirement.
+func (s *Service) SyncDesktopChatContext(ctx context.Context, chatID, projectID, projectName, workDir, background string, writeDirs []string) (store.ChatContext, []string, error) {
+	if s.Store == nil {
+		return store.ChatContext{}, nil, errors.New("store unavailable")
+	}
+	cleanWorkDir := strings.TrimSpace(workDir)
+	if cleanWorkDir != "" && s.Sandbox != nil {
+		checked, err := s.Sandbox.Policy.CheckDir(cleanWorkDir)
+		if err != nil {
+			return store.ChatContext{}, nil, fmt.Errorf("work_dir invalid: %w", err)
+		}
+		cleanWorkDir = checked
+	}
+	cc := store.ChatContext{
+		Platform:    platform.Desktop,
+		ChatID:      strings.TrimSpace(chatID),
+		ProjectID:   strings.TrimSpace(projectID),
+		ProjectName: strings.TrimSpace(projectName),
+		WorkDir:     cleanWorkDir,
+		Background:  strings.TrimSpace(background),
+	}
+	if err := s.Store.PutChatContext(ctx, cc); err != nil {
+		return store.ChatContext{}, nil, err
+	}
+	var validated []string
+	seen := map[string]struct{}{}
+	for _, raw := range writeDirs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		p := raw
+		if s.Sandbox != nil {
+			checked, err := s.Sandbox.Policy.CheckDir(raw)
+			if err != nil {
+				return store.ChatContext{}, nil, fmt.Errorf("write_dir %q invalid: %w", raw, err)
+			}
+			p = checked
+		}
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			validated = append(validated, p)
+		}
+	}
+	if writeDirs != nil {
+		scopeKey := s.dirScopeKey(ctx, platform.Desktop, chatID)
+		if err := s.Store.ReplaceScopedDirs(ctx, platform.Desktop, scopeKey, validated, "rw"); err != nil {
+			return store.ChatContext{}, nil, err
+		}
+	} else {
+		var err error
+		validated, err = s.writeDirsForChat(ctx, platform.Desktop, chatID)
+		if err != nil {
+			return store.ChatContext{}, nil, err
+		}
+	}
+	return cc, validated, nil
+}
+
 // newSessionOptions fills the sandbox and shell fields for a brand-new session and returns the profile to record.
 func (s *Service) newSessionOptions(ctx context.Context, opts *engine.ReplyOptions) string {
+	return s.newSessionOptionsForChat(ctx, "", "", opts)
+}
+
+func (s *Service) newSessionOptionsForChat(ctx context.Context, plat, chatID string, opts *engine.ReplyOptions) string {
 	opts.ShellTools = s.shellEnabled(ctx)
-	ready, profile, rw, _ := s.fileAccess(ctx)
+	ready, profile, rw, _ := s.fileAccessForChat(ctx, plat, chatID)
 	if !ready {
 		return ""
 	}

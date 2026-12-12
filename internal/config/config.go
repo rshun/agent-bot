@@ -38,35 +38,42 @@ type Config struct {
 	DingTalkClientID     string
 	DingTalkClientSecret string
 	DingTalkRobotCode    string
+	DesktopListen        string
+	DesktopToken         string
+	DesktopOrigins       []string
+	DesktopBotName       string
+	DesktopBotHandle     string
 	TelegramUsers        map[string]struct{}
 	DiscordUsers         map[string]struct{}
 	SlackUsers           map[string]struct{}
 	FeishuUsers          map[string]struct{}
 	DingTalkUsers        map[string]struct{}
+	DesktopUsers         map[string]struct{}
 	TelegramAdmins       map[string]struct{}
 	DiscordAdmins        map[string]struct{}
 	SlackAdmins          map[string]struct{}
 	FeishuAdmins         map[string]struct{}
 	DingTalkAdmins       map[string]struct{}
+	DesktopAdmins        map[string]struct{}
 	DataDir              string
-	DefaultModel     string
-	AutoDefaultModel bool
-	CandidateModels  []string
-	FallbackModels   []string
-	EngineBin       string
-	EngineHome      string
-	AuthPath        string
-	BillingURL      string
-	UserURL         string
-	EngineTimeout     time.Duration
-	EngineIdleTimeout time.Duration
-	EngineMaxTurns    int
-	QueueLimit      int
-	WebSearch       bool
-	LinkPrefetch    bool
-	AllowShell      bool
-	ShowProgress    bool
-	EnvFile         string
+	DefaultModel         string
+	AutoDefaultModel     bool
+	CandidateModels      []string
+	FallbackModels       []string
+	EngineBin            string
+	EngineHome           string
+	AuthPath             string
+	BillingURL           string
+	UserURL              string
+	EngineTimeout        time.Duration
+	EngineIdleTimeout    time.Duration
+	EngineMaxTurns       int
+	QueueLimit           int
+	WebSearch            bool
+	LinkPrefetch         bool
+	AllowShell           bool
+	ShowProgress         bool
+	EnvFile              string
 	// Location is the time zone for scheduled tasks and daily auto-upgrades.
 	Location        *time.Location
 	TaskLimit       int
@@ -186,8 +193,17 @@ func Load() (Config, error) {
 		dingTalkRobotCode = dingTalkClientID
 	}
 
-	if token == "" && discordToken == "" && slackBotToken == "" && feishuAppID == "" && dingTalkClientID == "" {
-		return Config{}, fmt.Errorf("at least one chat platform must be configured (TELEGRAM_BOT_TOKEN, DISCORD_BOT_TOKEN, SLACK_BOT_TOKEN+SLACK_APP_TOKEN, FEISHU_APP_ID+FEISHU_APP_SECRET, or DINGTALK_CLIENT_ID+DINGTALK_CLIENT_SECRET)")
+	desktopListen := strings.TrimSpace(os.Getenv("DESKTOP_LISTEN"))
+	desktopToken := strings.TrimSpace(os.Getenv("DESKTOP_TOKEN"))
+	desktopOrigins := parseCSVList(os.Getenv("DESKTOP_ALLOWED_ORIGINS"))
+	desktopBotName := strings.TrimSpace(os.Getenv("DESKTOP_BOT_NAME"))
+	desktopBotHandle := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(os.Getenv("DESKTOP_BOT_HANDLE"))), "@")
+	if (desktopListen == "") != (desktopToken == "") {
+		return Config{}, fmt.Errorf("DESKTOP_LISTEN and DESKTOP_TOKEN must both be set when enabling Desktop channel")
+	}
+
+	if token == "" && discordToken == "" && slackBotToken == "" && feishuAppID == "" && dingTalkClientID == "" && desktopListen == "" {
+		return Config{}, fmt.Errorf("at least one chat platform must be configured (TELEGRAM_BOT_TOKEN, DISCORD_BOT_TOKEN, SLACK_BOT_TOKEN+SLACK_APP_TOKEN, FEISHU_APP_ID+FEISHU_APP_SECRET, DINGTALK_CLIENT_ID+DINGTALK_CLIENT_SECRET, or DESKTOP_LISTEN+DESKTOP_TOKEN)")
 	}
 
 	var allowed map[string]struct{}
@@ -205,6 +221,8 @@ func Load() (Config, error) {
 	var slackGroups map[string]struct{}
 	var feishuGroups map[string]struct{}
 	var dingTalkGroups map[string]struct{}
+	var desktopUsers map[string]struct{}
+	var desktopAdmins map[string]struct{}
 	if token != "" {
 		rawUsers := firstNonEmptyEnv("ALLOWED_USER_IDS", "ALLOWED_USER_ID")
 		allowed, err = parseUsers(rawUsers, "ALLOWED_USER_IDS", "Telegram")
@@ -278,6 +296,23 @@ func Load() (Config, error) {
 		dingTalkGroups, err = parseOptionalStringIDs(os.Getenv("DINGTALK_ALLOWED_GROUP_IDS"), "DINGTALK_ALLOWED_GROUP_IDS", "DingTalk")
 		if err != nil {
 			return Config{}, err
+		}
+	}
+	if desktopListen != "" {
+		rawUsers := firstNonEmptyEnv("DESKTOP_ALLOWED_USER_IDS", "DESKTOP_USER_ID")
+		if rawUsers == "" {
+			rawUsers = "local-user"
+		}
+		desktopUsers, err = parseStringIDs(rawUsers, "DESKTOP_ALLOWED_USER_IDS", "Desktop")
+		if err != nil {
+			return Config{}, err
+		}
+		desktopAdmins, err = parseOptionalStringIDs(os.Getenv("DESKTOP_ADMIN_USER_IDS"), "DESKTOP_ADMIN_USER_IDS", "Desktop")
+		if err != nil {
+			return Config{}, err
+		}
+		if len(desktopAdmins) == 0 {
+			desktopAdmins = desktopUsers
 		}
 	}
 
@@ -565,48 +600,55 @@ func Load() (Config, error) {
 		DingTalkClientID:     dingTalkClientID,
 		DingTalkClientSecret: dingTalkClientSecret,
 		DingTalkRobotCode:    dingTalkRobotCode,
+		DesktopListen:        desktopListen,
+		DesktopToken:         desktopToken,
+		DesktopOrigins:       desktopOrigins,
+		DesktopBotName:       desktopBotName,
+		DesktopBotHandle:     desktopBotHandle,
 		TelegramUsers:        allowed,
 		DiscordUsers:         discordUsers,
 		SlackUsers:           slackUsers,
 		FeishuUsers:          feishuUsers,
 		DingTalkUsers:        dingTalkUsers,
+		DesktopUsers:         desktopUsers,
 		TelegramAdmins:       tgAdmins,
 		DiscordAdmins:        discordAdmins,
 		SlackAdmins:          slackAdmins,
 		FeishuAdmins:         feishuAdmins,
 		DingTalkAdmins:       dingTalkAdmins,
+		DesktopAdmins:        desktopAdmins,
 		DataDir:              dataDir,
 		DefaultModel:         model,
 		AutoDefaultModel:     autoDefaultModel,
 		CandidateModels:      models,
 		FallbackModels:       fallbackModels,
-		EngineBin:           bin,
-		EngineHome:          engineHome,
-		AuthPath:            auth,
-		BillingURL:          billing,
-		UserURL:             userURL,
-		EngineTimeout:       timeout,
-		EngineIdleTimeout:   idleTimeout,
-		EngineMaxTurns:      maxTurns,
-		QueueLimit:          queueLimit,
-		WebSearch:           webSearch,
-		LinkPrefetch:        linkPrefetch,
-		AllowShell:          allowShell,
-		ShowProgress:        showProgress,
-		EnvFile:             envFile,
-		Location:            location,
-		TaskLimit:           taskLimit,
-		TaskMinInterval:     minInterval,
-		ScriptDirs:          scriptDirs,
-		ScriptTimeout:       scriptTimeout,
-		AutoUpgrade:         autoUpgrade,
-		AutoUpgradeTime:     autoUpgradeTime,
-		UpgradeRepo:         upgradeRepo,
-		NPMBin:              npmBin,
-		STTAPIKey:           sttAPIKey,
-		STTBaseURL:          sttBaseURL,
-		STTModel:            sttModel,
-		STTLanguage:         sttLang,
+		EngineBin:            bin,
+		EngineHome:           engineHome,
+		AuthPath:             auth,
+		BillingURL:           billing,
+		UserURL:              userURL,
+		EngineTimeout:        timeout,
+		EngineIdleTimeout:    idleTimeout,
+		EngineMaxTurns:       maxTurns,
+		QueueLimit:           queueLimit,
+		WebSearch:            webSearch,
+		LinkPrefetch:         linkPrefetch,
+		AllowShell:           allowShell,
+		ShowProgress:         showProgress,
+		EnvFile:              envFile,
+		Location:             location,
+		TaskLimit:            taskLimit,
+		TaskMinInterval:      minInterval,
+		ScriptDirs:           scriptDirs,
+		ScriptTimeout:        scriptTimeout,
+		AutoUpgrade:          autoUpgrade,
+		AutoUpgradeTime:      autoUpgradeTime,
+		UpgradeRepo:          upgradeRepo,
+		NPMBin:               npmBin,
+		STTAPIKey:            sttAPIKey,
+		STTBaseURL:           sttBaseURL,
+		STTModel:             sttModel,
+		STTLanguage:          sttLang,
 		GroupBusDir:          groupBusDir,
 		TelegramGroups:       tgGroups,
 		DiscordGroups:        discordGroups,
@@ -614,8 +656,8 @@ func Load() (Config, error) {
 		FeishuGroups:         feishuGroups,
 		DingTalkGroups:       dingTalkGroups,
 		DiscordEnableGroups:  discordEnableGroups,
-		GroupMaxTurns:       groupMaxTurns,
-		GroupMode:           groupMode,
+		GroupMaxTurns:        groupMaxTurns,
+		GroupMode:            groupMode,
 	}, nil
 }
 

@@ -129,8 +129,9 @@ func (s *Service) flushFiles(ctx context.Context, out platform.Replier, chatID, 
 			continue
 		}
 		file := platform.OutFile{
-			Name:    f.Name,
-			Caption: clipCaption(f.Caption),
+			Name:       f.Name,
+			Caption:    clipCaption(f.Caption),
+			SourcePath: path,
 			// Every open checks the file again on the descriptor it returns, so the bytes
 			// sent are the bytes that passed the check, whatever happened to the path since.
 			Open: func() (io.ReadCloser, int64, error) {

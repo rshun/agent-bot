@@ -99,6 +99,8 @@ type Service struct {
 	ShowProgress bool
 	// ProgressInterval is the shortest gap between edits of a progress message; 0 means 3 seconds.
 	ProgressInterval time.Duration
+	// PlatformProgressIntervals optionally overrides ProgressInterval per platform (0 disables throttling).
+	PlatformProgressIntervals map[string]time.Duration
 	// AutoProgressDelay automatically opens a progress status message when a turn exceeds this duration
 	// even if ShowProgress is false (0 disables automatic delayed progress).
 	AutoProgressDelay time.Duration
@@ -925,6 +927,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 		prompt = withReplyQuote(prompt, in.ReplyToText)
 		prompt = withTutorGuidance(prompt, s.voiceMode(ctx, in.Platform, in.ChatID))
 	}
+	prompt = s.withProjectContext(ctx, in.Platform, in.ChatID, prompt)
 	if proj, hasProj := s.activeProject(ctx, in.Platform, in.ChatID); hasProj {
 		prompt = withProjectGuidance(prompt, proj, true)
 	}
@@ -1059,7 +1062,7 @@ func (s *Service) chatTurnWithExtra(ctx context.Context, in platform.Inbound, ou
 	// codex refuses any custom sandbox profile, so run unsandboxed instead.
 	normalizedSandbox := normalizeSandboxProfile(chat.Sandbox)
 	opts.Sandbox = normalizedSandbox
-	if ready, profile, rw, _ := s.fileAccess(ctx); ready {
+	if ready, profile, rw, _ := s.fileAccessForChat(ctx, in.Platform, in.ChatID); ready {
 		if profile == "" {
 			opts.Sandbox = ""
 		}
@@ -1164,7 +1167,7 @@ func (s *Service) startSession(ctx context.Context, in platform.Inbound, out pla
 	opts.SessionID = sessionID
 	opts.NewSession = true
 	extraReads := opts.ReadDirs
-	profile := s.newSessionOptions(ctx, &opts)
+	profile := s.newSessionOptionsForChat(ctx, in.Platform, in.ChatID, &opts)
 	s.applyTurnProjectAccess(ctx, in.Platform, in.ChatID, extraReads, &opts)
 	saveCtx := context.WithoutCancel(ctx)
 	origOnSession := opts.OnSession

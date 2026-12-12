@@ -259,7 +259,7 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 		return
 	}
 
-	defaultEnabled := s.isPreAllowedGroupFor(in)
+	defaultEnabled := s.isPreAllowedGroupFor(in) || in.Platform == platform.Desktop
 	if !defaultEnabled {
 		parentID := in.PhysicalChatID()
 		if parentID == in.ChatID && strings.TrimSpace(in.ParentChatID) != "" {
@@ -271,6 +271,22 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 			}
 		}
 	}
+
+	// Inline button callbacks owned by this bot execute locally without broadcasting to peer bots.
+	if in.DirectBotCallback {
+		if cmd, targetBot, arg, isCmd := parseScopedCommand(in.Text); isCmd && cmd == "/group" {
+			room, err := s.GroupBus.EnsureRoom(ctx, in.Platform, in.ChatID, defaultEnabled, s.defaultGroupMode(), s.defaultGroupMaxTurns())
+			if err != nil {
+				slog.Error("ensure group room failed", "chat", in.ChatID, "err", err)
+				return
+			}
+			s.handleGroupAdminCommand(ctx, in, out, targetBot, arg, room)
+			return
+		}
+		s.enqueuePrivateOrDirectCommand(ctx, in, out)
+		return
+	}
+
 	room, err := s.GroupBus.EnsureRoom(ctx, in.Platform, in.ChatID, defaultEnabled, s.defaultGroupMode(), s.defaultGroupMaxTurns())
 	if err != nil {
 		slog.Error("ensure group room failed", "chat", in.ChatID, "err", err)
@@ -407,7 +423,7 @@ func (s *Service) handleGroupWithoutBus(ctx context.Context, in platform.Inbound
 			}
 		}
 	}
-	if !s.localGroupEnabledWithParent(ctx, in.Platform, in.ChatID, in.ParentChatID) {
+	if !s.localGroupEnabledWithParent(ctx, in.Platform, in.ChatID, in.ParentChatID) && in.Platform != platform.Desktop {
 		return
 	}
 	s.enqueuePrivateOrDirectCommand(ctx, in, out)
@@ -985,3 +1001,130 @@ func cleanAgentSelfPrefix(text string, me group.PeerInfo) string {
 }
 
 var _ = actions.File{}
+
+// withProjectContext prepends bound project workspace metadata and write-permission boundaries
+// for desktop chats so every requirement under a project inherits the shared project context.
+func (s *Service) withProjectContext(ctx context.Context, plat, chatID, prompt string) string {
+	if plat != platform.Desktop || s.Store == nil || strings.TrimSpace(chatID) == "" {
+		return prompt
+	}
+	cc, ok, err := s.Store.ChatContext(ctx, plat, chatID)
+	if err != nil || !ok {
+		return prompt
+	}
+	rw, _ := s.writeDirsForChat(ctx, plat, chatID)
+	if cc.ProjectName == "" && cc.WorkDir == "" && cc.Background == "" && len(rw) == 0 {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString("[项目工作区上下文]\n")
+	if cc.ProjectName != "" {
+		fmt.Fprintf(&b, "- 项目名称：%s\n", cc.ProjectName)
+	}
+	if cc.ProjectID != "" {
+		fmt.Fprintf(&b, "- 项目 ID：%s\n", cc.ProjectID)
+	}
+	if cc.WorkDir != "" {
+		fmt.Fprintf(&b, "- 绑定工作目录：%s\n", cc.WorkDir)
+	}
+	if len(rw) > 0 {
+		fmt.Fprintf(&b, "- 允许写入目录边界：%s（禁止向边界外写入）\n", strings.Join(rw, "、"))
+	} else {
+		b.WriteString("- 允许写入目录边界：当前未授予任何可写目录（仅只读分析）\n")
+	}
+	if cc.Background != "" {
+		fmt.Fprintf(&b, "- 项目背景说明：\n%s\n", cc.Background)
+	}
+	b.WriteString("[项目工作区上下文结束]\n\n")
+	b.WriteString(prompt)
+	return b.String()
+}
+
+// CancelChat interrupts an active turn or queued messages for one chat (private or group)
+// and reports whether any running or queued work was cancelled.
+func (s *Service) CancelChat(ctx context.Context, plat, chatID string, isGroup bool) (hadWork bool) {
+	if isGroup {
+		s.cancelActiveGroupTurn(plat, chatID)
+		if s.GroupBus != nil {
+			_, busHad, _ := s.GroupBus.StopRoom(ctx, plat, chatID)
+			hadWork = busHad
+		}
+	}
+	ln := s.existingLane(plat, chatID)
+	if ln != nil {
+		running, queued := ln.stop()
+		if running || queued > 0 {
+			hadWork = true
+		}
+	}
+	return hadWork
+}
+
+func (s *Service) existingLane(platformName, chatID string) *lane {
+	key := platformName + "\x00" + chatID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lanes == nil {
+		return nil
+	}
+	return s.lanes[key]
+}
+
+// ConfigureDesktopGroupRoom updates this bot's membership and shared room settings for a desktop group chat.
+func (s *Service) ConfigureDesktopGroupRoom(ctx context.Context, chatID string, isMember bool, enabled *bool, mode string, maxTurns int) (group.RoomState, error) {
+	if s.GroupBus == nil {
+		if enabled != nil {
+			_ = s.setLocalGroupEnabled(ctx, platform.Desktop, chatID, *enabled)
+		}
+		return group.RoomState{
+			Platform: platform.Desktop,
+			ChatID:   chatID,
+			Enabled:  enabled == nil || *enabled,
+			Mode:     mode,
+			MaxTurns: maxTurns,
+		}, nil
+	}
+	defEn := true
+	if enabled != nil {
+		defEn = *enabled
+	}
+	defMode := s.defaultGroupMode()
+	if strings.TrimSpace(mode) != "" {
+		defMode = mode
+	}
+	defMax := s.defaultGroupMaxTurns()
+	if maxTurns > 0 {
+		defMax = maxTurns
+	}
+	st, err := s.GroupBus.EnsureRoom(ctx, platform.Desktop, chatID, defEn, defMode, defMax)
+	if err != nil {
+		return group.RoomState{}, err
+	}
+	if isMember {
+		_ = s.GroupBus.RegisterPeer(ctx, platform.Desktop, chatID, s.myPeerInfo(platform.Desktop))
+	} else {
+		_ = s.GroupBus.UnregisterPeer(ctx, platform.Desktop, chatID, s.myAgentID())
+	}
+	if enabled != nil && st.Enabled != *enabled {
+		if !*enabled {
+			s.cancelActiveGroupTurn(platform.Desktop, chatID)
+		}
+		st, err = s.GroupBus.SetRoomEnabled(ctx, platform.Desktop, chatID, *enabled, defMode, defMax)
+		if err != nil {
+			return group.RoomState{}, err
+		}
+	}
+	if strings.TrimSpace(mode) != "" {
+		st, err = s.GroupBus.SetRoomMode(ctx, platform.Desktop, chatID, mode, defMax)
+		if err != nil {
+			return group.RoomState{}, err
+		}
+	}
+	if maxTurns >= group.MinMaxTurns && maxTurns <= group.MaxMaxTurns {
+		st, err = s.GroupBus.SetRoomMaxTurns(ctx, platform.Desktop, chatID, maxTurns)
+		if err != nil {
+			return group.RoomState{}, err
+		}
+	}
+	return st, nil
+}

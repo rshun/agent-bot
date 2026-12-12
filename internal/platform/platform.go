@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,6 +16,7 @@ const (
 	Slack    = "slack"
 	Feishu   = "feishu"
 	DingTalk = "dingtalk"
+	Desktop  = "desktop"
 )
 
 // Inbound is one user message from Telegram or Discord.
@@ -224,6 +226,12 @@ type Progress interface {
 	StartProgress(ctx context.Context, in Inbound, text string) (ProgressHandle, error)
 }
 
+// ProgressPolicy is optionally implemented by platforms whose progress cadence differs
+// from rate-limited chat platforms. Interval == 0 disables throttling for real-time updates.
+type ProgressPolicy interface {
+	ProgressPolicy() (eager bool, interval time.Duration)
+}
+
 // ProgressHandle controls one progress message. Core ends it with exactly one of Finish or Delete.
 type ProgressHandle interface {
 	Update(ctx context.Context, text string) error
@@ -239,6 +247,8 @@ type OutFile struct {
 	Name string
 	// Caption is text shown with the file; the platform may refuse one that is too long.
 	Caption string
+	// SourcePath is the validated local path of the file when available (optional metadata for local adapters).
+	SourcePath string
 	// Open returns a freshly validated reader and its size. Each call re-checks the file and
 	// must be closed by the caller; a platform that retries a different way opens it again.
 	Open func() (io.ReadCloser, int64, error)

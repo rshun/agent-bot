@@ -25,6 +25,7 @@ import (
 	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
+	"github.com/rshun/agent-bot/internal/platform/desktop"
 	"github.com/rshun/agent-bot/internal/platform/dingtalk"
 	"github.com/rshun/agent-bot/internal/platform/discord"
 	"github.com/rshun/agent-bot/internal/platform/feishu"
@@ -542,6 +543,115 @@ func main() {
 			return bot.Run(ctx, svc.Handle)
 		}})
 	}
+	if cfg.DesktopListen != "" {
+		displayName := cfg.DesktopBotName
+		if displayName == "" {
+			if ne, ok := eng.(engine.NamedEngine); ok && strings.TrimSpace(ne.DisplayName()) != "" {
+				displayName = strings.TrimSpace(ne.DisplayName())
+			} else {
+				displayName = cfg.Engine
+			}
+		}
+		handle := cfg.DesktopBotHandle
+		if handle == "" {
+			handle = cfg.Engine
+		}
+		defaultUser := desktop.DefaultUserID
+		for uid := range cfg.DesktopUsers {
+			defaultUser = uid
+			break
+		}
+		bot, err := desktop.New(desktop.Options{
+			ListenAddr:     cfg.DesktopListen,
+			Token:          cfg.DesktopToken,
+			AllowedOrigins: cfg.DesktopOrigins,
+			DefaultUserID:  defaultUser,
+			Store:          db,
+			AttachmentDir:  filepath.Join(dataDir, "desktop-attachments"),
+			Meta: desktop.BotMeta{
+				AgentID:         cfg.Engine,
+				DisplayName:     displayName,
+				BotHandle:       handle,
+				Engine:          cfg.Engine,
+				Version:         cfg.Version,
+				GroupBusEnabled: groupBus != nil,
+			},
+			OnCancel: func(ctx context.Context, chatID string, isGroup bool) bool {
+				return svc.CancelChat(ctx, platform.Desktop, chatID, isGroup)
+			},
+			OnSyncContext: func(ctx context.Context, chatID string, req desktop.ContextSyncRequest) (desktop.ContextSyncResponse, error) {
+				cc, rw, err := svc.SyncDesktopChatContext(ctx, chatID, req.ProjectID, req.ProjectName, req.WorkDir, req.Background, req.WriteDirs)
+				if err != nil {
+					return desktop.ContextSyncResponse{}, err
+				}
+				resp := desktop.ContextSyncResponse{
+					Context:   cc,
+					WriteDirs: rw,
+				}
+				if req.IsGroup {
+					isMember := true
+					if req.GroupMember != nil {
+						isMember = *req.GroupMember
+					}
+					rm, rmErr := svc.ConfigureDesktopGroupRoom(ctx, chatID, isMember, req.GroupEnabled, req.GroupMode, req.GroupMaxTurns)
+					if rmErr != nil {
+						return desktop.ContextSyncResponse{}, rmErr
+					}
+					resp.Room = &rm
+				}
+				return resp, nil
+			},
+			OnGetContext: func(ctx context.Context, chatID string) (desktop.ContextSyncResponse, error) {
+				cc, _, err := db.ChatContext(ctx, platform.Desktop, chatID)
+				if err != nil {
+					return desktop.ContextSyncResponse{}, err
+				}
+				scopeKey := "chat:" + strings.TrimSpace(chatID)
+				if strings.TrimSpace(cc.ProjectID) != "" {
+					scopeKey = "project:" + strings.TrimSpace(cc.ProjectID)
+				}
+				dirs, err := db.ScopedDirs(ctx, platform.Desktop, scopeKey)
+				if err != nil {
+					return desktop.ContextSyncResponse{}, err
+				}
+				var rw []string
+				for _, d := range dirs {
+					if d.Mode == "rw" {
+						rw = append(rw, d.Path)
+					}
+				}
+				resp := desktop.ContextSyncResponse{
+					Context:   cc,
+					WriteDirs: rw,
+				}
+				if groupBus != nil {
+					if rm, ok, rmErr := groupBus.RoomState(ctx, platform.Desktop, chatID); rmErr == nil && ok {
+						resp.Room = &rm
+					}
+				}
+				return resp, nil
+			},
+		})
+		if err != nil {
+			slog.Error("desktop", "err", err)
+			os.Exit(1)
+		}
+		svc.AllowedUsers[platform.Desktop] = cfg.DesktopUsers
+		if len(cfg.DesktopAdmins) > 0 {
+			svc.AdminUsers[platform.Desktop] = cfg.DesktopAdmins
+		}
+		svc.BotProfiles[platform.Desktop] = group.PeerInfo{
+			AgentID:     cfg.Engine,
+			DisplayName: displayName,
+			BotUsername: handle,
+			BotUserID:   cfg.Engine,
+		}
+		svc.Senders[platform.Desktop] = bot
+		logArgs = append(logArgs, "desktop", cfg.DesktopListen)
+		runners = append(runners, runner{name: "desktop", run: func(ctx context.Context) error {
+			return bot.Run(ctx, svc.Handle)
+		}})
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -647,6 +757,7 @@ func hasAnyPlatformTokenEnv() bool {
 		"FEISHU_APP_ID",
 		"DINGTALK_CLIENT_ID",
 		"DINGTALK_APP_KEY",
+		"DESKTOP_LISTEN",
 	} {
 		if strings.TrimSpace(os.Getenv(k)) != "" {
 			return true

@@ -324,3 +324,128 @@ func TestRecoverInterruptedBackgroundTasksOnRestart(t *testing.T) {
 		t.Fatalf("expected bg task status updated to interrupted, got %#v", recovered)
 	}
 }
+
+func TestBackgroundTaskExceedingDeliveryTimeoutStillCompletesAndDelivers(t *testing.T) {
+	prevDelivery := bgDeliveryTimeout
+	prevOp := bgOpTimeout
+	bgDeliveryTimeout = 40 * time.Millisecond
+	bgOpTimeout = 500 * time.Millisecond
+	defer func() {
+		bgDeliveryTimeout = prevDelivery
+		bgOpTimeout = prevOp
+	}()
+
+	ctx := context.Background()
+	svc, engine := testService(t)
+	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		// Sleep longer than bgDeliveryTimeout so a pre-turn deliveryCtx would have expired.
+		time.Sleep(110 * time.Millisecond)
+		if opts.OnTool != nil {
+			opts.OnTool(toolUse("write_file", `{}`))
+		}
+		if opts.OnSession != nil {
+			opts.OnSession("sess-long-bg-1")
+		}
+		return engpkg.HeadlessResult{
+			Text:      "长耗时后台任务已顺利完成。",
+			SessionID: "sess-long-bg-1",
+		}, nil
+	}
+
+	var sendCtxErr error
+	var mu sync.Mutex
+	baseOut := &buttonCaptureReplier{}
+	out := &ctxCheckingReplier{
+		inner: baseOut,
+		onSend: func(c context.Context) {
+			mu.Lock()
+			if c.Err() != nil {
+				sendCtxErr = c.Err()
+			}
+			mu.Unlock()
+		},
+	}
+
+	svc.Handle(ctx, platform.Inbound{
+		Platform: "telegram", ChatID: "9", UserID: "1", Text: "/bg 执行长耗时构建", TextMessage: true,
+	}, out)
+
+	msgs, _ := baseOut.waitCount(t, 2)
+	if !strings.Contains(msgs[1], "🧵 后台任务 #1 已完成") || !strings.Contains(msgs[1], "长耗时后台任务已顺利完成") {
+		t.Fatalf("expected completion push after long turn, got %q", msgs[1])
+	}
+	mu.Lock()
+	gotCtxErr := sendCtxErr
+	mu.Unlock()
+	if gotCtxErr != nil {
+		t.Fatalf("delivery context expired before final push: %v", gotCtxErr)
+	}
+
+	task, ok, err := svc.Store.BgTaskByID(ctx, 1)
+	if err != nil || !ok {
+		t.Fatalf("load bg task #1: ok=%v err=%v", ok, err)
+	}
+	if task.Status != "completed" {
+		t.Fatalf("expected task status completed, got %q", task.Status)
+	}
+	if task.SessionID != "sess-long-bg-1" {
+		t.Fatalf("expected persisted session ID sess-long-bg-1, got %q", task.SessionID)
+	}
+}
+
+type ctxCheckingReplier struct {
+	inner  *buttonCaptureReplier
+	onSend func(context.Context)
+}
+
+func (r *ctxCheckingReplier) Send(ctx context.Context, chatID, text string) error {
+	if r.onSend != nil {
+		r.onSend(ctx)
+	}
+	return r.inner.Send(ctx, chatID, text)
+}
+
+func (r *ctxCheckingReplier) SendWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
+	if r.onSend != nil {
+		r.onSend(ctx)
+	}
+	return r.inner.SendWithButtons(ctx, chatID, text, rows)
+}
+
+func TestBackgroundListAndStopHandleStaleRunningRow(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	out := &buttonCaptureReplier{}
+
+	id, err := svc.Store.AddBgTask(ctx, store.BgTask{
+		Platform: "telegram",
+		ChatID:   "9",
+		UserID:   "1",
+		Prompt:   "僵尸测试任务",
+		Summary:  "僵尸测试任务",
+		Status:   "running",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc.Handle(ctx, platform.Inbound{
+		Platform: "telegram", ChatID: "9", UserID: "1", Text: "/bg", TextMessage: true,
+	}, out)
+	msgs, _ := out.waitCount(t, 1)
+	if !strings.Contains(msgs[0], "状态残留（已不在运行）") || strings.Contains(msgs[0], "[running") {
+		t.Fatalf("expected stale running label instead of raw 'running', got %q", msgs[0])
+	}
+
+	svc.Handle(ctx, platform.Inbound{
+		Platform: "telegram", ChatID: "9", UserID: "1", Text: "/bg stop 1", TextMessage: true,
+	}, out)
+	msgs, _ = out.waitCount(t, 2)
+	if !strings.Contains(msgs[1], "已清理残留状态") {
+		t.Fatalf("expected stale running cleanup notice, got %q", msgs[1])
+	}
+	task, ok, _ := svc.Store.BgTaskByID(ctx, id)
+	if !ok || task.Status != "stopped" {
+		t.Fatalf("expected stale task marked stopped, got %#v", task)
+	}
+}
