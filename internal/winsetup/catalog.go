@@ -11,11 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/rshun/agent-bot/internal/engine"
 	"github.com/rshun/agent-bot/internal/procutil"
 )
 
@@ -45,7 +45,7 @@ func BuiltinEngines() []EngineSpec {
 			ID:           "codex",
 			Engine:       "codex",
 			DisplayName:  "OpenAI Codex",
-			Description:  "支持 OpenAI Codex 桌面版内嵌 CLI、VS Code 扩展内嵌 CLI 或 npm 全局 CLI",
+			Description:  "驱动 OpenAI Codex 官方独立命令行引擎 (@openai/codex)",
 			FolderName:   "codex-bot",
 			BinaryPrefix: "codex-bot",
 			BinEnvKey:    "CODEX_BIN",
@@ -55,7 +55,7 @@ func BuiltinEngines() []EngineSpec {
 			BotName:      "Codex",
 			BotHandle:    "@codex",
 			InstallCmd:   "npm install -g @openai/codex",
-			InstallNote:  "已安装 Codex 桌面版可自动复用内嵌 CLI；或通过 npm 安装独立 CLI 并执行 codex login。",
+			InstallNote:  "请通过 npm 安装官方独立 @openai/codex CLI 并完成登录（或配置 OPENAI_API_KEY）。",
 		},
 		{
 			ID:           "agy",
@@ -225,37 +225,65 @@ func (d *Detector) detectOne(ctx context.Context, spec EngineSpec) DetectedEngin
 		TargetBinary: TargetBinaryName(spec, goos, goarch),
 	}
 
+	probe := d.ProbeVersion
+	if probe == nil {
+		probe = defaultProbeVersion
+	}
+
+	var matched []candidateBin
+	seenPaths := make(map[string]bool)
+	addMatch := func(p, src string) {
+		key := strings.ToLower(filepath.Clean(p))
+		if seenPaths[key] {
+			return
+		}
+		seenPaths[key] = true
+		matched = append(matched, candidateBin{path: filepath.Clean(p), source: src})
+	}
+
 	look := d.LookPath
 	if look != nil {
 		if p, err := look(spec.DefaultBin); err == nil && strings.TrimSpace(p) != "" {
 			if abs, absErr := filepath.Abs(p); absErr == nil {
 				p = abs
 			}
-			out.Found = true
-			out.BinPath = p
-			out.Source = "系统 PATH"
+			addMatch(p, "系统 PATH")
 		}
 	}
 
-	if !out.Found {
-		for _, cand := range d.candidatesFor(spec.ID) {
-			if fileExistsRegular(cand.path) {
-				out.Found = true
-				out.BinPath = cand.path
-				out.Source = cand.source
+	for _, cand := range d.candidatesFor(spec.ID) {
+		if fileExistsRegular(cand.path) {
+			addMatch(cand.path, cand.source)
+			if len(matched) >= 4 {
 				break
 			}
 		}
 	}
 
-	if out.Found {
-		probe := d.ProbeVersion
-		if probe == nil {
-			probe = defaultProbeVersion
+	if len(matched) > 0 {
+		best := matched[0]
+		bestVer := strings.TrimSpace(probe(ctx, best.path))
+		// When multiple bundled/installed copies exist (e.g. Microsoft Store AppX vs legacy LocalCache
+		// vs VS Code extension), prefer the candidate reporting the highest semantic version.
+		for _, cand := range matched[1:] {
+			ver := strings.TrimSpace(probe(ctx, cand.path))
+			if ver == "" {
+				continue
+			}
+			if bestVer == "" {
+				best = cand
+				bestVer = ver
+				continue
+			}
+			if cmp, ok := engine.CompareSemver(ver, bestVer); ok && cmp > 0 {
+				best = cand
+				bestVer = ver
+			}
 		}
-		if ver := strings.TrimSpace(probe(ctx, out.BinPath)); ver != "" {
-			out.Version = ver
-		}
+		out.Found = true
+		out.BinPath = best.path
+		out.Source = best.source
+		out.Version = bestVer
 		return out
 	}
 
@@ -292,23 +320,6 @@ func (d *Detector) candidatesFor(id string) []candidateBin {
 			list = append(list, candidateBin{path: filepath.Clean(p), source: src})
 		}
 	}
-	addGlobLatest := func(pattern, src string) {
-		matches, err := filepath.Glob(pattern)
-		if err != nil || len(matches) == 0 {
-			return
-		}
-		sort.Slice(matches, func(i, j int) bool {
-			fi, errI := os.Stat(matches[i])
-			fj, errJ := os.Stat(matches[j])
-			if errI == nil && errJ == nil && !fi.ModTime().Equal(fj.ModTime()) {
-				return fi.ModTime().After(fj.ModTime())
-			}
-			return matches[i] > matches[j]
-		})
-		for _, m := range matches {
-			add(m, src)
-		}
-	}
 
 	switch id {
 	case "codex":
@@ -317,7 +328,6 @@ func (d *Detector) candidatesFor(id string) []candidateBin {
 			add(filepath.Join(d.AppData, "npm", "codex.exe"), "npm 全局目录")
 		}
 		if d.LocalAppData != "" {
-			addGlobLatest(filepath.Join(d.LocalAppData, "Packages", "OpenAI.Codex_*", "LocalCache", "Local", "OpenAI", "Codex", "bin", "codex.exe"), "Codex 桌面应用内嵌")
 			add(filepath.Join(d.LocalAppData, "Programs", "codex", "codex.exe"), "本地程序目录")
 		}
 		if d.HomeDir != "" {
@@ -325,8 +335,6 @@ func (d *Detector) candidatesFor(id string) []candidateBin {
 			add(filepath.Join(d.HomeDir, ".npm-global", "bin", "codex"), "npm 用户目录")
 			add(filepath.Join(d.HomeDir, "scoop", "shims", "codex.exe"), "Scoop")
 			add(filepath.Join(d.HomeDir, "scoop", "shims", "codex.cmd"), "Scoop")
-			addGlobLatest(filepath.Join(d.HomeDir, ".vscode", "extensions", "openai.chatgpt-*", "bin", "windows-*", "codex.exe"), "VS Code 扩展内嵌")
-			addGlobLatest(filepath.Join(d.HomeDir, ".antigravity", "extensions", "openai.chatgpt-*", "bin", "windows-*", "codex.exe"), "Antigravity 扩展内嵌")
 		}
 
 	case "agy":

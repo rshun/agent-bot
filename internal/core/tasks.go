@@ -10,29 +10,27 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/rshun/agent-bot/internal/actions"
 	"github.com/rshun/agent-bot/internal/engine"
-	"github.com/rshun/agent-bot/internal/media"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/schedule"
 	"github.com/rshun/agent-bot/internal/store"
 )
 
 const taskUsage = `用法：
-/task 每天早上九点总结科技新闻
-    用一句话创建定时任务（默认全平台私聊推送；可加 -p tg|dc|slack|feishu|dingtalk 仅推单平台，或加 -d <话题名|here> 推到指定群/话题，也可直接说「发到技术话题」「发到 Amazon 话题」）
-/task cron [-p 平台] [-d 话题名|here] 30 9 1 * * 汇总上月账单
-    直接用标准 5 段 Cron 表达式创建定时任务
+/task 每天早上九点提醒我查看服务器日报
+    用一句话创建系统定时提醒（AI 仅在创建/修改时将自然语言转为系统时间规则；到点由系统直接推送提醒，不后台调用 AI；可加 -p tg|dc|slack|feishu|dingtalk 仅推单平台，或加 -d <话题名|here> 推到指定群/话题）
+/task cron [-p 平台] [-d 话题名|here] 30 9 1 * * 请核对上月账单
+    直接用标准 5 段 Cron 表达式创建系统定时提醒（零 AI 调用）
 /task 取消明天的定时任务 / 暂停定时任务 / 把任务1改发到技术话题
     用自然语言跳过下次、暂停、恢复、删除、改时间或切换推送平台/话题位置
 /task list
     查看定时任务与每条任务的推送目的地
 /task run 编号
-    立即试跑一次定时任务
+    立即试跑一次定时任务（推送提醒或执行绑定脚本）
 /task dest 编号 <话题名|here|dm|all>
     单独设置某条定时任务推送到指定话题（如 Amazon、技术）、当前话题（here）或恢复私聊（dm / all）
 /task dest bind <名称>  （或 /dest bind <名称>）
@@ -45,10 +43,10 @@ const taskUsage = `用法：
     暂停、恢复或跳过下次定时任务
 /task del 编号
     删除定时任务
-/task script [-p 平台] [-d 话题名|here] 59 7 * * 1-5 /home/codex/bin/job.py 工作日早餐下单
-    创建脚本任务：到点直接运行本机脚本（不调用 Codex、不占会话），脚本须放在 SCRIPT_DIRS 目录内
-/task bind 编号 /home/codex/bin/job.py
-    把已有定时任务改为运行脚本（保留原时间）；/task unbind 编号 恢复为 Codex 指令任务`
+/task script [-p 平台] [-d 话题名|here] 59 7 * * 1-5 /home/user/bin/job.py 工作日巡检脚本
+    创建脚本任务：到点由系统直接运行本机脚本（不调用 AI、不占会话），脚本须放在 SCRIPT_DIRS 目录内
+/task bind 编号 /home/user/bin/job.py
+    把已有定时任务改为运行本地脚本（保留原时间）；/task unbind 编号 恢复为静态定时提醒`
 
 const notUnderstood = "没看懂时间，请换个说法。"
 
@@ -921,8 +919,8 @@ func (s *Service) runDue(ctx context.Context) {
 	}
 }
 
-// runTask answers a task in a fresh session that is never saved as the chat's session.
-// It returns the message to send, the files the run queued, and whether output was intentionally suppressed.
+// runTask executes a scheduled task strictly on the local system without invoking any AI engine:
+// script tasks run the bound local script in SCRIPT_DIRS, and reminder tasks deliver their static reminder text directly.
 func (s *Service) runTask(ctx context.Context, in platform.Inbound, out platform.Replier, t store.Task) (string, []actions.File, bool) {
 	return s.runTaskWithProgress(ctx, in, out, t, nil)
 }
@@ -936,7 +934,7 @@ func isTaskSilentReply(text string) bool {
 	return trimmed == noReply
 }
 
-func (s *Service) runTaskWithProgress(ctx context.Context, in platform.Inbound, out platform.Replier, t store.Task, onTool func(engine.ToolUse)) (string, []actions.File, bool) {
+func (s *Service) runTaskWithProgress(ctx context.Context, _ platform.Inbound, _ platform.Replier, t store.Task, _ func(engine.ToolUse)) (string, []actions.File, bool) {
 	if t.Script != "" {
 		text, ok := s.runScriptTask(ctx, t)
 		if ok {
@@ -944,114 +942,10 @@ func (s *Service) runTaskWithProgress(ctx context.Context, in platform.Inbound, 
 		}
 		return text, nil, false
 	}
-	header := taskHeader(t)
-	chat, err := s.Store.Chat(ctx, t.Platform, t.ChatID)
-	if err != nil {
-		return header + "\n\n" + engine.UserFacingFor(err, s.engineName()), nil, false
-	}
-	sessionID, err := newUUID()
-	if err != nil {
-		return header + "\n\n" + engine.UserFacingFor(err, s.engineName()), nil, false
-	}
-	primaryTaskModel := chat.Model
-	taskCandidates := s.planModelCandidates(ctx, primaryTaskModel)
-	initialTaskModel := primaryTaskModel
-	if len(taskCandidates) > 0 {
-		initialTaskModel = taskCandidates[0]
-	}
-	var taskFallbackUsed string
-	if !strings.EqualFold(initialTaskModel, primaryTaskModel) {
-		taskFallbackUsed = initialTaskModel
-	}
-	var unsafeMedia atomic.Bool
-	imageGen := s.canGenerateImages(out)
-	opts := engine.ReplyOptions{
-		SessionID:     sessionID,
-		NewSession:    true,
-		Model:         initialTaskModel,
-		Prompt:        t.Prompt,
-		WebSearch:     s.WebSearch,
-		ImageGen:      imageGen,
-		OnTool:        s.wrapAuditToolMonitor(ctx, in, func() string { return sessionID }, wrapToolSafetyMonitor(onTool, imageGen, &unsafeMedia)),
-		Memories:      s.chatMemories(ctx, t.Platform, t.ChatID),
-		ScheduledTask: true,
-	}
-	_ = s.newSessionOptions(ctx, &opts)
-	s.applyTurnProjectAccess(ctx, t.Platform, t.ChatID, nil, &opts)
-	turn, env, end := s.beginTurn(in, out, opts.FileTools || opts.ShellTools)
-	defer end()
-	opts = withTurn(opts, turn, env)
-	triedTaskModels := map[string]bool{strings.ToLower(opts.Model): true}
-	result, err := s.Engine.Reply(ctx, opts)
-	if sandboxUnavailable(err) && opts.Sandbox != "" {
-		opts.Sandbox = ""
-		result, err = s.Engine.Reply(ctx, opts)
-	}
-	if err != nil && isModelUnavailableError(err) && strings.EqualFold(opts.Model, primaryTaskModel) {
-		if nextModel, ok := s.tryHealChatModel(ctx, t.Platform, t.ChatID, opts.Model); ok {
-			primaryTaskModel = nextModel
-			opts.Model = nextModel
-			taskFallbackUsed = ""
-			triedTaskModels[strings.ToLower(nextModel)] = true
-			result, err = s.Engine.Reply(ctx, opts)
-			if sandboxUnavailable(err) && opts.Sandbox != "" {
-				opts.Sandbox = ""
-				result, err = s.Engine.Reply(ctx, opts)
-			}
-		}
-	}
-	for err != nil && isRateLimitOrQuotaError(err) {
-		s.markModelCooldown(opts.Model)
-		nextCand := ""
-		for _, c := range taskCandidates {
-			if !triedTaskModels[strings.ToLower(c)] {
-				nextCand = c
-				break
-			}
-		}
-		if nextCand == "" {
-			break
-		}
-		triedTaskModels[strings.ToLower(nextCand)] = true
-		opts.Model = nextCand
-		taskFallbackUsed = nextCand
-		result, err = s.Engine.Reply(ctx, opts)
-		if sandboxUnavailable(err) && opts.Sandbox != "" {
-			opts.Sandbox = ""
-			result, err = s.Engine.Reply(ctx, opts)
-		}
-	}
-	if err == nil {
-		s.clearModelCooldown(opts.Model)
-	}
-	if err != nil {
-		slog.Error("task run failed", "task", t.ID, "err", err)
-		return header + "\n\n" + engine.UserFacingFor(err, s.engineName()), nil, false
-	}
-	var files []actions.File
-	if turn != nil {
-		files = turn.Files()
-	}
-	text := result.Text
-	if len(result.GeneratedImages) > 0 {
-		text = cleanLocalImageRefs(text)
-	}
-	if unsafeMedia.Load() {
-		return header + "\n\n" + media.ErrUnsafeMedia.Error(), nil, false
-	}
-	if len(result.GeneratedImages) > 0 {
-		files = s.appendGeneratedImages(files, result.GeneratedImages, out)
-	}
-	if isTaskSilentReply(text) {
-		if len(files) > 0 {
-			return header + "\n\n" + mediaDeliveredFallback, files, false
-		}
+	if isTaskSilentReply(t.Prompt) {
 		return "", nil, true
 	}
-	if taskFallbackUsed != "" && !strings.EqualFold(taskFallbackUsed, primaryTaskModel) {
-		text = strings.TrimSpace(text) + "\n\n" + formatModelFallbackNotice(primaryTaskModel, taskFallbackUsed)
-	}
-	return header + "\n\n" + text, files, false
+	return taskHeader(t) + "\n\n" + strings.TrimSpace(t.Prompt), nil, false
 }
 
 func taskHeader(t store.Task) string {

@@ -21,14 +21,18 @@ import (
 )
 
 const (
-	defaultDictBaseURL = "https://api.dictionaryapi.dev/api/v2/entries/en"
-	defaultTTSBaseURL  = "https://translate.googleapis.com/translate_tts"
+	defaultDictBaseURL    = "https://api.dictionaryapi.dev/api/v2/entries/en"
+	defaultOpenAITTSURL   = "https://api.openai.com/v1"
+	defaultOpenAITTSModel = "tts-1"
+	defaultOpenAITTSVoice = "alloy"
 
 	maxPronounceRunes = 500
-	ttsChunkMaxRunes  = 180
 	maxAudioBytes     = 10 << 20
-	mediaUserAgent    = "Mozilla/5.0 (compatible; AGENT-BOT/0.7; +https://github.com/rshun/agent-bot)"
+	mediaUserAgent    = "agent-bot/0.8 (+https://github.com/rshun/agent-bot)"
 )
+
+// ErrTTSNotConfigured indicates outbound speech synthesis was requested without a configured TTS API key or base URL.
+var ErrTTSNotConfigured = errors.New("未配置出站语音合成服务（请在环境变量中设置 TTS_API_KEY 或本地 TTS_BASE_URL）。")
 
 var reSingleEnglishWord = regexp.MustCompile(`^[A-Za-z][A-Za-z'-]{0,44}$`)
 
@@ -43,13 +47,20 @@ type PronounceResult struct {
 	Source   string // "dictionary" or "tts"
 }
 
-// Synthesizer produces standard, formal pronunciation MP3 files without requiring external API keys.
-// Single English words prefer human lexicographer recordings from Free Dictionary API when matching
-// the requested accent; phrases, sentences, and other languages use formal broadcast TTS.
+// Synthesizer produces standard pronunciation MP3 files using Free Dictionary API human recordings
+// for single English words and a standard OpenAI-compatible /v1/audio/speech endpoint when configured.
 type Synthesizer struct {
 	Client      *http.Client
 	DictBaseURL string
 	TTSBaseURL  string
+	TTSAPIKey   string
+	TTSModel    string
+	TTSVoice    string
+}
+
+// TTSConfigured reports whether an authorized OpenAI-compatible TTS endpoint is configured.
+func (s Synthesizer) TTSConfigured() bool {
+	return strings.TrimSpace(s.TTSAPIKey) != "" || strings.TrimSpace(s.TTSBaseURL) != ""
 }
 
 // Synthesize fetches or synthesizes pronunciation audio into outDir.
@@ -68,7 +79,7 @@ func (s Synthesizer) Synthesize(ctx context.Context, outDir, rawText, rawLang st
 		return PronounceResult{}, errors.New("创建语音缓存目录失败。")
 	}
 
-	canonicalLang, ttsLang, accentTag := NormalizeLang(text, rawLang)
+	canonicalLang, _, accentTag := NormalizeLang(text, rawLang)
 	client := s.httpClient()
 
 	var (
@@ -88,9 +99,12 @@ func (s Synthesizer) Synthesize(ctx context.Context, outDir, rawText, rawLang st
 	}
 
 	if len(audioBytes) == 0 {
-		ttsData, err := s.fetchTTS(ctx, client, text, ttsLang)
+		if !s.TTSConfigured() {
+			return PronounceResult{}, ErrTTSNotConfigured
+		}
+		ttsData, err := s.fetchTTS(ctx, text)
 		if err != nil {
-			return PronounceResult{}, errors.New("暂时无法获取该内容的标准语音，请稍后重试。")
+			return PronounceResult{}, errors.New("暂时无法通过配置的 TTS 服务生成语音，请检查 TTS_API_KEY / TTS_BASE_URL 或稍后重试。")
 		}
 		audioBytes = ttsData
 		source = "tts"
@@ -133,11 +147,38 @@ func (s Synthesizer) dictURL() string {
 	return defaultDictBaseURL
 }
 
-func (s Synthesizer) ttsURL() string {
-	if s.TTSBaseURL != "" {
-		return strings.TrimRight(s.TTSBaseURL, "/")
+func (s Synthesizer) ttsHTTPClient() *http.Client {
+	if s.Client != nil {
+		return s.Client
 	}
-	return defaultTTSBaseURL
+	return &http.Client{Timeout: 30 * time.Second}
+}
+
+func (s Synthesizer) ttsEndpoint() string {
+	base := strings.TrimSpace(s.TTSBaseURL)
+	if base == "" {
+		base = defaultOpenAITTSURL
+	}
+	base = strings.TrimRight(base, "/")
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "/audio/speech") || strings.HasSuffix(lower, "/tts") {
+		return base
+	}
+	return base + "/audio/speech"
+}
+
+func (s Synthesizer) ttsModelName() string {
+	if m := strings.TrimSpace(s.TTSModel); m != "" {
+		return m
+	}
+	return defaultOpenAITTSModel
+}
+
+func (s Synthesizer) ttsVoiceName() string {
+	if v := strings.TrimSpace(s.TTSVoice); v != "" {
+		return v
+	}
+	return defaultOpenAITTSVoice
 }
 
 type dictEntry struct {
@@ -235,35 +276,49 @@ func detectAudioAccentTag(lowerURL string) string {
 	}
 }
 
-func (s Synthesizer) fetchTTS(ctx context.Context, client *http.Client, text, ttsLang string) ([]byte, error) {
-	chunks := splitTTSChunks(text, ttsChunkMaxRunes)
-	if len(chunks) == 0 {
-		return nil, errors.New("empty tts chunks")
+func (s Synthesizer) fetchTTS(ctx context.Context, text string) ([]byte, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, errors.New("empty tts input")
 	}
-	var combined bytes.Buffer
-	for i, chunk := range chunks {
-		q := url.Values{}
-		q.Set("ie", "UTF-8")
-		q.Set("client", "tw-ob")
-		q.Set("tl", ttsLang)
-		q.Set("q", chunk)
-		endpoint := s.ttsURL() + "?" + q.Encode()
-		data, err := downloadBytes(ctx, client, endpoint, maxAudioBytes)
-		if err != nil {
-			return nil, err
-		}
-		if !IsValidMP3(data) {
-			return nil, errors.New("invalid mp3 payload")
-		}
-		if i > 0 {
-			data = stripID3v2(data)
-		}
-		if combined.Len()+len(data) > maxAudioBytes {
-			return nil, errors.New("audio exceeds limit")
-		}
-		combined.Write(data)
+	payload, err := json.Marshal(map[string]string{
+		"model":           s.ttsModelName(),
+		"input":           text,
+		"voice":           s.ttsVoiceName(),
+		"response_format": "mp3",
+	})
+	if err != nil {
+		return nil, err
 	}
-	return combined.Bytes(), nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.ttsEndpoint(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "audio/mpeg")
+	req.Header.Set("User-Agent", mediaUserAgent)
+	if key := strings.TrimSpace(s.TTSAPIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := s.ttsHTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tts http status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAudioBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxAudioBytes {
+		return nil, errors.New("audio exceeds limit")
+	}
+	if !IsValidMP3(data) {
+		return nil, errors.New("invalid mp3 payload")
+	}
+	return data, nil
 }
 
 func downloadBytes(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {

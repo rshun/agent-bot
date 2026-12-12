@@ -98,11 +98,21 @@ func (s *Service) sttStatusLine() string {
 	}
 }
 
+func (s *Service) ttsStatusLine() string {
+	if s.MediaDir == "" {
+		return "关闭（未配置媒体缓存目录）"
+	}
+	if s.synthesizer().TTSConfigured() {
+		return "已就绪（标准 OpenAI 兼容 TTS 接口）"
+	}
+	return "未配置 TTS_API_KEY（句子语音关闭；仅英文单词词典发音可用）"
+}
+
 func (s *Service) voiceCommand(ctx context.Context, in platform.Inbound, arg string) (string, [][]platform.Button, error) {
 	target, valid := normalizeVoiceMode(arg)
 	cur := s.voiceMode(ctx, in.Platform, in.ChatID)
 	if !valid {
-		return "用法：/voice [auto|on|tutor|off]\n- auto：发语音时自动「文字+语音」双回（默认）\n- on：每轮对话均附带语音条\n- tutor：开启随身英语口语外教（纠错+示范语音）\n- off：仅文字回复", voiceModeButtons(cur), nil
+		return "用法：/voice [auto|on|tutor|off]\n- auto：发语音时自动「文字+语音」双回（需配置 TTS_API_KEY）\n- on：每轮对话均附带语音条（需配置 TTS_API_KEY）\n- tutor：开启随身英语口语外教（纠错指导 + 配置 TTS_API_KEY 时附语音示范）\n- off：仅文字回复", voiceModeButtons(cur), nil
 	}
 	if target != "" {
 		if err := s.setVoiceMode(ctx, in.Platform, in.ChatID, target); err != nil {
@@ -117,7 +127,7 @@ func (s *Service) voiceCommand(ctx context.Context, in platform.Inbound, arg str
 		fmt.Fprintf(&b, "当前语音模式：%s\n", voiceModeLabel(cur))
 	}
 	fmt.Fprintf(&b, "- 入站语音识别：%s\n", s.sttStatusLine())
-	fmt.Fprintf(&b, "- 出站语音合成：%s", onOffText(s.MediaDir != ""))
+	fmt.Fprintf(&b, "- 出站语音合成：%s", s.ttsStatusLine())
 	return b.String(), voiceModeButtons(cur), nil
 }
 
@@ -298,6 +308,10 @@ func preferTutorAccent(text, mode string) string {
 
 func (s *Service) maybeAppendVoiceReply(ctx context.Context, in platform.Inbound, out platform.Replier, reply string, quiet bool, hadInboundVoice bool, files []actions.File) []actions.File {
 	if quiet || strings.TrimSpace(reply) == "" || reply == emptyReplyText || s.MediaDir == "" {
+		return files
+	}
+	syn := s.synthesizer()
+	if !syn.TTSConfigured() {
 		return files
 	}
 	sender, ok := out.(platform.FileSender)

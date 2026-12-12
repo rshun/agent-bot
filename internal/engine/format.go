@@ -85,7 +85,11 @@ func FormatAllowance(a Allowance) string {
 		fmt.Fprintf(&b, "套餐：%s\n", a.Tier)
 	}
 	if !a.HasUsedPercent {
-		b.WriteString("账单里没有剩余额度。")
+		if strings.TrimSpace(a.Note) != "" {
+			b.WriteString(strings.TrimSpace(a.Note))
+		} else {
+			b.WriteString("账单里没有剩余额度。")
+		}
 		return strings.TrimSpace(b.String())
 	}
 	remaining := 100 - a.UsedPercent
@@ -276,6 +280,37 @@ func FormatUsage(report *store.UsageReport, busy bool) string {
 		lines = append(lines, "CLI 未返回 token 统计。")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// FormatUsageLedger formats the local SQLite rolling token consumption summary (Today / 7d / 30d).
+func FormatUsageLedger(sum store.UsageLedgerSummary) string {
+	formatRow := func(label string, w store.UsageWindowSummary) string {
+		if w.Turns == 0 {
+			return fmt.Sprintf("- %s：0 轮（0 tokens）", label)
+		}
+		total := w.InputTokens + w.OutputTokens
+		line := fmt.Sprintf("- %s：%d 轮 · 输入 %s / 输出 %s（合计 %s tokens",
+			label,
+			w.Turns,
+			formatIntWithCommas(w.InputTokens),
+			formatIntWithCommas(w.OutputTokens),
+			formatIntWithCommas(total),
+		)
+		if w.CachedInputTokens > 0 {
+			line += fmt.Sprintf("，缓存 %s", formatIntWithCommas(w.CachedInputTokens))
+		}
+		if w.ReasoningOutputTokens > 0 {
+			line += fmt.Sprintf("，推理 %s", formatIntWithCommas(w.ReasoningOutputTokens))
+		}
+		line += "）"
+		return line
+	}
+	return strings.Join([]string{
+		"📊 本地累计 Token 统计：",
+		formatRow("今日", sum.Today),
+		formatRow("近 7 天", sum.Last7Days),
+		formatRow("近 30 天", sum.Last30Days),
+	}, "\n")
 }
 
 // UserFacingFor converts a CLI failure into a user-facing chat message tailored to engineName.

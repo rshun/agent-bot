@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -14,21 +15,15 @@ import (
 	"github.com/rshun/agent-bot/internal/platform"
 )
 
-const groupUsageText = `多 Agent 群聊指令用法：
+const groupUsageText = `多 Agent 群聊指令用法（合规人工点名模式）：
 /group
-    查看本群互通状态、在线 Agent 列表与轮数设置
+    查看本群互通状态、在线 Agent 列表与跨引擎上下文策略
 /group on / /group off
-    开启或暂停本群的多 Agent 聊天互通
-/group mode roundtable
-    智能圆桌模式（默认：未 @ 时依次发言、无新观点自动静默；有 @ 时本轮仅被点名 Agent 响应，除非其回复中主动 @ 同伴交棒）
+    开启或暂停本群的多 Agent 点名互通
 /group mode mention
-    仅点名模式（平时仅被 @ 的 Agent 发言；发 /discuss 才全员圆桌）
+    人工点名模式（仅当本人显式 @指定Bot 时，被点名的 AI 回复一次；禁止自动轮询与 AI 互相唤醒）
 /group max <1..12>
-    设置人类每发一条消息允许 Agent 之间自动接力的最大轮数（默认 4）
-/group continue [轮数]
-    在达到轮数上限后继续追加讨论轮数（默认追加 3 轮）
-/discuss <议题>
-    发起一轮全员圆桌深度讨论`
+    设置单条人类消息同时 @ 多个 AI 时的最大响应数（默认 4）`
 
 func (s *Service) myAgentID() string {
 	if name := strings.ToLower(strings.TrimSpace(s.engineName())); name != "" {
@@ -74,10 +69,25 @@ func (s *Service) myPeerInfo(plat string) group.PeerInfo {
 }
 
 func (s *Service) defaultGroupMode() string {
-	if strings.EqualFold(strings.TrimSpace(s.GroupMode), group.ModeMention) {
-		return group.ModeMention
+	return group.ModeMention
+}
+
+func (s *Service) canSharePeerAgentOutputs() bool {
+	if s.GroupTrainingOptOut {
+		return true
 	}
-	return group.ModeRoundtable
+	switch s.myAgentID() {
+	case "opencode":
+		return true
+	case "codex":
+		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
+	case "antigravity":
+		return strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != ""
+	case "grok":
+		return strings.TrimSpace(os.Getenv("XAI_API_KEY")) != "" || strings.TrimSpace(os.Getenv("GROK_API_KEY")) != ""
+	default:
+		return false
+	}
 }
 
 func (s *Service) defaultGroupMaxTurns() int {
@@ -342,14 +352,9 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 				}
 				return
 			case "/discuss":
-				if arg == "" {
-					if s.claimSharedGroupCommand(ctx, in, targetBot) {
-						s.send(ctx, out, in.ChatID, "用法：/discuss <讨论议题>\n示例：/discuss 评估用 SQLite WAL 做多进程消息队列的利弊")
-					}
-					return
+				if s.claimSharedGroupCommand(ctx, in, targetBot) {
+					s.send(ctx, out, in.ChatID, "⚠️ 自动全员圆桌轮询（/discuss）已停用（合规要求）；请在群内直接 @指定Bot 点名对应 AI 发言。")
 				}
-				in.Text = arg
-				go s.ingestGroupUserMessage(context.WithoutCancel(ctx), in, out, true)
 				return
 			case "/voice":
 				// Synchronize voice mode across all peer bots in this group when un-targeted.
@@ -484,16 +489,16 @@ func (s *Service) handleGroupAdminCommand(ctx context.Context, in platform.Inbou
 		header = "🔴 已暂停本群多 Agent 互聊。"
 	case "mode":
 		if len(fields) < 2 {
-			s.replyTextOrButtons(ctx, out, in.ChatID, "用法：/group mode <roundtable|mention>", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
+			s.replyTextOrButtons(ctx, out, in.ChatID, "用法：/group mode mention（合规模式下仅支持人工 @点名触发）", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
 			return
 		}
 		m := strings.ToLower(fields[1])
-		if m != "roundtable" && m != "mention" && m != "at" {
-			s.replyTextOrButtons(ctx, out, in.ChatID, "模式仅支持 roundtable（智能圆桌）或 mention（仅点名触发）。", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
+		if m != "mention" && m != "at" {
+			s.replyTextOrButtons(ctx, out, in.ChatID, "⚠️ 自动圆桌轮询（roundtable）已停用（合规要求）；当前仅支持 mention（人工 @点名触发）。", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
 			return
 		}
-		st, err = s.GroupBus.SetRoomMode(ctx, in.Platform, in.ChatID, m, s.defaultGroupMaxTurns())
-		header = "✅ 已更新群聊互动模式。"
+		st, err = s.GroupBus.SetRoomMode(ctx, in.Platform, in.ChatID, group.ModeMention, s.defaultGroupMaxTurns())
+		header = "✅ 已确认群聊为人工 @点名触发模式。"
 	case "max", "turns":
 		if len(fields) < 2 {
 			s.replyTextOrButtons(ctx, out, in.ChatID, "用法：/group max <1..12>", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
@@ -501,24 +506,14 @@ func (s *Service) handleGroupAdminCommand(ctx context.Context, in platform.Inbou
 		}
 		n, nErr := strconv.Atoi(fields[1])
 		if nErr != nil || n < group.MinMaxTurns || n > group.MaxMaxTurns {
-			s.replyTextOrButtons(ctx, out, in.ChatID, fmt.Sprintf("最大接力轮数须为 %d～%d 之间的整数。", group.MinMaxTurns, group.MaxMaxTurns), groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
+			s.replyTextOrButtons(ctx, out, in.ChatID, fmt.Sprintf("单次同消息点名响应上限须为 %d～%d 之间的整数。", group.MinMaxTurns, group.MaxMaxTurns), groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
 			return
 		}
 		st, err = s.GroupBus.SetRoomMaxTurns(ctx, in.Platform, in.ChatID, n)
-		header = fmt.Sprintf("✅ 已将每轮自动接力上限设为 %d 轮。", st.MaxTurns)
+		header = fmt.Sprintf("✅ 已将单次多点名响应上限设为 %d。", st.MaxTurns)
 	case "continue", "more":
-		extra := 3
-		if len(fields) >= 2 {
-			if n, nErr := strconv.Atoi(fields[1]); nErr == nil && n >= 1 && n <= 12 {
-				extra = n
-			}
-		}
-		st, err = s.GroupBus.ExtendBudget(ctx, in.Platform, in.ChatID, extra)
-		if err == nil {
-			s.send(ctx, out, in.ChatID, fmt.Sprintf("▶️ 已追加 %d 轮讨论额度，请各位 Agent 继续发言…", extra))
-			s.wakeGroup()
-			return
-		}
+		s.replyTextOrButtons(ctx, out, in.ChatID, "⚠️ 自动续轮接力已停用（合规要求）；请直接发消息 @指定Bot 指定下一位发言的 AI。", groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
+		return
 	case "help":
 		s.replyTextOrButtons(ctx, out, in.ChatID, groupUsageText, groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
 		return
@@ -534,11 +529,11 @@ func (s *Service) handleGroupAdminCommand(ctx context.Context, in platform.Inbou
 	}
 
 	peers, _ := s.GroupBus.RoomPeers(ctx, in.Platform, in.ChatID)
-	card := formatGroupStatusCard(header, in.ChatID, st, peers, s.voiceMode(ctx, in.Platform, in.ChatID))
+	card := formatGroupStatusCard(header, in.ChatID, st, peers, s.voiceMode(ctx, in.Platform, in.ChatID), s.canSharePeerAgentOutputs())
 	s.replyTextOrButtons(ctx, out, in.ChatID, card, groupControlButtons(st.Enabled, st.Mode, st.MaxTurns))
 }
 
-func formatGroupStatusCard(header, chatID string, st group.RoomState, peers []group.PeerInfo, voiceMode string) string {
+func formatGroupStatusCard(header, chatID string, st group.RoomState, peers []group.PeerInfo, voiceMode string, sharePeers bool) string {
 	var b strings.Builder
 	if header != "" {
 		b.WriteString(header + "\n\n")
@@ -546,12 +541,12 @@ func formatGroupStatusCard(header, chatID string, st group.RoomState, peers []gr
 	b.WriteString("👥 多 Agent 群聊控制台\n")
 	fmt.Fprintf(&b, "- 群组 ID：%s\n", chatID)
 	fmt.Fprintf(&b, "- 互通状态：%s\n", onOffText(st.Enabled))
-	modeDesc := "智能圆桌接力（roundtable：未 @ 时依次补充；有 @ 时仅被点名者响应，可 @ 同伴交棒）"
-	if st.Mode == group.ModeMention {
-		modeDesc = "仅点名触发（mention：仅 @某Bot 或发 /discuss 时发言）"
+	b.WriteString("- 互动模式：人工 @点名触发（mention：仅响应本人 @指定Bot，无自动轮询或 AI 互唤醒）\n")
+	shareDesc := "隔离保护（仅同步本人提问与引用；配置商业 API Key 或 GROUP_TRAINING_OPT_OUT=true 开启跨引擎回复同步）"
+	if sharePeers {
+		shareDesc = "已开启（商业 API Key 或已确认关闭训练回流）"
 	}
-	fmt.Fprintf(&b, "- 互动模式：%s\n", modeDesc)
-	fmt.Fprintf(&b, "- 接力轮数：%d / %d 轮（防死循环保护）\n", st.TurnCount, st.MaxTurns)
+	fmt.Fprintf(&b, "- 跨引擎上下文：%s\n", shareDesc)
 	fmt.Fprintf(&b, "- 本群语音：%s\n", voiceModeLabel(voiceMode))
 	if len(peers) == 0 {
 		b.WriteString("- 在群 Agent：暂未检测到（在群内发任意消息自动发现）")
@@ -863,7 +858,7 @@ func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Re
 	}()
 
 	mediaCtx := s.loadCachedGroupMedia(plat, chatID, claimed.Delta)
-	prompt := formatGroupTurnPrompt(me, claimed)
+	prompt := formatGroupTurnPrompt(me, claimed, s.canSharePeerAgentOutputs())
 	prompt = withTutorGuidance(prompt, s.voiceMode(turnCtx, plat, chatID))
 
 	syntheticIn := platform.Inbound{
@@ -911,19 +906,7 @@ func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Re
 
 	files := s.maybeAppendVoiceReply(parentCtx, syntheticIn, out, replyText, false, mediaCtx.hadVoice, res.files)
 	defer s.flushFiles(parentCtx, out, chatID, "", files)
-
-	// Attach a [Continue 3 turns] button if the turn budget was just reached while another peer was @mentioned.
-	hitCapWithMention := updatedRoom.TurnCount >= updatedRoom.MaxTurns && len(group.ExtractMentions(replyText)) > 0
-	if hitCapWithMention {
-		note := replyText + fmt.Sprintf("\n\n（⏸ 本轮已达自动接力上限 %d/%d 轮）", updatedRoom.TurnCount, updatedRoom.MaxTurns)
-		if br, ok := out.(platform.ButtonReplier); ok {
-			if view != nil {
-				_ = view.Delete(parentCtx)
-			}
-			s.sendWithButtons(parentCtx, br, out, chatID, note, groupContinueButtons())
-			return
-		}
-	}
+	_ = updatedRoom
 
 	if view != nil {
 		_ = view.Finish(parentCtx, replyText)
@@ -932,7 +915,7 @@ func (s *Service) runClaimedGroupTurn(parentCtx context.Context, out platform.Re
 	s.send(parentCtx, out, chatID, replyText)
 }
 
-func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn) string {
+func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn, allowPeerOutputs bool) string {
 	var peerLabels []string
 	for _, p := range claimed.Peers {
 		if strings.EqualFold(p.AgentID, me.AgentID) {
@@ -964,19 +947,21 @@ func formatGroupTurnPrompt(me group.PeerInfo, claimed *group.ClaimedTurn) string
 	fmt.Fprintf(&b, "- 你的身份：%s\n", myLabel)
 	fmt.Fprintf(&b, "- 同群其他 Agent：%s\n", peersLine)
 	b.WriteString("- 发言准则：\n")
-	b.WriteString("  1. 请直接用你自己的视角发言，不要在开头给自己加「[" + me.DisplayName + "]:」前缀，也绝不要替其他 Agent 编造台词。\n")
-	b.WriteString("  2. 聚焦提供增量信息、不同技术视角、事实核查或直率指正，避免重复前序同伴已经说透的观点。\n")
-	b.WriteString("  3. 如需点名某位同伴继续回应或反驳，可在文中直接写 @其用户名（或 @grok / @codex / @antigravity / @opencode）。\n")
-	b.WriteString("  4. 若前序回答已非常完整且你没有新的高价值补充，请仅输出 [[NO_REPLY]] 保持安静。\n\n")
+	b.WriteString("  1. 请直接用你自己的视角回答用户的点名提问，不要在开头给自己加「[" + me.DisplayName + "]:」前缀，也绝不要替其他 Agent 编造台词。\n")
+	b.WriteString("  2. 聚焦提供准确、有增量的技术视角、事实核查或建议。\n")
+	b.WriteString("  3. 本群采用纯人工点名机制，请不要在回复中 @ 其他 Agent（AI 之间的 @ 不会触发自动接力）。\n\n")
 	b.WriteString("[最新群聊消息记录]\n")
 	for _, m := range claimed.Delta {
+		if m.SenderType == "agent" && !allowPeerOutputs && !strings.EqualFold(m.SenderID, me.AgentID) {
+			continue
+		}
 		role := m.SenderName
 		if m.SenderType == "user" && role != "主持人" {
 			role += " (用户)"
 		}
 		fmt.Fprintf(&b, "[%s]: %s\n\n", role, strings.TrimSpace(m.Content))
 	}
-	b.WriteString("[记录结束，现在轮到你发言]")
+	b.WriteString("[记录结束，现在由用户点名请你发言]")
 	return b.String()
 }
 

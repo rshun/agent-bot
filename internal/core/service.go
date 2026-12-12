@@ -65,8 +65,10 @@ type Service struct {
 	AllowedGroups map[string]map[string]struct{}
 	// GroupMaxTurns caps automatic agent relay turns per human message (defaults to 4).
 	GroupMaxTurns int
-	// GroupMode is the default group mode ("roundtable" or "mention").
+	// GroupMode is the group trigger mode (locked to "mention" for human-directed compliance).
 	GroupMode string
+	// GroupTrainingOptOut attests that connected accounts have model training disabled so peer AI outputs may be shared in group context.
+	GroupTrainingOptOut bool
 	// BotProfiles stores this bot instance's own handle/ID per platform for group peer registration and @routing.
 	BotProfiles map[string]group.PeerInfo
 	// ImageAuditor is the post-generation / pre-send visual compliance review hook.
@@ -564,26 +566,50 @@ func (s *Service) command(ctx context.Context, in platform.Inbound, out platform
 		if err != nil {
 			return "", nil, nil, err
 		}
-		text := engine.FormatAllowance(allowance)
+		text := strings.TrimSpace(engine.FormatAllowance(allowance))
+		if s.Store != nil {
+			if ledger, lErr := s.Store.SummarizeUsageLedger(ctx, s.now(), s.location()); lErr == nil && (ledger.Last30Days.Turns > 0 || (!allowance.HasUsedPercent && len(allowance.Buckets) == 0)) {
+				if text != "" {
+					text += "\n\n" + engine.FormatUsageLedger(ledger)
+				} else {
+					text = engine.FormatUsageLedger(ledger)
+				}
+			}
+		}
 		if strings.TrimSpace(text) == "" {
 			return "暂时查不到剩余额度。", nil, nil, nil
 		}
 		return text, nil, nil, nil
 	case "/usage":
 		var lastUsage *store.UsageReport
+		var ledgerText string
 		if s.Store != nil {
 			if chat, chatErr := s.Store.Chat(ctx, in.Platform, in.ChatID); chatErr == nil {
 				lastUsage = chat.LastUsage
+			}
+			if ledger, lErr := s.Store.SummarizeUsageLedger(ctx, s.now(), s.location()); lErr == nil && ledger.Last30Days.Turns > 0 {
+				ledgerText = engine.FormatUsageLedger(ledger)
 			}
 		}
 		allowance, err := s.Engine.Allowance(ctx)
 		if err != nil {
 			if lastUsage != nil {
-				return engine.FormatUsage(lastUsage, false), nil, nil, nil
+				outTxt := engine.FormatUsage(lastUsage, false)
+				if ledgerText != "" {
+					outTxt += "\n\n" + ledgerText
+				}
+				return outTxt, nil, nil, nil
 			}
 			return "", nil, nil, err
 		}
 		text := strings.TrimSpace(engine.FormatAllowance(allowance))
+		if ledgerText != "" {
+			if text != "" {
+				text += "\n\n" + ledgerText
+			} else {
+				text = ledgerText
+			}
+		}
 		if text == "" {
 			if lastUsage != nil {
 				return engine.FormatUsage(lastUsage, false), nil, nil, nil

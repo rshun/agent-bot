@@ -9,11 +9,10 @@ import (
 	"time"
 )
 
-func TestBusRoundtableAndMentionRelay(t *testing.T) {
+func TestBusHumanDirectedMentionOnlyNoAutoPollingOrAgentChaining(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 
-	// Open two separate Bus handles against the same directory to simulate two OS processes!
 	busGrok, err := Open(dir)
 	if err != nil {
 		t.Fatalf("open busGrok: %v", err)
@@ -29,81 +28,73 @@ func TestBusRoundtableAndMentionRelay(t *testing.T) {
 	const plat = "telegram"
 	const chatID = "-100998877"
 
-	if _, err := busGrok.SetRoomEnabled(ctx, plat, chatID, true, ModeRoundtable, 4); err != nil {
+	// Even if a caller passes ModeRoundtable, normalizeMode locks the room to ModeMention.
+	st, err := busGrok.SetRoomEnabled(ctx, plat, chatID, true, ModeRoundtable, 4)
+	if err != nil {
 		t.Fatalf("enable room: %v", err)
+	}
+	if st.Mode != ModeMention {
+		t.Fatalf("expected room mode locked to %q, got %q", ModeMention, st.Mode)
 	}
 	_ = busGrok.RegisterPeer(ctx, plat, chatID, PeerInfo{AgentID: "grok", DisplayName: "Grok", BotUsername: "grok_test_bot"})
 	_ = busCodex.RegisterPeer(ctx, plat, chatID, PeerInfo{AgentID: "codex", DisplayName: "Codex", BotUsername: "codex_test_bot"})
 
-	// Both bots receive the same Telegram message ID "42" from the human user; only one timeline entry is created.
-	msg1, ins1, err := busGrok.RecordUserMessage(ctx, plat, chatID, "42", "u1", "Alice", "大家觉得这个架构怎么样？", nil, false)
+	// 1. Unmentioned human message does NOT trigger automatic roundtable polling.
+	msg1, ins1, err := busGrok.RecordUserMessage(ctx, plat, chatID, "42", "u1", "Alice", "大家觉得这个架构怎么样？", nil, true)
 	if err != nil || !ins1 {
 		t.Fatalf("first RecordUserMessage: ins=%v err=%v", ins1, err)
 	}
-	msg2, ins2, err := busCodex.RecordUserMessage(ctx, plat, chatID, "42", "u1", "Alice", "大家觉得这个架构怎么样？", nil, false)
+	msg2, ins2, err := busCodex.RecordUserMessage(ctx, plat, chatID, "42", "u1", "Alice", "大家觉得这个架构怎么样？", nil, true)
 	if err != nil || ins2 || msg2.ID != msg1.ID {
 		t.Fatalf("duplicate RecordUserMessage should deduplicate: ins2=%v id1=%d id2=%d err=%v", ins2, msg1.ID, msg2.ID, err)
 	}
+	if t1, _ := busCodex.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second); t1 != nil {
+		t.Fatalf("unmentioned message must not trigger codex, got %+v", t1)
+	}
+	if t2, _ := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); t2 != nil {
+		t.Fatalf("unmentioned message must not trigger grok, got %+v", t2)
+	}
 
-	// Deterministic order: "codex" < "grok", so codex goes first while grok waits.
-	if turn, err := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); err != nil || turn != nil {
-		t.Fatalf("expected grok to wait for codex first, got turn=%+v err=%v", turn, err)
+	// 2. Human explicitly @mentions @codex_test_bot -> ONLY codex speaks once.
+	_, _, err = busCodex.RecordUserMessage(ctx, plat, chatID, "43", "u1", "Alice", "@codex_test_bot 评估一下这个架构", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn, _ := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); turn != nil {
+		t.Fatalf("unmentioned grok must not acquire turn, got %+v", turn)
 	}
 	codexTurn, err := busCodex.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second)
 	if err != nil || codexTurn == nil {
-		t.Fatalf("expected codex to acquire first turn, err=%v", err)
-	}
-	if len(codexTurn.Delta) != 1 || codexTurn.Delta[0].Content != "大家觉得这个架构怎么样？" {
-		t.Fatalf("unexpected codex delta: %+v", codexTurn.Delta)
+		t.Fatalf("expected mentioned codex to acquire turn, err=%v", err)
 	}
 
-	// While codex holds the lease, grok still cannot acquire.
-	if turn, _ := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); turn != nil {
-		t.Fatal("grok should not acquire while codex holds active lease")
-	}
-
-	// Codex replies and explicitly @mentions grok.
-	_, _, err = busCodex.CompleteTurn(ctx, plat, chatID, "codex", codexTurn.LeaseToken, codexTurn.LatestID, "Codex", "代码层面很清晰，@grok 你觉得实时性能如何？", nil)
+	// Even if Codex writes "@grok" in its reply text, Grok MUST NOT automatically wake up!
+	_, _, err = busCodex.CompleteTurn(ctx, plat, chatID, "codex", codexTurn.LeaseToken, codexTurn.LatestID, "Codex", "代码层面很清晰，@grok 也不会自动唤醒。", nil)
 	if err != nil {
 		t.Fatalf("codex CompleteTurn: %v", err)
 	}
+	if tGrok, _ := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); tGrok != nil {
+		t.Fatalf("agent-to-agent @mention must NOT wake grok, got %+v", tGrok)
+	}
 
-	// Now grok acquires the turn and sees BOTH the human's question and Codex's comment!
+	// 3. Human next explicitly @mentions @grok_test_bot -> now Grok speaks once and receives prior delta!
+	_, _, err = busGrok.RecordUserMessage(ctx, plat, chatID, "44", "u1", "Alice", "@grok_test_bot 你觉得实时性能如何？", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	grokTurn, err := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second)
 	if err != nil || grokTurn == nil {
-		t.Fatalf("expected grok to acquire turn after codex, err=%v", err)
+		t.Fatalf("expected human-mentioned grok to acquire turn, err=%v", err)
 	}
-	if len(grokTurn.Delta) != 2 {
-		t.Fatalf("expected grok to receive 2 delta messages (Alice + Codex), got %d", len(grokTurn.Delta))
+	if len(grokTurn.Delta) < 2 {
+		t.Fatalf("expected grok delta to include timeline messages, got %d", len(grokTurn.Delta))
 	}
-
-	// Grok replies and @mentions codex back for a follow-up!
-	_, _, err = busGrok.CompleteTurn(ctx, plat, chatID, "grok", grokTurn.LeaseToken, grokTurn.LatestID, "Grok", "延迟完全没问题！@codex_test_bot 要不要补一个索引建议？", nil)
+	_, _, err = busGrok.CompleteTurn(ctx, plat, chatID, "grok", grokTurn.LeaseToken, grokTurn.LatestID, "Grok", "延迟完全没问题！", nil)
 	if err != nil {
 		t.Fatalf("grok CompleteTurn: %v", err)
 	}
-
-	// Because grok explicitly @mentioned codex_test_bot and turn_count (2) < max_turns (4), codex gets woken up again!
-	codexTurn2, err := busCodex.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second)
-	if err != nil || codexTurn2 == nil {
-		t.Fatalf("expected codex to be woken by @mention from grok, err=%v", err)
-	}
-	if len(codexTurn2.Delta) != 1 || codexTurn2.Delta[0].SenderID != "grok" {
-		t.Fatalf("expected codex delta to contain only Grok's new message, got %+v", codexTurn2.Delta)
-	}
-
-	// Codex replies without mentioning anyone; round should now settle naturally!
-	_, _, err = busCodex.CompleteTurn(ctx, plat, chatID, "codex", codexTurn2.LeaseToken, codexTurn2.LatestID, "Codex", "同意，联合索引已经加上了。", nil)
-	if err != nil {
-		t.Fatalf("codex second CompleteTurn: %v", err)
-	}
-
-	// Neither bot speaks again because both already spoke in this round and nobody was @mentioned!
 	if t1, _ := busGrok.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second); t1 != nil {
-		t.Fatalf("expected roundtable to stop naturally for grok, got %+v", t1)
-	}
-	if t2, _ := busCodex.TryAcquireTurn(ctx, plat, chatID, "codex", 30*time.Second); t2 != nil {
-		t.Fatalf("expected roundtable to stop naturally for codex, got %+v", t2)
+		t.Fatalf("expected turn to stop after 1 reply, got %+v", t1)
 	}
 }
 
@@ -124,8 +115,9 @@ func TestBusCommandClaimAndStop(t *testing.T) {
 		t.Fatalf("second claim on same message must yield: won=%v err=%v", won2, err)
 	}
 
-	_, _ = bus.SetRoomEnabled(ctx, "telegram", "-1001", true, ModeRoundtable, 4)
-	_, _, _ = bus.RecordUserMessage(ctx, "telegram", "-1001", "msg-100", "u1", "Bob", "开始讨论", nil, false)
+	_, _ = bus.SetRoomEnabled(ctx, "telegram", "-1001", true, ModeMention, 4)
+	_ = bus.RegisterPeer(ctx, "telegram", "-1001", PeerInfo{AgentID: "grok", DisplayName: "Grok"})
+	_, _, _ = bus.RecordUserMessage(ctx, "telegram", "-1001", "msg-100", "u1", "Bob", "@grok 开始分析", nil, false)
 	turn, _ := bus.TryAcquireTurn(ctx, "telegram", "-1001", "grok", 30*time.Second)
 	if turn == nil {
 		t.Fatal("expected turn before stop")
@@ -222,8 +214,8 @@ func TestRoundtableUserMentionRestrictsToNamedBotUnlessBatonHandedOff(t *testing
 		}
 	}
 
-	// Case 2: User @mentions @rshun_bot, and codex actively @grok_bot to hand off the baton -> grok speaks, antigravity still stays silent!
-	_, _, err = bus.RecordUserMessage(ctx, plat, chatID, "m2", "u1", "Alice", "@rshun_bot 先看实现，有需要可以叫别人", nil, false)
+	// Case 2: User @mentions @rshun_bot, and codex writes @grok_bot in its reply -> grok MUST NOT auto-wake (no AI-to-AI baton chaining)!
+	_, _, err = bus.RecordUserMessage(ctx, plat, chatID, "m2", "u1", "Alice", "@rshun_bot 先看实现", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,26 +223,14 @@ func TestRoundtableUserMentionRestrictsToNamedBotUnlessBatonHandedOff(t *testing
 	if err != nil || codexTurn2 == nil {
 		t.Fatalf("expected codex to acquire m2 turn, err=%v", err)
 	}
-	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "codex", codexTurn2.LeaseToken, codexTurn2.LatestID, "Codex", "代码实现没问题，@grok_bot 你来评估一下压测指标？", nil); err != nil {
+	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "codex", codexTurn2.LeaseToken, codexTurn2.LatestID, "Codex", "代码实现没问题，建议用户再请 @grok_bot 评估压测。", nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Unmentioned antigravity still cannot jump in!
-	if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, "antigravity", 30*time.Second); turn != nil {
-		t.Fatalf("antigravity was neither mentioned by user nor handed baton, got %+v", turn)
-	}
-	grokTurn, err := bus.TryAcquireTurn(ctx, plat, chatID, "grok", 30*time.Second)
-	if err != nil || grokTurn == nil {
-		t.Fatalf("expected grok to acquire baton-handoff turn, err=%v", err)
-	}
-	if _, _, err := bus.CompleteTurn(ctx, plat, chatID, "grok", grokTurn.LeaseToken, grokTurn.LatestID, "Grok", "压测 QPS 足够，无需扩容。", nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// After grok finishes without handing off further, nobody else (including antigravity and codex) speaks!
+	// Neither antigravity nor grok wakes up from an agent's @mention!
 	for _, peer := range []string{"antigravity", "codex", "grok"} {
 		if turn, _ := bus.TryAcquireTurn(ctx, plat, chatID, peer, 30*time.Second); turn != nil {
-			t.Fatalf("expected baton handoff round to settle cleanly, but %s acquired turn %+v", peer, turn)
+			t.Fatalf("expected no AI-to-AI chaining after codex reply, but %s acquired turn %+v", peer, turn)
 		}
 	}
 

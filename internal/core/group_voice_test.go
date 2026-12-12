@@ -115,6 +115,7 @@ func TestInboundVoiceDualReplyAndTutorMode(t *testing.T) {
 			Client:      srv.Client(),
 			DictBaseURL: srv.URL + "/dict",
 			TTSBaseURL:  srv.URL + "/tts",
+			TTSAPIKey:   "placeholder_tts_key",
 		},
 	}
 
@@ -249,7 +250,7 @@ func TestMultiAgentGroupChatAcrossThreeServices(t *testing.T) {
 	var chatMu sync.Mutex
 	var chatTranscript []string
 
-	makeBotSvc := func(agentName, display, botHandle string, replyFn func(engpkg.ReplyOptions) string) *Service {
+	makeBotSvc := func(agentName, display, botHandle string, trainingOptOut bool, replyFn func(engpkg.ReplyOptions) string) *Service {
 		db, err := store.Open(t.TempDir(), "default-m")
 		if err != nil {
 			t.Fatal(err)
@@ -277,12 +278,13 @@ func TestMultiAgentGroupChatAcrossThreeServices(t *testing.T) {
 			},
 		}
 		svc := &Service{
-			Store:         db,
-			Engine:        eng,
-			GroupBus:      bus,
-			GroupMaxTurns: 4,
-			GroupMode:     group.ModeRoundtable,
-			AllowedUsers:  map[string]map[string]struct{}{platform.Telegram: {"admin1": {}}},
+			Store:               db,
+			Engine:              eng,
+			GroupBus:            bus,
+			GroupMaxTurns:       4,
+			GroupMode:           group.ModeMention,
+			GroupTrainingOptOut: trainingOptOut,
+			AllowedUsers:        map[string]map[string]struct{}{platform.Telegram: {"admin1": {}}},
 			BotProfiles: map[string]group.PeerInfo{
 				platform.Telegram: {BotUsername: botHandle},
 			},
@@ -294,15 +296,20 @@ func TestMultiAgentGroupChatAcrossThreeServices(t *testing.T) {
 		return svc
 	}
 
-	svcAgy := makeBotSvc("antigravity", "Antigravity", "agy_bot", func(opts engpkg.ReplyOptions) string {
-		return "从全局架构看本地 WAL 非常轻量。@grok_bot 你看高并发下锁竞争如何？"
+	svcAgy := makeBotSvc("antigravity", "Antigravity", "agy_bot", true, func(_ engpkg.ReplyOptions) string {
+		// Even if Antigravity writes @grok_bot in its reply, Grok must NOT auto-wake until human mentions it.
+		return "从全局架构看本地 WAL 非常轻量。@grok_bot"
 	})
-	svcCodex := makeBotSvc("codex", "Codex", "codex_bot", func(_ engpkg.ReplyOptions) string {
-		return noReply // silent pass when nothing extra to add
+	svcCodex := makeBotSvc("codex", "Codex", "codex_bot", false, func(opts engpkg.ReplyOptions) string {
+		// Codex has GroupTrainingOptOut=false and no OPENAI_API_KEY, so Antigravity's output must be filtered out!
+		if strings.Contains(opts.Prompt, "从全局架构看本地 WAL 非常轻量") {
+			return "错误：未声明训练关闭却收到了竞品 AI 输出"
+		}
+		return "已按隔离模式仅读取用户本人提问。"
 	})
-	svcGrok := makeBotSvc("grok", "Grok", "grok_bot", func(opts engpkg.ReplyOptions) string {
+	svcGrok := makeBotSvc("grok", "Grok", "grok_bot", true, func(opts engpkg.ReplyOptions) string {
 		if !strings.Contains(opts.Prompt, "从全局架构看本地 WAL 非常轻量") {
-			return "错误：未收到同伴增量上下文"
+			return "错误：已声明训练关闭却未收到同伴增量上下文"
 		}
 		return "只要开启 busy_timeout 并保持短事务，三五个 Agent 聊天完全零压力！"
 	})
@@ -352,31 +359,58 @@ func TestMultiAgentGroupChatAcrossThreeServices(t *testing.T) {
 	chatTranscript = nil
 	chatMu.Unlock()
 
-	// 3. Admin sends a topic -> Antigravity speaks & @mentions Grok, Codex silently passes, Grok answers with Antigravity's context!
-	broadcastToGroup("m2", "admin1", "评估一下 SQLite WAL 群聊总线方案")
+	// 3. Unmentioned message does NOT trigger automatic polling.
+	broadcastToGroup("m2_no_mention", "admin1", "评估一下 SQLite WAL 群聊总线方案")
+	time.Sleep(250 * time.Millisecond)
+	chatMu.Lock()
+	if len(chatTranscript) != 0 {
+		t.Fatalf("expected 0 automatic roundtable replies without @mention, got %v", chatTranscript)
+	}
+	chatMu.Unlock()
+
+	// 4. Human explicitly @mentions @agy_bot -> ONLY Antigravity replies (and its internal @grok_bot does NOT auto-wake Grok!).
+	broadcastToGroup("m2", "admin1", "@agy_bot 评估一下 SQLite WAL 群聊总线方案")
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		chatMu.Lock()
+		n := len(chatTranscript)
+		chatMu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(250 * time.Millisecond)
+	chatMu.Lock()
+	if len(chatTranscript) != 1 || !strings.HasPrefix(chatTranscript[0], "[Antigravity]:") {
+		t.Fatalf("expected strictly 1 reply from Antigravity without auto-chaining Grok, got %v", chatTranscript)
+	}
+	chatMu.Unlock()
+
+	// 5. Human next explicitly @mentions @grok_bot and @codex_bot -> Grok (opt-out=true) sees Antigravity's context, Codex (opt-out=false) isolates peer AI outputs!
+	t.Setenv("OPENAI_API_KEY", "")
+	broadcastToGroup("m3", "admin1", "@grok_bot @codex_bot 请你们两位分别补充看法")
 	deadline = time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		chatMu.Lock()
 		n := len(chatTranscript)
 		chatMu.Unlock()
-		if n >= 2 {
+		if n >= 3 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	// Ensure conversation settles without infinite loop.
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 
 	chatMu.Lock()
 	defer chatMu.Unlock()
-	if len(chatTranscript) != 2 {
-		t.Fatalf("expected 2 agent replies (Antigravity + Grok, Codex silent), got %d: %v", len(chatTranscript), chatTranscript)
+	if len(chatTranscript) != 3 {
+		t.Fatalf("expected 3 total replies across m2+m3, got %d: %v", len(chatTranscript), chatTranscript)
 	}
-	if !strings.HasPrefix(chatTranscript[0], "[Antigravity]:") || !strings.HasPrefix(chatTranscript[1], "[Grok]:") {
-		t.Fatalf("unexpected speaking order or content: %v", chatTranscript)
-	}
-	if strings.Contains(chatTranscript[1], "错误") {
-		t.Fatalf("Grok did not receive Antigravity's message context: %v", chatTranscript)
+	for _, msg := range chatTranscript {
+		if strings.Contains(msg, "错误：") {
+			t.Fatalf("group context isolation or sync check failed: %v", chatTranscript)
+		}
 	}
 	// Verify private DM channels and persistent private recipient tables were NOT polluted by group chat ID.
 	for _, s := range services {

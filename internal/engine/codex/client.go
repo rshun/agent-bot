@@ -714,8 +714,8 @@ func (c *Client) Allowance(ctx context.Context) (Allowance, error) {
 }
 
 func (c *Client) bin() string {
-	if c.Bin != "" {
-		return c.Bin
+	if b := strings.TrimSpace(c.Bin); b != "" {
+		return b
 	}
 	return "codex"
 }
@@ -751,8 +751,13 @@ var blockedEnvKeys = map[string]bool{
 	"FEISHU_ADMIN_USER_IDS":      true,
 	"DINGTALK_ADMIN_USER_IDS":    true,
 	"STT_API_KEY":                true,
+	"TTS_API_KEY":                true,
+	"TTS_BASE_URL":               true,
+	"TTS_MODEL":                  true,
+	"TTS_VOICE":                  true,
 	"GROQ_API_KEY":               true,
 	"GROUP_BUS_DIR":              true,
+	"GROUP_TRAINING_OPT_OUT":     true,
 	"ALLOWED_GROUP_IDS":          true,
 	"DISCORD_ALLOWED_GROUP_IDS":  true,
 	"SLACK_ALLOWED_GROUP_IDS":    true,

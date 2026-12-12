@@ -517,3 +517,51 @@ func openTest(t *testing.T) *Store {
 	t.Cleanup(func() { s.Close() })
 	return s
 }
+
+func TestUsageLedgerRollingWindows(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t)
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, loc)
+
+	i64 := func(v int64) *int64 { return &v }
+	record := func(at time.Time, status string, inTok, outTok, cacheTok int64) {
+		t.Helper()
+		if err := s.SetLastUsage(ctx, "telegram", "1", &UsageReport{
+			At:     at,
+			Status: status,
+			Tokens: &UsageTokens{
+				InputTokens:       i64(inTok),
+				OutputTokens:      i64(outTok),
+				CachedInputTokens: i64(cacheTok),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Older than 30 days (40d ago) -> excluded from 30d/7d/today
+	record(now.Add(-40*24*time.Hour), "completed", 999, 999, 0)
+	// 2. 15 days ago -> included only in Last30Days
+	record(now.Add(-15*24*time.Hour), "completed", 1000, 200, 100)
+	// 3. 3 days ago -> included in Last7Days and Last30Days
+	record(now.Add(-3*24*time.Hour), "completed", 500, 150, 50)
+	// 4. Today (2 hours ago) -> included in Today, Last7Days, and Last30Days
+	record(now.Add(-2*time.Hour), "completed", 300, 80, 20)
+	// 5. Failed turn -> ignored by usage ledger
+	record(now.Add(-1*time.Hour), "failed", 777, 777, 0)
+
+	sum, err := s.SummarizeUsageLedger(ctx, now, loc)
+	if err != nil {
+		t.Fatalf("SummarizeUsageLedger: %v", err)
+	}
+	if sum.Today.Turns != 1 || sum.Today.InputTokens != 300 || sum.Today.OutputTokens != 80 {
+		t.Fatalf("unexpected Today summary: %+v", sum.Today)
+	}
+	if sum.Last7Days.Turns != 2 || sum.Last7Days.InputTokens != 800 || sum.Last7Days.OutputTokens != 230 {
+		t.Fatalf("unexpected Last7Days summary: %+v", sum.Last7Days)
+	}
+	if sum.Last30Days.Turns != 3 || sum.Last30Days.InputTokens != 1800 || sum.Last30Days.OutputTokens != 430 || sum.Last30Days.CachedInputTokens != 170 {
+		t.Fatalf("unexpected Last30Days summary: %+v", sum.Last30Days)
+	}
+}

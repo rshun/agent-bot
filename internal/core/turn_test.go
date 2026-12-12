@@ -148,27 +148,21 @@ func TestSessionRebuildTokensEnd(t *testing.T) {
 	}
 }
 
-func TestTaskRunGetsToken(t *testing.T) {
-	svc, engine, ts := actionsService(t)
-	var token string
-	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
-		token = tokenFrom(t, opts.Env)
-		if !opts.Actions || opts.React {
-			t.Errorf("task options: actions=%v react=%v", opts.Actions, opts.React)
-		}
-		return engpkg.HeadlessResult{Text: "done", SessionID: opts.SessionID}, nil
-	}
+func TestTaskRunDoesNotInvokeEngineOrMintToken(t *testing.T) {
+	svc, engine, _ := actionsService(t)
 	rec := &recorder{}
 	svc.Senders = map[string]platform.Replier{"telegram": capture{rec}}
 	svc.Location = taskZone
 	svc.Now = func() time.Time { return taskNow }
 	addTask(t, svc, "9", dailyNews, "每天 09:00：看新闻", taskNow.Add(-10*time.Second))
 	svc.runDue(context.Background())
-	rec.wait(t, 1)
-	if token == "" {
-		t.Fatal("task run got no token")
+	got := rec.wait(t, 1)
+	if !strings.Contains(got[0], "⏰ 定时任务 #1：每天 09:00：看新闻") {
+		t.Fatalf("unexpected reminder output: %#v", got)
 	}
-	if got := statusFor(t, ts, token); got != http.StatusUnauthorized {
-		t.Fatalf("token still valid after the task: %d", got)
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.calls) != 0 {
+		t.Fatalf("expected 0 AI calls on scheduled runDue, got %d", len(engine.calls))
 	}
 }

@@ -226,7 +226,11 @@ func FormatAllowance(a Allowance) string {
 		fmt.Fprintf(&b, "套餐：%s\n", a.Tier)
 	}
 	if !a.HasUsedPercent {
-		b.WriteString("账单里没有剩余额度。")
+		if strings.TrimSpace(a.Note) != "" {
+			b.WriteString(strings.TrimSpace(a.Note))
+		} else {
+			b.WriteString("账单里没有剩余额度。")
+		}
 		return strings.TrimSpace(b.String())
 	}
 	remaining := 100 - a.UsedPercent

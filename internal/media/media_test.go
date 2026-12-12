@@ -99,18 +99,33 @@ func TestSynthesizeDictionaryAndAccentSelection(t *testing.T) {
 	}
 }
 
-func TestSynthesizeSentenceChunksAndRejectsHTML(t *testing.T) {
-	var chunks []string
+func TestSynthesizeOpenAICompatibleSpeechAndUnconfiguredGuard(t *testing.T) {
+	// Without TTSAPIKey or TTSBaseURL, sentence synthesis must refuse without making unauthorized web calls.
+	unconfigured := Synthesizer{}
+	if _, err := unconfigured.Synthesize(context.Background(), t.TempDir(), "Hello compliance world.", "en-US"); !errors.Is(err, ErrTTSNotConfigured) {
+		t.Fatalf("expected ErrTTSNotConfigured, got %v", err)
+	}
+
+	var (
+		gotAuth   string
+		gotMethod string
+		gotBody   string
+	)
 	returnHTML := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if returnHTML {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("<html><body>captcha required for this request........................................</body></html>"))
+			_, _ = w.Write([]byte("<html><body>error page........................................................</body></html>"))
 			return
 		}
-		if r.URL.Path == "/tts" {
-			chunks = append(chunks, r.URL.Query().Get("q"))
-			_, _ = w.Write(fakeMP3("CHUNK"))
+		if r.URL.Path == "/v1/audio/speech" {
+			gotMethod = r.Method
+			gotAuth = r.Header.Get("Authorization")
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			gotBody = buf.String()
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(fakeMP3("SPEECH"))
 			return
 		}
 		http.NotFound(w, r)
@@ -120,15 +135,21 @@ func TestSynthesizeSentenceChunksAndRejectsHTML(t *testing.T) {
 	syn := Synthesizer{
 		Client:      srv.Client(),
 		DictBaseURL: srv.URL + "/dict",
-		TTSBaseURL:  srv.URL + "/tts",
+		TTSBaseURL:  srv.URL + "/v1",
+		TTSAPIKey:   "placeholder_tts_key",
+		TTSModel:    "tts-1",
+		TTSVoice:    "nova",
 	}
-	longSentence := strings.Repeat("Practice makes standard pronunciation clear and natural. ", 5)
-	res, err := syn.Synthesize(context.Background(), t.TempDir(), longSentence, "")
+	sentence := "Practice makes standard pronunciation clear and natural."
+	res, err := syn.Synthesize(context.Background(), t.TempDir(), sentence, "")
 	if err != nil {
-		t.Fatalf("sentence TTS failed: %v", err)
+		t.Fatalf("OpenAI-compatible TTS failed: %v", err)
 	}
-	if res.Source != "tts" || res.Lang != "en-US" || len(chunks) < 2 {
-		t.Fatalf("expected multi-chunk en-US TTS, got source=%s lang=%s chunks=%d", res.Source, res.Lang, len(chunks))
+	if res.Source != "tts" || res.Lang != "en-US" {
+		t.Fatalf("expected en-US TTS result, got source=%s lang=%s", res.Source, res.Lang)
+	}
+	if gotMethod != http.MethodPost || gotAuth != "Bearer placeholder_tts_key" || !strings.Contains(gotBody, `"voice":"nova"`) {
+		t.Fatalf("unexpected TTS HTTP request: method=%s auth=%q body=%s", gotMethod, gotAuth, gotBody)
 	}
 
 	returnHTML = true
