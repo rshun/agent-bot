@@ -141,6 +141,8 @@ type ToolUse struct {
 type ReplyOptions struct {
 	SessionID     string
 	NewSession    bool
+	// Ephemeral skips writing persistent CLI session files (such as Codex --ephemeral) for one-shot turns.
+	Ephemeral     bool
 	Model         string
 	Prompt        string
 	WebSearch     bool

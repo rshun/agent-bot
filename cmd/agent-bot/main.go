@@ -348,6 +348,10 @@ func main() {
 		} else if cfg.AutoDefaultModel {
 			cfg.DefaultModel = core.ResolveStartupDefaultModel(context.Background(), eng, db, cfg.DefaultModel, core.DefaultStartupModelProbeTimeout)
 		}
+	} else if cfg.AllowTaskAI {
+		if persistedModel, ok := core.ApplyPersistedDefaultModel(context.Background(), eng, db); ok {
+			cfg.DefaultModel = persistedModel
+		}
 	}
 
 	// The local MCP server lets the CLI act on the chat during a turn. One-shot OS scheduled task runs never invoke AI CLI.
@@ -477,6 +481,7 @@ func main() {
 		TaskMinInterval:     cfg.TaskMinInterval,
 		ScriptDirs:          cfg.ScriptDirs,
 		ScriptTimeout:       cfg.ScriptTimeout,
+		AllowTaskAI:         cfg.AllowTaskAI,
 		ScriptLogDir:        filepath.Join(dataDir, "task-logs"),
 		ScriptEnv:           scriptTaskEnv(dataDir, activeEnvFile),
 		Scheduler:           schedBackend,

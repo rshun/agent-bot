@@ -48,9 +48,27 @@ const taskUsage = `用法：
 /task script [-p 平台] [-d 话题名|here] 59 7 * * 1-5 /home/user/bin/job.py 工作日巡检脚本
     创建脚本任务：到点由系统直接运行本机脚本（不调用 AI、不占会话），脚本须放在 SCRIPT_DIRS 目录内
 /task bind 编号 /home/user/bin/job.py
-    把已有定时任务改为运行本地脚本（保留原时间）；/task unbind 编号 恢复为静态定时提醒`
+    把已有定时任务改为运行本地脚本（保留原时间）；/task unbind 编号 恢复为静态定时提醒
+/task ai [-p 平台] [-d 话题名|here] <分 时 日 月 周|一句话> [极简内容]
+    （需配置 ALLOW_TASK_AI=true）创建极简 AI 定时任务：到点仅执行一次只读无痕单轮模型调用（不填内容默认发送 hi），支持 /task ai bind|unbind 编号`
 
 const notUnderstood = "没看懂时间，请换个说法。"
+
+const (
+	defaultTaskAIPrompt  = "hi"
+	maxTaskAIPromptRunes = 200
+	taskAIDisabledMsg    = "⚠️ 当前未开启定时任务模型调用（ALLOW_TASK_AI=false）。如需启用，请在配置文件（.env）中设置 ALLOW_TASK_AI=true 后重启服务。"
+)
+
+const taskAIUsage = `用法：
+/task ai [-p 平台] [-d 话题名|here] <分> <时> <日> <月> <周> [极简提示词]
+    按 Cron 表达式创建极简 AI 定时任务（不填提示词默认发送 "hi"，到点仅执行一次只读无痕单轮调用；需在 .env 中设置 ALLOW_TASK_AI=true）
+/task ai [-p 平台] [-d 话题名|here] <自然语言时间与内容>
+    用一句话创建极简 AI 定时任务（如：/task ai 每天7点、12点、17点发一句 hi）
+/task ai bind <编号> [极简提示词]
+    把已有定时任务切换为极简 AI 调用模式（保留原时间）
+/task ai unbind <编号>
+    把已有 AI 定时任务恢复为静态定时提醒`
 
 var errNotTask = errors.New("not a task request")
 
@@ -92,15 +110,16 @@ func (s *Service) taskCommand(ctx context.Context, in platform.Inbound, out plat
 	}
 	hasExplicitFlag := flags.hasPlat || flags.hasDest
 	fields := strings.Fields(cleanArg)
-	if !hasExplicitFlag && len(fields) > 1 && (fields[0] == "cron" || fields[0] == "script") {
-		_, afterSub, _ := cutFirstField(cleanArg)
-		subFlags, subRest, subErr := trimLeadingTaskFlags(afterSub)
+	_, subArg, _ := cutFirstField(cleanArg)
+	if !hasExplicitFlag && len(fields) > 1 && (fields[0] == "cron" || fields[0] == "script" || fields[0] == "ai") {
+		subFlags, subRest, subErr := trimLeadingTaskFlags(subArg)
 		if subErr != "" {
 			return subErr, nil, nil, nil
 		}
 		if subFlags.hasPlat || subFlags.hasDest {
 			flags = subFlags
 			hasExplicitFlag = true
+			subArg = subRest
 			fields = append([]string{fields[0]}, strings.Fields(subRest)...)
 		}
 	}
@@ -175,6 +194,8 @@ func (s *Service) taskCommand(ctx context.Context, in platform.Inbound, out plat
 		return reply, nil, nil, err
 	case !hasExplicitFlag && (fields[0] == "bind" || fields[0] == "unbind"):
 		return "用法：`/task bind <编号> <脚本绝对路径>` 或 `/task unbind <编号>`", nil, nil, nil
+	case fields[0] == "ai":
+		return s.taskAICommand(ctx, in, out, subArg, flags, onTool)
 	default:
 		reply, files, err := s.taskCreateWithFlags(ctx, in, out, cleanArg, flags, onTool)
 		if errors.Is(err, errNotTask) {
@@ -228,6 +249,9 @@ func (s *Service) taskCreateWithProgress(ctx context.Context, in platform.Inboun
 }
 
 func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, out platform.Replier, text string, flags taskFlags, onTool func(engine.ToolUse)) (string, []actions.File, error) {
+	if flags.aiMode && !s.AllowTaskAI {
+		return taskAIDisabledMsg, nil, nil
+	}
 	existing, err := s.Store.AllTasks(ctx)
 	if err != nil {
 		return "", nil, err
@@ -312,7 +336,14 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		return fmt.Sprintf("这个聊天最多 %d 个定时任务，先用 /task del 删掉一些。", s.taskLimit()), nil, nil
 	}
 	if strings.TrimSpace(parsed.Prompt) == "" {
-		return notUnderstood + "（没有说要做什么）", nil, nil
+		if flags.aiMode {
+			parsed.Prompt = defaultTaskAIPrompt
+		} else {
+			return notUnderstood + "（没有说要做什么）", nil, nil
+		}
+	}
+	if flags.aiMode && len([]rune(strings.TrimSpace(parsed.Prompt))) > maxTaskAIPromptRunes {
+		return fmt.Sprintf("⚠️ AI 定时任务仅支持极简提示词（最多 %d 字）。", maxTaskAIPromptRunes), nil, nil
 	}
 	if err := parsed.Validate(now, s.location(), s.minInterval()); err != nil {
 		return notUnderstood + "（" + err.Error() + "）", nil, nil
@@ -377,14 +408,19 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 			return "⚠️ " + dmErr.Error(), nil, nil
 		}
 	}
+	mode := store.TaskModeRemind
+	if flags.aiMode {
+		mode = store.TaskModeAI
+	}
 	newTask := store.Task{
 		Platform:       in.Platform,
 		ChatID:         originChatID,
 		UserID:         in.UserID,
 		Spec:           string(spec),
-		Prompt:         parsed.Prompt,
+		Prompt:         strings.TrimSpace(parsed.Prompt),
 		Summary:        summary,
 		NextRun:        next,
+		Mode:           mode,
 		TargetPlatform: targetPlat,
 		TargetChatID:   targetChatID,
 		TargetThreadID: targetThreadID,
@@ -396,7 +432,11 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		return "", nil, err
 	}
 	warn := s.syncScheduler(ctx)
-	return fmt.Sprintf("已创建 #%d：%s。下次执行：%s。%s", id, summary, next.In(s.location()).Format("01-02 15:04"), formatTaskDeliverySuffix(newTask)) + warn, nil, nil
+	reply := fmt.Sprintf("已创建 #%d：%s。下次执行：%s。%s", id, summary, next.In(s.location()).Format("01-02 15:04"), formatTaskDeliverySuffix(newTask))
+	if mode == store.TaskModeAI {
+		reply += formatTaskAINotice(newTask.Prompt)
+	}
+	return reply + warn, nil, nil
 }
 
 func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platform.Replier, existing []store.Task, parsed schedule.Parsed, now time.Time, onTool func(engine.ToolUse)) (string, []actions.File, error) {
@@ -973,10 +1013,88 @@ func (s *Service) runTaskWithProgress(ctx context.Context, _ platform.Inbound, _
 		}
 		return text, nil, false
 	}
+	if store.NormalizeTaskMode(t.Mode) == store.TaskModeAI {
+		return s.runAITask(ctx, t)
+	}
 	if isTaskSilentReply(t.Prompt) {
 		return "", nil, true
 	}
 	return taskHeader(t) + "\n\n" + strings.TrimSpace(t.Prompt), nil, false
+}
+
+func (s *Service) runAITask(ctx context.Context, t store.Task) (string, []actions.File, bool) {
+	header := taskHeader(t)
+	if !s.AllowTaskAI {
+		return header + "\n\n⚠️ 未开启 ALLOW_TASK_AI=true，已跳过 AI 定时任务模型调用。", nil, false
+	}
+	if s.Engine == nil {
+		return header + "\n\n⚠️ 未配置 AI 引擎，无法执行任务。", nil, false
+	}
+	prompt := strings.TrimSpace(t.Prompt)
+	if prompt == "" {
+		prompt = defaultTaskAIPrompt
+	}
+	var model string
+	if s.Store != nil {
+		if chat, err := s.Store.Chat(ctx, t.Platform, t.ChatID); err == nil {
+			model = strings.TrimSpace(chat.Model)
+		}
+	}
+	sessionID, err := newUUID()
+	if err != nil {
+		return header + "\n\n⚠️ 模型调用失败：" + engine.UserFacingFor(err, s.engineName()), nil, false
+	}
+	opts := engine.ReplyOptions{
+		SessionID:     sessionID,
+		NewSession:    true,
+		Ephemeral:     true,
+		Model:         model,
+		Prompt:        prompt,
+		WebSearch:     false,
+		FileTools:     false,
+		ShellTools:    false,
+		Actions:       false,
+		ScheduledTask: false,
+		MaxTurns:      1,
+	}
+	result, err := s.Engine.Reply(ctx, opts)
+	if err != nil && isModelUnavailableError(err) {
+		if nextModel, ok := s.tryHealChatModel(ctx, t.Platform, t.ChatID, opts.Model); ok {
+			opts.Model = nextModel
+			result, err = s.Engine.Reply(ctx, opts)
+		}
+	}
+	if err != nil {
+		slog.Error("scheduled ai task failed", "task", t.ID, "err", safeErr(err))
+		return header + "\n\n⚠️ 模型调用失败：" + engine.UserFacingFor(err, s.engineName()), nil, false
+	}
+	if s.Store != nil && result.Usage != nil {
+		_ = s.Store.RecordUsageLedger(ctx, t.Platform, t.ChatID, opts.Model, result.Usage, s.now())
+	}
+	var b strings.Builder
+	b.WriteString(header)
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		fmt.Fprintf(&b, "\n\n🤖 模型：%s（极简调用完成）", m)
+	} else {
+		b.WriteString("\n\n🤖 AI 极简调用完成")
+	}
+	replyText := strings.TrimSpace(result.Text)
+	if replyText == "" {
+		replyText = "（模型已响应，无文本输出）"
+	}
+	b.WriteString("\n")
+	b.WriteString(replyText)
+	if u := result.Usage; u != nil && (u.InputTokens != nil || u.OutputTokens != nil) {
+		var inTok, outTok int64
+		if u.InputTokens != nil {
+			inTok = *u.InputTokens
+		}
+		if u.OutputTokens != nil {
+			outTok = *u.OutputTokens
+		}
+		fmt.Fprintf(&b, "\n\nTokens：输入 %d / 输出 %d", inTok, outTok)
+	}
+	return b.String(), nil, false
 }
 
 func taskHeader(t store.Task) string {
@@ -1026,6 +1144,10 @@ func (s *Service) taskCreateCron(ctx context.Context, in platform.Inbound, cronF
 }
 
 func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbound, cronFields []string, prompt, script string, flags taskFlags) (string, error) {
+	return s.taskCreateCronWithModeAndFlags(ctx, in, cronFields, prompt, script, store.TaskModeRemind, flags)
+}
+
+func (s *Service) taskCreateCronWithModeAndFlags(ctx context.Context, in platform.Inbound, cronFields []string, prompt, script, mode string, flags taskFlags) (string, error) {
 	existing, err := s.Store.AllTasks(ctx)
 	if err != nil {
 		return "", err
@@ -1096,6 +1218,10 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 			return "⚠️ " + dmErr.Error(), nil
 		}
 	}
+	mode = store.NormalizeTaskMode(mode)
+	if script != "" {
+		mode = store.TaskModeRemind
+	}
 	newTask := store.Task{
 		Platform:       in.Platform,
 		ChatID:         originChatID,
@@ -1105,6 +1231,7 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 		Summary:        summary,
 		NextRun:        next,
 		Script:         script,
+		Mode:           mode,
 		TargetPlatform: targetPlat,
 		TargetChatID:   targetChatID,
 		TargetThreadID: targetThreadID,
@@ -1119,6 +1246,8 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 	reply := fmt.Sprintf("已创建 #%d：%s。下次执行：%s。%s", id, summary, next.In(s.location()).Format("01-02 15:04"), formatTaskDeliverySuffix(newTask))
 	if script != "" {
 		reply += "\n📜 脚本任务：" + script + "（到点直接运行，不调用 Codex；成功时由脚本自行推送，失败时机器人推送告警）"
+	} else if mode == store.TaskModeAI {
+		reply += formatTaskAINotice(prompt)
 	}
 	return reply + warn, nil
 }
@@ -1219,6 +1348,112 @@ type taskFlags struct {
 	hasPlat    bool
 	targetDest string
 	hasDest    bool
+	aiMode     bool
+}
+
+func formatTaskAINotice(prompt string) string {
+	return "\n🤖 AI 极简任务：到点仅发送极简单轮纯文本请求（不占用当前会话、关闭工具与联网），内容：" + strings.TrimSpace(prompt)
+}
+
+func extractAfterFields(s string, count int) string {
+	rest := strings.TrimSpace(s)
+	for i := 0; i < count; i++ {
+		_, tail, has := cutFirstField(rest)
+		if !has {
+			return ""
+		}
+		rest = tail
+	}
+	return strings.TrimSpace(rest)
+}
+
+func (s *Service) taskAICommand(ctx context.Context, in platform.Inbound, out platform.Replier, rest string, flags taskFlags, onTool func(engine.ToolUse)) (string, []actions.File, [][]platform.Button, error) {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return taskAIUsage, nil, nil, nil
+	}
+	restFields := strings.Fields(rest)
+	if !flags.hasPlat && !flags.hasDest && strings.EqualFold(restFields[0], "unbind") {
+		if len(restFields) != 2 {
+			return "用法：`/task ai unbind <编号>`", nil, nil, nil
+		}
+		reply, err := s.taskBindAI(ctx, restFields[1], false, "")
+		return reply, nil, nil, err
+	}
+	if !s.AllowTaskAI {
+		return taskAIDisabledMsg, nil, nil, nil
+	}
+	if !flags.hasPlat && !flags.hasDest && strings.EqualFold(restFields[0], "bind") {
+		if len(restFields) < 2 {
+			return "用法：`/task ai bind <编号> [极简提示词]`", nil, nil, nil
+		}
+		_, afterBind, _ := cutFirstField(rest)
+		rawID, customPrompt, _ := cutFirstField(afterBind)
+		customPrompt = strings.TrimSpace(customPrompt)
+		if customPrompt != "" && len([]rune(customPrompt)) > maxTaskAIPromptRunes {
+			return fmt.Sprintf("⚠️ AI 定时任务仅支持极简提示词（最多 %d 字）。", maxTaskAIPromptRunes), nil, nil, nil
+		}
+		reply, err := s.taskBindAI(ctx, rawID, true, customPrompt)
+		return reply, nil, nil, err
+	}
+	if len(restFields) >= 5 {
+		if _, err := schedule.ParseCron(strings.Join(restFields[:5], " ")); err == nil {
+			prompt := extractAfterFields(rest, 5)
+			if prompt == "" {
+				prompt = defaultTaskAIPrompt
+			}
+			if len([]rune(prompt)) > maxTaskAIPromptRunes {
+				return fmt.Sprintf("⚠️ AI 定时任务仅支持极简提示词（最多 %d 字）。", maxTaskAIPromptRunes), nil, nil, nil
+			}
+			reply, err := s.taskCreateCronWithModeAndFlags(ctx, in, restFields[:5], prompt, "", store.TaskModeAI, flags)
+			return reply, nil, nil, err
+		}
+	}
+	flags.aiMode = true
+	reply, files, err := s.taskCreateWithFlags(ctx, in, out, rest, flags, onTool)
+	if errors.Is(err, errNotTask) {
+		return notUnderstood, nil, nil, nil
+	}
+	return reply, files, nil, err
+}
+
+func (s *Service) taskBindAI(ctx context.Context, rawID string, enable bool, customPrompt string) (string, error) {
+	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(rawID), "#"), 10, 64)
+	if err != nil || id <= 0 {
+		return "任务编号不对，可发 /task list 查看。", nil
+	}
+	t, ok, err := s.Store.TaskByID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return fmt.Sprintf("没有 #%d 这个定时任务，可发 /task list 查看。", id), nil
+	}
+	if !enable {
+		if store.NormalizeTaskMode(t.Mode) != store.TaskModeAI {
+			return fmt.Sprintf("#%d 本来就是静态定时提醒（或脚本任务）。", id), nil
+		}
+		if _, err := s.Store.SetTaskMode(ctx, id, store.TaskModeRemind, ""); err != nil {
+			return "", err
+		}
+		warn := s.syncScheduler(ctx)
+		return fmt.Sprintf("已将 #%d（%s）恢复为静态定时提醒。", id, t.Summary) + warn, nil
+	}
+	finalPrompt := strings.TrimSpace(customPrompt)
+	if finalPrompt == "" {
+		finalPrompt = strings.TrimSpace(t.Prompt)
+	}
+	if finalPrompt == "" {
+		finalPrompt = defaultTaskAIPrompt
+	}
+	if len([]rune(finalPrompt)) > maxTaskAIPromptRunes {
+		return fmt.Sprintf("⚠️ 原任务内容超过 %d 字，请传入更短的极简提示词，例如 `/task ai bind %d hi`。", maxTaskAIPromptRunes, id), nil
+	}
+	if _, err := s.Store.SetTaskMode(ctx, id, store.TaskModeAI, finalPrompt); err != nil {
+		return "", err
+	}
+	warn := s.syncScheduler(ctx)
+	return fmt.Sprintf("已将 #%d（%s）切换为 AI 极简任务（内容：%s），到点仅执行一次只读无痕单轮调用。", id, t.Summary, finalPrompt) + warn, nil
 }
 
 func trimLeadingTaskFlags(arg string) (flags taskFlags, rest string, errMsg string) {
@@ -1342,6 +1577,8 @@ func needsOriginDM(goals []store.TaskGoal, originPlatform string) bool {
 func formatTaskListDestination(t store.Task) (mark string, tail string) {
 	if t.Script != "" {
 		mark += " 📜"
+	} else if store.NormalizeTaskMode(t.Mode) == store.TaskModeAI {
+		mark += " 🤖"
 	}
 	goals := effectiveTaskGoals(t)
 	if len(goals) > 1 {
@@ -1687,14 +1924,14 @@ func (s *Service) taskBindScript(ctx context.Context, rawID, rawPath string) (st
 			return "⚠️ " + err.Error(), nil
 		}
 	} else if t.Script == "" {
-		return fmt.Sprintf("#%d 本来就是 Codex 指令任务。", id), nil
+		return fmt.Sprintf("#%d 本来就是静态定时提醒。", id), nil
 	}
 	if _, err := s.Store.SetTaskScript(ctx, id, real); err != nil {
 		return "", err
 	}
 	warn := s.syncScheduler(ctx)
 	if real == "" {
-		return fmt.Sprintf("已将 #%d（%s）恢复为 Codex 指令任务。", id, t.Summary) + warn, nil
+		return fmt.Sprintf("已将 #%d（%s）恢复为静态定时提醒。", id, t.Summary) + warn, nil
 	}
 	return fmt.Sprintf("已将 #%d（%s）绑定为脚本任务：%s\n到点直接运行脚本（不调用 Codex、不占会话），时间与暂停/跳过/修改等管理方式不变。", id, t.Summary, real) + warn, nil
 }

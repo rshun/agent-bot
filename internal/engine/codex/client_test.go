@@ -252,3 +252,30 @@ func TestMergeConfiguredModelsPrefersLiveCLI(t *testing.T) {
 		t.Fatalf("unexpected fallback ModelList: %+v", fallback)
 	}
 }
+
+func TestBuildArgsEphemeralPlainTurn(t *testing.T) {
+	c := &Client{DefaultModel: "gpt-5.4", InboxDir: t.TempDir()}
+	args, cleanup, err := c.buildArgs(ReplyOptions{
+		SessionID:  "ephem-1",
+		NewSession: true,
+		Ephemeral:  true,
+		Model:      "gpt-5.4",
+		Prompt:     "hi",
+		WebSearch:  false,
+		ShellTools: false,
+	})
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	defer cleanup()
+
+	if !slices.Contains(args, "--ephemeral") {
+		t.Fatalf("expected --ephemeral in args: %v", args)
+	}
+	if !slices.Contains(args, "--disable") || !slices.Contains(args, "shell_tool") {
+		t.Fatalf("expected shell_tool disabled in args: %v", args)
+	}
+	if !slices.Contains(args, `web_search="disabled"`) {
+		t.Fatalf("expected web_search disabled in args: %v", args)
+	}
+}

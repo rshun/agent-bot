@@ -78,6 +78,8 @@ type Config struct {
 	ScriptDirs []string
 	// ScriptTimeout bounds one script task run.
 	ScriptTimeout time.Duration
+	// AllowTaskAI enables opt-in minimal single-turn AI model calls in scheduled tasks (/task ai).
+	AllowTaskAI bool
 	// AutoUpgrade enables daily background checks and upgrades for agent-bot and its CLI.
 	AutoUpgrade bool
 	// AutoUpgradeTime is the daily HH:MM check time in Location (defaults to "04:30").
@@ -543,6 +545,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("SCRIPT_TIMEOUT must be a positive duration such as 30m")
 		}
 	}
+	allowTaskAI := false
+	if raw := strings.TrimSpace(os.Getenv("ALLOW_TASK_AI")); raw != "" {
+		allowTaskAI, err = strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("ALLOW_TASK_AI must be true or false")
+		}
+	}
 
 	autoUpgrade := false
 	if raw := strings.TrimSpace(os.Getenv("AUTO_UPGRADE")); raw != "" {
@@ -663,6 +672,7 @@ func Load() (Config, error) {
 		TaskMinInterval:      minInterval,
 		ScriptDirs:           scriptDirs,
 		ScriptTimeout:        scriptTimeout,
+		AllowTaskAI:          allowTaskAI,
 		AutoUpgrade:          autoUpgrade,
 		AutoUpgradeTime:      autoUpgradeTime,
 		UpgradeRepo:          upgradeRepo,

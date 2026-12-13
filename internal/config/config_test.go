@@ -431,3 +431,33 @@ func TestLoadAutoLatestModelSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadAllowTaskAISetting(t *testing.T) {
+	clearEngineEnvs(t)
+	t.Setenv("TELEGRAM_BOT_TOKEN", "placeholder-tg")
+	t.Setenv("DISCORD_BOT_TOKEN", "")
+	t.Setenv("ALLOWED_USER_IDS", "1")
+
+	t.Setenv("ALLOW_TASK_AI", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.AllowTaskAI {
+		t.Fatalf("expected AllowTaskAI to default to false")
+	}
+
+	t.Setenv("ALLOW_TASK_AI", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load true: %v", err)
+	}
+	if !cfg.AllowTaskAI {
+		t.Fatalf("expected AllowTaskAI=true")
+	}
+
+	t.Setenv("ALLOW_TASK_AI", "not-a-bool")
+	if _, err := Load(); err == nil {
+		t.Fatalf("expected error for invalid ALLOW_TASK_AI")
+	}
+}

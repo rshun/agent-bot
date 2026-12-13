@@ -292,6 +292,9 @@ func (c *Client) buildArgs(opts ReplyOptions) ([]string, func(), error) {
 		if !opts.WebSearch {
 			args = append(args, "-c", `web_search="disabled"`)
 		}
+		if opts.Ephemeral && !resuming {
+			args = append(args, "--ephemeral")
+		}
 		if len(opts.Images) > 0 {
 			dir := c.InboxDir
 			if dir != "" {
