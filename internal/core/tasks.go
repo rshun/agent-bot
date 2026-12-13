@@ -190,6 +190,7 @@ func (s *Service) taskList(ctx context.Context, _ platform.Inbound) (string, [][
 		return "", nil, err
 	}
 	defaults, _ := s.Store.DefaultTaskGoals(ctx)
+	defaults = s.enrichStoredTaskGoals(ctx, defaults)
 	if len(tasks) == 0 {
 		msg := "当前没有定时任务。"
 		if len(defaults) > 0 {
@@ -205,7 +206,11 @@ func (s *Service) taskList(ctx context.Context, _ platform.Inbound) (string, [][
 		fmt.Fprintf(&b, "默认推送目标：%s\n", describeGoalsList(defaults))
 	}
 	for _, t := range tasks {
-		mark, tail := formatTaskListDestination(t)
+		tView := t
+		if goals := effectiveTaskGoals(t); len(goals) > 0 {
+			tView.TargetGoals = s.enrichStoredTaskGoals(ctx, goals)
+		}
+		mark, tail := formatTaskListDestination(tView)
 		if t.Paused {
 			fmt.Fprintf(&b, "#%d%s %s（已暂停）%s\n", t.ID, mark, t.Summary, tail)
 			continue
