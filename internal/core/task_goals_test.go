@@ -1,0 +1,381 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	engpkg "github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/platform"
+)
+
+type goalRecorder struct {
+	mu       sync.Mutex
+	sent     []routedMsg
+	edited   []routedMsg
+	buttons  [][][]platform.Button
+	editBtns [][][]platform.Button
+	channels []platform.ChannelInfo
+	failEdit bool
+}
+
+func (r *goalRecorder) Send(_ context.Context, chatID, text string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = append(r.sent, routedMsg{chatID: chatID, text: text})
+	r.buttons = append(r.buttons, nil)
+	return nil
+}
+
+func (r *goalRecorder) SendWithButtons(_ context.Context, chatID, text string, rows [][]platform.Button) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = append(r.sent, routedMsg{chatID: chatID, text: text})
+	r.buttons = append(r.buttons, rows)
+	return nil
+}
+
+func (r *goalRecorder) EditWithButtons(_ context.Context, chatID, text string, rows [][]platform.Button) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failEdit {
+		return errors.New("edit failed")
+	}
+	r.edited = append(r.edited, routedMsg{chatID: chatID, text: text})
+	r.editBtns = append(r.editBtns, rows)
+	return nil
+}
+
+func (r *goalRecorder) ListChannels(_ context.Context, _ []string) ([]platform.ChannelInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]platform.ChannelInfo(nil), r.channels...), nil
+}
+
+func (r *goalRecorder) waitSent(t *testing.T, n int) ([]routedMsg, [][][]platform.Button) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		if len(r.sent) >= n {
+			msgs := append([]routedMsg(nil), r.sent...)
+			btns := append([][][]platform.Button(nil), r.buttons...)
+			r.mu.Unlock()
+			return msgs, btns
+		}
+		r.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t.Fatalf("timed out waiting for %d sent messages (got %d)", n, len(r.sent))
+	return nil, nil
+}
+
+func (r *goalRecorder) waitEdited(t *testing.T, n int) ([]routedMsg, [][][]platform.Button) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		if len(r.edited) >= n {
+			msgs := append([]routedMsg(nil), r.edited...)
+			btns := append([][][]platform.Button(nil), r.editBtns...)
+			r.mu.Unlock()
+			return msgs, btns
+		}
+		r.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t.Fatalf("timed out waiting for %d edited messages (got %d)", n, len(r.edited))
+	return nil, nil
+}
+
+func (r *goalRecorder) reset() {
+	r.mu.Lock()
+	r.sent = nil
+	r.edited = nil
+	r.buttons = nil
+	r.editBtns = nil
+	r.mu.Unlock()
+}
+
+func findButtonByLabelContains(rows [][]platform.Button, sub string) (platform.Button, bool) {
+	for _, row := range rows {
+		for _, btn := range row {
+			if strings.Contains(btn.Label, sub) {
+				return btn, true
+			}
+		}
+	}
+	return platform.Button{}, false
+}
+
+func TestTaskGoalAutoDiscoveryMultiSelectAndSamePlatformDelivery(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+
+	tgRec := &goalRecorder{}
+	dcRec := &goalRecorder{
+		channels: []platform.ChannelInfo{
+			{Platform: platform.Discord, ChatID: "dc_ops", ChatTitle: "TechGuild", TopicName: "ops-alerts"},
+			{Platform: platform.Discord, ChatID: "dc_dev", ChatTitle: "TechGuild", TopicName: "dev-chat"},
+		},
+	}
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Telegram: {"1": {}},
+		platform.Discord:  {"dc_u1": {}},
+	}
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Telegram: {"-100778899": {}},
+		platform.Discord:  {"dc_ops": {}, "dc_dev": {}},
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Telegram: tgRec,
+		platform.Discord:  dcRec,
+	}
+
+	// 1. Passive discovery in Telegram: one forum topic with TopicName, and one general group message without TopicName.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "-100778899", ThreadID: "42", TopicName: "技术", ChatTitle: "工作群",
+		MessageID: "1", UserID: "1", IsGroup: true, Text: "hi", TextMessage: true,
+	}, tgRec)
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "-100778899", ChatTitle: "工作群",
+		MessageID: "2", UserID: "1", IsGroup: true, Text: "hello group", TextMessage: true,
+	}, tgRec)
+	waitIdle(t, svc, platform.Telegram, "-100778899#topic:42")
+	waitIdle(t, svc, platform.Telegram, "-100778899")
+
+	// Also ensure KnownChannels persisted both entries without requiring /dest bind.
+	chs, err := svc.Store.KnownChannels(ctx, platform.Telegram)
+	if err != nil || len(chs) != 2 {
+		t.Fatalf("expected 2 KnownChannels in Telegram, got (%#v, %v)", chs, err)
+	}
+
+	// 2. Create task #1 in Telegram DM without explicit -p/-d.
+	dmOut := &goalRecorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task cron 0 9 * * * 每日早报", TextMessage: true,
+	}, dmOut)
+	dmOut.waitSent(t, 1)
+	dmOut.reset()
+
+	// 3. `/task list` shows 🎯 目标 #1 and ⚙️ 设置默认推送目标 buttons.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task list", TextMessage: true,
+	}, dmOut)
+	_, listBtns := dmOut.waitSent(t, 1)
+	if !hasButtonCommand(listBtns[0], "/task goal 1") || !hasButtonCommand(listBtns[0], "/task goal default") {
+		t.Fatalf("missing /task goal buttons in /task list: %#v", listBtns)
+	}
+	dmOut.reset()
+
+	// 4. Open `/task goal 1` -> auto-discovers TG DM, Discord DM, TG group, TG #技术, Discord #ops-alerts, Discord #dev-chat.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task goal 1", TextMessage: true,
+	}, dmOut)
+	panelMsgs, panelBtns := dmOut.waitSent(t, 1)
+	panelText := panelMsgs[0].text
+	for _, want := range []string{"Telegram 私聊", "Discord 私聊", "工作群 / #技术", "TechGuild / #ops-alerts"} {
+		if !strings.Contains(panelText, want) {
+			t.Fatalf("missing %q in /task goal panel:\n%s", want, panelText)
+		}
+	}
+	dmOut.reset()
+
+	// 5. Multi-select via DirectBotCallback buttons (edits in place via ButtonEditor!):
+	//    Select TG 私聊, TG 工作群/#技术, and Discord ops-alerts.
+	tgDMBtn, ok := findButtonByLabelContains(panelBtns[0], "TG 私聊")
+	if !ok {
+		t.Fatalf("missing TG 私聊 button in %#v", panelBtns[0])
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: tgDMBtn.Command, TextMessage: true,
+	}, dmOut)
+	_, editBtns1 := dmOut.waitEdited(t, 1)
+
+	tgTopicBtn, ok := findButtonByLabelContains(editBtns1[0], "技术")
+	if !ok {
+		t.Fatalf("missing 技术 button in %#v", editBtns1[0])
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: tgTopicBtn.Command, TextMessage: true,
+	}, dmOut)
+	_, editBtns2 := dmOut.waitEdited(t, 2)
+
+	dcOpsBtn, ok := findButtonByLabelContains(editBtns2[1], "ops-alerts")
+	if !ok {
+		t.Fatalf("missing ops-alerts button in %#v", editBtns2[1])
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: dcOpsBtn.Command, TextMessage: true,
+	}, dmOut)
+	editMsgs3, editBtns3 := dmOut.waitEdited(t, 3)
+	if !strings.Contains(editMsgs3[2].text, "已勾选") {
+		t.Fatalf("expected toggle confirmation in edit: %q", editMsgs3[2].text)
+	}
+
+	// Verify done button clears buttons in place.
+	doneBtn, ok := findButtonByLabelContains(editBtns3[2], "完成")
+	if !ok {
+		t.Fatalf("missing done button in %#v", editBtns3[2])
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: doneBtn.Command, TextMessage: true,
+	}, dmOut)
+	editMsgs4, editBtns4 := dmOut.waitEdited(t, 4)
+	if len(editBtns4[3]) != 0 || !strings.Contains(editMsgs4[3].text, "已保存 #1") {
+		t.Fatalf("expected clean done edit, got text=%q btns=%#v", editMsgs4[3].text, editBtns4[3])
+	}
+	if len(dmOut.sent) != 0 {
+		t.Fatalf("expected all button toggles to edit in place without spamming new messages, got %d sent", len(dmOut.sent))
+	}
+
+	// 6. Execute RunTaskByID(1): verify SAME-PLATFORM multiple targets (TG DM "1" + TG topic "-100778899#topic:42")
+	//    AND Discord channel "dc_ops" each receive exactly 1 message.
+	tgRec.reset()
+	dcRec.reset()
+	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, 1); err != nil {
+		t.Fatalf("RunTaskByID: %v", err)
+	}
+	tgSent, _ := tgRec.waitSent(t, 2)
+	dcSent, _ := dcRec.waitSent(t, 1)
+	if len(tgSent) != 2 {
+		t.Fatalf("expected 2 TG deliveries (DM + topic), got %#v", tgSent)
+	}
+	gotTGChats := map[string]bool{tgSent[0].chatID: true, tgSent[1].chatID: true}
+	if !gotTGChats["1"] || !gotTGChats["-100778899#topic:42"] {
+		t.Fatalf("unexpected TG delivery targets: %#v", tgSent)
+	}
+	if len(dcSent) != 1 || dcSent[0].chatID != "dc_ops" {
+		t.Fatalf("unexpected Discord delivery targets: %#v", dcSent)
+	}
+}
+
+func TestTaskGoalDefaultInheritanceAndTextModeAndPagination(t *testing.T) {
+	ctx := context.Background()
+	svc, eng := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+
+	var chans []platform.ChannelInfo
+	for i := 1; i <= 9; i++ {
+		chans = append(chans, platform.ChannelInfo{
+			Platform:  platform.Discord,
+			ChatID:    fmt.Sprintf("dc_ch_%02d", i),
+			ChatTitle: "BigGuild",
+			TopicName: fmt.Sprintf("room-%02d", i),
+		})
+	}
+	tgRec := &goalRecorder{}
+	dcRec := &goalRecorder{channels: chans}
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Telegram: {"1": {}},
+		platform.Discord:  {"dc_u1": {}},
+	}
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Discord: {"*": {}},
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Telegram: tgRec,
+		platform.Discord:  dcRec,
+	}
+
+	// 1. Set global default goals in text mode: TG DM + room-01 + room-02.
+	dmOut := &goalRecorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task goal default tg,room-01,room-02", TextMessage: true,
+	}, dmOut)
+	msgs, btns := dmOut.waitSent(t, 1)
+	if !strings.Contains(msgs[0].text, "Telegram 私聊") || !strings.Contains(msgs[0].text, "room-01") || !strings.Contains(msgs[0].text, "room-02") {
+		t.Fatalf("unexpected default goal text response: %q", msgs[0].text)
+	}
+	// Pagination must appear because total options = 2 DMs + 9 Discord channels = 11 > 8.
+	if !hasButtonCommand(btns[0], "/task goal default p 2") {
+		t.Fatalf("expected pagination button for >8 options, got %#v", btns[0])
+	}
+	dmOut.reset()
+
+	// Verify page 2 callback renders page 2 and fits <= 5 rows.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: "/task goal default p 2", TextMessage: true,
+	}, dmOut)
+	edMsgs, edBtns := dmOut.waitEdited(t, 1)
+	if !strings.Contains(edMsgs[0].text, "第 2/2 页") || len(edBtns[0]) > 5 {
+		t.Fatalf("unexpected page 2 render: text=%q rows=%d", edMsgs[0].text, len(edBtns[0]))
+	}
+	dmOut.reset()
+
+	// 2. Create a natural-language task WITHOUT -p/-d -> inherits the 3 default goals.
+	eng.replyFor = func(_ engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		return engpkg.HeadlessResult{
+			SessionID:  "s1",
+			Structured: json.RawMessage(`{"action":"create","task_id":0,"kind":"daily","at":"","time":"09:00","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"none","target_destination":"","prompt":"巡检日报","summary":"每天 09:00：巡检日报","error":""}`),
+		}, nil
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task 每天早上9点发巡检日报", TextMessage: true,
+	}, dmOut)
+	createdMsgs, _ := dmOut.waitSent(t, 1)
+	if !strings.Contains(createdMsgs[0].text, "3") && !strings.Contains(createdMsgs[0].text, "room-02") {
+		t.Fatalf("expected inherited default goals in confirmation: %q", createdMsgs[0].text)
+	}
+	t1, ok, err := svc.Store.TaskByID(ctx, 1)
+	if err != nil || !ok || len(t1.TargetGoals) != 3 {
+		t.Fatalf("expected task #1 to inherit 3 default goals, got %#v (err=%v)", t1.TargetGoals, err)
+	}
+	dmOut.reset()
+
+	// 3. Create a task WITH explicit `-p dc` -> overrides global default.
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task cron -p dc 0 10 * * * 仅Discord", TextMessage: true,
+	}, dmOut)
+	dmOut.waitSent(t, 1)
+	t2, _, _ := svc.Store.TaskByID(ctx, 2)
+	if len(t2.TargetGoals) != 1 || t2.TargetGoals[0].Kind != "dm" || t2.TargetGoals[0].Platform != platform.Discord {
+		t.Fatalf("expected explicit -p dc to override default, got %#v", t2.TargetGoals)
+	}
+	dmOut.reset()
+
+	// 4. Test `/task run 1` from Telegram DM: DM gets direct reply AND Discord channels get mirrored!
+	tgRec.reset()
+	dcRec.reset()
+	dmOut.failEdit = true // ensure fallback path doesn't break normal /task run
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task run 1", TextMessage: true,
+	}, dmOut)
+	runReply, _ := dmOut.waitSent(t, 1)
+	if !strings.Contains(runReply[0].text, "巡检日报") {
+		t.Fatalf("expected direct reply for /task run 1, got %q", runReply[0].text)
+	}
+	dcMirrored, _ := dcRec.waitSent(t, 2)
+	if len(dcMirrored) != 2 {
+		t.Fatalf("expected 2 Discord channel deliveries from /task run 1, got %#v", dcMirrored)
+	}
+}

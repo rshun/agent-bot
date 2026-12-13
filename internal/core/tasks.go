@@ -23,6 +23,8 @@ import (
 const taskUsage = `用法：
 /task 每天早上九点提醒我查看服务器日报
     用一句话创建系统定时提醒（AI 仅在创建/修改时将自然语言转为系统时间规则；到点由系统直接推送提醒，不后台调用 AI；可加 -p tg|dc|slack|feishu|dingtalk 仅推单平台，或加 -d <话题名|here> 推到指定群/话题）
+/task goal [编号|default]
+    打开推送目标多选面板：自动读取私聊与群聊/频道/话题，支持多选并可设置新建任务默认目标
 /task cron [-p 平台] [-d 话题名|here] 30 9 1 * * 请核对上月账单
     直接用标准 5 段 Cron 表达式创建系统定时提醒（零 AI 调用）
 /task 取消明天的定时任务 / 暂停定时任务 / 把任务1改发到技术话题
@@ -32,13 +34,13 @@ const taskUsage = `用法：
 /task run 编号
     立即试跑一次定时任务（推送提醒或执行绑定脚本）
 /task dest 编号 <话题名|here|dm|all>
-    单独设置某条定时任务推送到指定话题（如 Amazon、技术）、当前话题（here）或恢复私聊（dm / all）
+    （兼容保留）单独设置某条定时任务推送到指定话题、当前话题或恢复私聊
 /task dest bind <名称>  （或 /dest bind <名称>）
-    在某个群或话题内将当前位置登记为命名目的地（Telegram 话题群也会自动识别话题名）
+    （兼容保留）在某个群或话题内将当前位置登记为命名目的地
 /task dest list
     查看已登记的全部群/话题推送目的地
 /task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
-    设置任务仅推送单平台私聊或恢复全平台私聊推送（all）
+    （兼容保留）设置任务仅推送单平台私聊或恢复全平台私聊推送（all）
 /task pause 编号 / /task resume 编号 / /task skip 编号
     暂停、恢复或跳过下次定时任务
 /task del 编号
@@ -107,6 +109,10 @@ func (s *Service) taskCommand(ctx context.Context, in platform.Inbound, out plat
 		return taskUsage, nil, nil, nil
 	case !hasExplicitFlag && len(fields) == 1 && fields[0] == "list":
 		reply, btns, err := s.taskList(ctx, in)
+		return reply, nil, btns, err
+	case !hasExplicitFlag && (fields[0] == "goal" || fields[0] == "goals"):
+		_, restGoal, _ := cutFirstField(cleanArg)
+		reply, btns, err := s.taskGoalCommand(ctx, in, restGoal)
 		return reply, nil, btns, err
 	case !hasExplicitFlag && (fields[0] == "dest" || fields[0] == "destination" || fields[0] == "topic"):
 		_, restDest, _ := cutFirstField(cleanArg)
@@ -183,11 +189,21 @@ func (s *Service) taskList(ctx context.Context, _ platform.Inbound) (string, [][
 	if err != nil {
 		return "", nil, err
 	}
+	defaults, _ := s.Store.DefaultTaskGoals(ctx)
 	if len(tasks) == 0 {
-		return "当前没有定时任务。", nil, nil
+		msg := "当前没有定时任务。"
+		if len(defaults) > 0 {
+			msg += "\n默认推送目标：" + describeGoalsList(defaults)
+		}
+		return msg, [][]platform.Button{{
+			{Label: "⚙️ 设置默认推送目标", Command: "/task goal default", Style: platform.ButtonSecondary},
+		}}, nil
 	}
 	var b strings.Builder
-	b.WriteString("定时任务（默认全平台私聊推送，可按任务单独指定平台或群/话题位置）：\n")
+	b.WriteString("定时任务（可用 /task goal <编号> 多选私聊与群聊/话题）：\n")
+	if len(defaults) > 0 {
+		fmt.Fprintf(&b, "默认推送目标：%s\n", describeGoalsList(defaults))
+	}
 	for _, t := range tasks {
 		mark, tail := formatTaskListDestination(t)
 		if t.Paused {
@@ -315,6 +331,31 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 	if msg := s.checkTargetPlatform(targetPlat); msg != "" {
 		return msg, nil, nil
 	}
+	var targetGoals []store.TaskGoal
+	if targetChatID != "" {
+		targetGoals = []store.TaskGoal{{
+			Kind:     "channel",
+			Platform: targetPlat,
+			ChatID:   targetChatID,
+			ThreadID: targetThreadID,
+			Label:    targetLabel,
+		}}
+	} else if targetPlat != "" {
+		targetGoals = []store.TaskGoal{{Kind: "dm", Platform: targetPlat}}
+	} else if !strings.EqualFold(parsed.TargetPlatform, "all") && !strings.EqualFold(parsed.TargetDestination, "dm") && s.Store != nil {
+		if defaults, dErr := s.Store.DefaultTaskGoals(ctx); dErr == nil && len(defaults) > 0 {
+			targetGoals = defaults
+			if len(defaults) == 1 {
+				g := defaults[0]
+				targetPlat = g.Platform
+				if g.Kind == "channel" {
+					targetChatID = g.ChatID
+					targetThreadID = g.ThreadID
+					targetLabel = g.Label
+				}
+			}
+		}
+	}
 	spec, err := json.Marshal(parsed.Spec)
 	if err != nil {
 		return "", nil, err
@@ -324,7 +365,7 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		summary = parsed.Prompt
 	}
 	originChatID := in.PhysicalChatID()
-	if targetChatID == "" {
+	if needsOriginDM(targetGoals, in.Platform) {
 		var dmErr error
 		originChatID, dmErr = s.resolveTaskOriginChat(ctx, in)
 		if dmErr != nil {
@@ -343,6 +384,7 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		TargetChatID:   targetChatID,
 		TargetThreadID: targetThreadID,
 		TargetLabel:    targetLabel,
+		TargetGoals:    targetGoals,
 	}
 	id, err := s.Store.AddTask(ctx, newTask)
 	if err != nil {
@@ -378,13 +420,19 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		if target.Script != "" {
 			return s.startScriptTrial(*target), nil, nil
 		}
-		targetPinnedElsewhere := target.TargetChatID != "" &&
-			(effectiveTaskPlatform(*target) != in.Platform || platform.FormatScopedChatID(target.TargetChatID, target.TargetThreadID) != in.ChatID)
-		if targetPinnedElsewhere || (target.TargetChatID == "" && target.TargetPlatform != "" && target.TargetPlatform != in.Platform) {
-			primary, ok := s.primaryTaskTarget(ctx, *target)
-			if !ok {
-				return fmt.Sprintf("⚠️ 无法推送到 %s（未配置对应机器人或未找到接收会话）。", describeTaskDestination(*target)), nil, nil
+		targets := s.taskTargets(ctx, *target)
+		if len(targets) == 0 {
+			return fmt.Sprintf("⚠️ 无法推送到 %s（未配置对应机器人或未找到接收会话）。", describeTaskDestination(*target)), nil, nil
+		}
+		inTargets := false
+		for _, tg := range targets {
+			if tg.Platform == in.Platform && tg.ChatID == in.ChatID {
+				inTargets = true
+				break
 			}
+		}
+		if !inTargets {
+			primary := targets[0]
 			runIn := platform.Inbound{
 				Platform:    primary.Platform,
 				ChatID:      primary.ChatID,
@@ -411,7 +459,7 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		if silent {
 			return taskHeader(*target) + "\n\n本次试跑执行正常，无结果产出（正式定时触发时将静默跳过推送）。", nil, nil
 		}
-		s.mirrorTaskToPeers(ctx, *target, in.Platform, reply, files)
+		s.mirrorTaskToPeers(ctx, *target, in.Platform, in.ChatID, reply, files)
 		return reply, files, nil
 	case "update":
 		newTargetPlat := resolveParsedTargetPlatform(parsed.TargetPlatform, target.TargetPlatform)
@@ -453,6 +501,7 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		updatedPreview.TargetChatID = newChatID
 		updatedPreview.TargetThreadID = newThreadID
 		updatedPreview.TargetLabel = newLabel
+		updatedPreview.TargetGoals = nil
 
 		if parsed.Kind == "" && (parsed.TargetPlatform != "" || destChanged) && strings.TrimSpace(parsed.Prompt) == "" {
 			if _, err := s.Store.SetTaskDestination(ctx, target.ID, newTargetPlat, newChatID, newThreadID, newLabel); err != nil {
@@ -994,6 +1043,31 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 	if msg := s.checkTargetPlatform(targetPlat); msg != "" {
 		return msg, nil
 	}
+	var targetGoals []store.TaskGoal
+	if targetChatID != "" {
+		targetGoals = []store.TaskGoal{{
+			Kind:     "channel",
+			Platform: targetPlat,
+			ChatID:   targetChatID,
+			ThreadID: targetThreadID,
+			Label:    targetLabel,
+		}}
+	} else if targetPlat != "" {
+		targetGoals = []store.TaskGoal{{Kind: "dm", Platform: targetPlat}}
+	} else if !flags.hasPlat && !flags.hasDest && s.Store != nil {
+		if defaults, dErr := s.Store.DefaultTaskGoals(ctx); dErr == nil && len(defaults) > 0 {
+			targetGoals = defaults
+			if len(defaults) == 1 {
+				g := defaults[0]
+				targetPlat = g.Platform
+				if g.Kind == "channel" {
+					targetChatID = g.ChatID
+					targetThreadID = g.ThreadID
+					targetLabel = g.Label
+				}
+			}
+		}
+	}
 	expr := strings.Join(cronFields, " ")
 	specObj := schedule.Spec{Kind: "cron", Cron: expr}
 	now := s.now()
@@ -1010,7 +1084,7 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 	}
 	summary := fmt.Sprintf("Cron (%s)：%s", expr, summarizeSessionTitle(prompt))
 	originChatID := in.PhysicalChatID()
-	if targetChatID == "" {
+	if needsOriginDM(targetGoals, in.Platform) {
 		var dmErr error
 		originChatID, dmErr = s.resolveTaskOriginChat(ctx, in)
 		if dmErr != nil {
@@ -1030,6 +1104,7 @@ func (s *Service) taskCreateCronWithFlags(ctx context.Context, in platform.Inbou
 		TargetChatID:   targetChatID,
 		TargetThreadID: targetThreadID,
 		TargetLabel:    targetLabel,
+		TargetGoals:    targetGoals,
 	}
 	id, err := s.Store.AddTask(ctx, newTask)
 	if err != nil {
@@ -1247,78 +1322,103 @@ func effectiveTaskPlatform(t store.Task) string {
 	return strings.TrimSpace(t.Platform)
 }
 
+func needsOriginDM(goals []store.TaskGoal, originPlatform string) bool {
+	if len(goals) == 0 {
+		return true
+	}
+	for _, g := range goals {
+		if g.Kind == "dm" && (originPlatform == "" || g.Platform == originPlatform) {
+			return true
+		}
+	}
+	return false
+}
+
 func formatTaskListDestination(t store.Task) (mark string, tail string) {
 	if t.Script != "" {
 		mark += " 📜"
 	}
-	if strings.TrimSpace(t.TargetChatID) != "" {
-		plat := shortPlatformName(effectiveTaskPlatform(t))
-		label := strings.TrimLeft(strings.TrimSpace(t.TargetLabel), "#＃")
-		switch {
-		case label != "" && t.TargetThreadID != "":
-			mark += fmt.Sprintf(" [%s · #%s]", plat, label)
-		case label != "":
-			mark += fmt.Sprintf(" [%s · %s]", plat, label)
-		case t.TargetThreadID != "":
-			mark += fmt.Sprintf(" [%s · 话题#%s]", plat, t.TargetThreadID)
-		default:
-			mark += fmt.Sprintf(" [%s · 指定群聊]", plat)
-		}
-		return mark, ""
+	goals := effectiveTaskGoals(t)
+	if len(goals) > 1 {
+		mark += fmt.Sprintf(" [%d个目标]", len(goals))
+		return mark, " [" + describeGoalsList(goals) + "]"
 	}
-	if t.TargetPlatform != "" {
-		mark += fmt.Sprintf(" [仅 %s]", shortPlatformName(t.TargetPlatform))
-		return mark, " [私聊]"
+	if len(goals) == 1 {
+		g := goals[0]
+		if g.Kind == "channel" && strings.TrimSpace(g.ChatID) != "" {
+			plat := shortPlatformName(g.Platform)
+			label := strings.TrimLeft(strings.TrimSpace(g.Label), "#＃")
+			switch {
+			case label != "" && g.ThreadID != "":
+				if strings.Contains(label, "· #") || strings.Contains(label, "/ #") || strings.HasPrefix(label, "#") {
+					mark += fmt.Sprintf(" [%s · %s]", plat, label)
+				} else {
+					mark += fmt.Sprintf(" [%s · #%s]", plat, label)
+				}
+			case label != "":
+				mark += fmt.Sprintf(" [%s · %s]", plat, label)
+			case g.ThreadID != "":
+				mark += fmt.Sprintf(" [%s · 话题#%s]", plat, g.ThreadID)
+			default:
+				mark += fmt.Sprintf(" [%s · 指定群聊]", plat)
+			}
+			return mark, ""
+		}
+		if g.Platform != "" {
+			mark += fmt.Sprintf(" [仅 %s]", shortPlatformName(g.Platform))
+			return mark, " [私聊]"
+		}
 	}
 	return mark, " [全平台私聊]"
 }
 
 func describeTaskDestination(t store.Task) string {
-	if strings.TrimSpace(t.TargetChatID) != "" {
-		plat := fullPlatformName(effectiveTaskPlatform(t))
-		label := strings.TrimLeft(strings.TrimSpace(t.TargetLabel), "#＃")
-		switch {
-		case label != "" && t.TargetThreadID != "":
-			return fmt.Sprintf("%s · #%s", plat, label)
-		case label != "":
-			return fmt.Sprintf("%s · %s", plat, label)
-		case t.TargetThreadID != "":
-			return fmt.Sprintf("%s · 话题#%s", plat, t.TargetThreadID)
-		default:
-			return fmt.Sprintf("%s · 群聊 %s", plat, t.TargetChatID)
-		}
+	goals := effectiveTaskGoals(t)
+	if len(goals) == 0 {
+		return "全平台私聊"
 	}
-	if t.TargetPlatform != "" {
-		return fullPlatformName(t.TargetPlatform) + " 私聊"
-	}
-	return "全平台私聊"
+	return describeGoalsList(goals)
 }
 
 func formatTaskDeliverySuffix(t store.Task) string {
-	if strings.TrimSpace(t.TargetChatID) != "" {
-		return fmt.Sprintf("（仅推送 %s）", describeTaskDestination(t))
+	goals := effectiveTaskGoals(t)
+	if len(goals) == 0 {
+		return ""
 	}
-	return formatPlatformSuffix(t.TargetPlatform)
+	if len(goals) == 1 && goals[0].Kind == "dm" {
+		return formatPlatformSuffix(goals[0].Platform)
+	}
+	return fmt.Sprintf("（仅推送 %s）", describeGoalsList(goals))
 }
 
 func (s *Service) autoRegisterInboundDestination(ctx context.Context, in platform.Inbound) {
 	if s.Store == nil || !in.IsGroup {
 		return
 	}
-	name := strings.TrimSpace(in.TopicName)
-	if name == "" {
-		return
-	}
 	baseChatID := in.PhysicalChatID()
 	if baseChatID == "" {
 		return
 	}
+	threadID := strings.TrimSpace(in.ThreadID)
+	topicName := strings.TrimSpace(in.TopicName)
+	chatTitle := strings.TrimSpace(in.ChatTitle)
+	_ = s.Store.PutKnownChannel(ctx, store.KnownChannel{
+		Platform:     in.Platform,
+		ChatID:       baseChatID,
+		ThreadID:     threadID,
+		ChatTitle:    chatTitle,
+		TopicName:    topicName,
+		ParentChatID: strings.TrimSpace(in.ParentChatID),
+	})
+	if topicName == "" {
+		return
+	}
 	_ = s.Store.PutDestination(ctx, store.Destination{
 		Platform:    in.Platform,
-		Alias:       name,
-		DisplayName: name,
+		Alias:       topicName,
+		DisplayName: topicName,
 		ChatID:      baseChatID,
-		ThreadID:    strings.TrimSpace(in.ThreadID),
+		ThreadID:    threadID,
 	})
 }
 
@@ -1534,6 +1634,7 @@ func (s *Service) destCommand(ctx context.Context, in platform.Inbound, arg stri
 	t.TargetChatID = dest.chatID
 	t.TargetThreadID = dest.threadID
 	t.TargetLabel = dest.label
+	t.TargetGoals = nil
 	return fmt.Sprintf("已设置 #%d（%s）仅推送至 %s。", id, t.Summary, describeTaskDestination(t)), nil
 }
 
@@ -1679,48 +1780,39 @@ func (s *Service) cachedChat(plat string) string {
 }
 
 // taskTargets returns the configured platform recipients for a scheduled task:
-// a single platform when t.TargetPlatform is set, or all configured platforms otherwise.
+// all selected TargetGoals (or legacy single target), or all configured DM platforms when empty.
 func (s *Service) taskTargets(ctx context.Context, t store.Task) []taskTarget {
 	if len(s.Senders) == 0 {
 		return nil
 	}
-	if strings.TrimSpace(t.TargetChatID) != "" {
-		plat := effectiveTaskPlatform(t)
-		sender := s.Senders[plat]
-		if sender == nil {
-			return nil
+	goals := effectiveTaskGoals(t)
+	if len(goals) > 0 {
+		seen := make(map[string]bool, len(goals))
+		targets := make([]taskTarget, 0, len(goals))
+		for _, g := range goals {
+			sender := s.Senders[g.Platform]
+			if sender == nil {
+				continue
+			}
+			var chatID string
+			if g.Kind == "channel" && strings.TrimSpace(g.ChatID) != "" {
+				chatID = platform.FormatScopedChatID(g.ChatID, g.ThreadID)
+			} else {
+				chatID = s.resolvePlatformChatForTask(ctx, g.Platform, t)
+			}
+			if chatID == "" {
+				continue
+			}
+			key := g.Platform + "\x00" + chatID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			targets = append(targets, taskTarget{Platform: g.Platform, ChatID: chatID, Sender: sender})
 		}
-		scopedChatID := platform.FormatScopedChatID(t.TargetChatID, t.TargetThreadID)
-		return []taskTarget{{Platform: plat, ChatID: scopedChatID, Sender: sender}}
+		return targets
 	}
-	if t.TargetPlatform != "" {
-		sender := s.Senders[t.TargetPlatform]
-		if sender == nil {
-			return nil
-		}
-		chatID := s.resolvePlatformChatForTask(ctx, t.TargetPlatform, t)
-		if chatID == "" {
-			return nil
-		}
-		return []taskTarget{{Platform: t.TargetPlatform, ChatID: chatID, Sender: sender}}
-	}
-	order := []string{platform.Telegram, platform.Discord, platform.Slack, platform.Feishu, platform.DingTalk}
-	seen := map[string]bool{
-		platform.Telegram: true,
-		platform.Discord:  true,
-		platform.Slack:    true,
-		platform.Feishu:   true,
-		platform.DingTalk: true,
-	}
-	var extras []string
-	for plat := range s.Senders {
-		if !seen[plat] {
-			extras = append(extras, plat)
-		}
-	}
-	sort.Strings(extras)
-	order = append(order, extras...)
-
+	order := s.configuredPlatformsOrder()
 	var targets []taskTarget
 	for _, plat := range order {
 		sender := s.Senders[plat]
@@ -1749,18 +1841,18 @@ func (s *Service) primaryTaskTarget(ctx context.Context, t store.Task) (taskTarg
 	return targets[0], true
 }
 
-// deliverTask sends a scheduled task's output to its primary chat and simultaneously to all other configured platforms.
+// deliverTask sends a scheduled task's output to its primary chat and simultaneously to all other configured targets.
 func (s *Service) deliverTask(ctx context.Context, t store.Task, primaryPlat, primaryChatID string, primaryOut platform.Replier, text string, files []actions.File) {
 	if primaryOut != nil && primaryChatID != "" {
 		s.send(ctx, primaryOut, primaryChatID, text)
 		s.flushFiles(ctx, primaryOut, primaryChatID, "", files)
 	}
-	s.mirrorTaskToPeers(ctx, t, primaryPlat, text, files)
+	s.mirrorTaskToPeers(ctx, t, primaryPlat, primaryChatID, text, files)
 }
 
-func (s *Service) mirrorTaskToPeers(ctx context.Context, t store.Task, skipPlatform, text string, files []actions.File) {
+func (s *Service) mirrorTaskToPeers(ctx context.Context, t store.Task, skipPlatform, skipChatID, text string, files []actions.File) {
 	for _, target := range s.taskTargets(ctx, t) {
-		if target.Platform == skipPlatform {
+		if target.Platform == skipPlatform && target.ChatID == skipChatID {
 			continue
 		}
 		s.send(ctx, target.Sender, target.ChatID, text)

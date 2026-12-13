@@ -28,11 +28,16 @@ func (b *Bot) inbound(msg *tgbotapi.Message) platform.Inbound {
 	if isGroup && msg.Chat != nil {
 		threadID, topicName = b.topics.lookup(msg.Chat.ID, msg.MessageID)
 	}
+	var chatTitle string
+	if msg.Chat != nil {
+		chatTitle = strings.TrimSpace(msg.Chat.Title)
+	}
 	return platform.Inbound{
 		Platform:    platform.Telegram,
 		ChatID:      strconv.FormatInt(msg.Chat.ID, 10),
 		ThreadID:    threadID,
 		TopicName:   topicName,
+		ChatTitle:   chatTitle,
 		MessageID:   strconv.Itoa(msg.MessageID),
 		UserID:      strconv.FormatInt(msg.From.ID, 10),
 		SenderName:  senderDisplayName(msg.From),

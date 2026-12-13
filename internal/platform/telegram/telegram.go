@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -89,6 +90,69 @@ func (b *Bot) Run(ctx context.Context, handler func(context.Context, platform.In
 
 func (b *Bot) Send(ctx context.Context, chatID, text string) error {
 	return b.sendInThread(ctx, chatID, "", text, 0)
+}
+
+// ListChannels inspects known group chats via Telegram getChat and merges any tracked forum topics.
+func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]platform.ChannelInfo, error) {
+	if b == nil || b.api == nil {
+		return nil, nil
+	}
+	topics := b.topics.snapshot()
+	chatSeen := make(map[string]bool)
+	var chatIDs []string
+	addChat := func(raw string) {
+		base, _ := platform.SplitScopedChatID(raw)
+		base = strings.TrimSpace(base)
+		if base == "" || base == "*" || chatSeen[base] {
+			return
+		}
+		chatSeen[base] = true
+		chatIDs = append(chatIDs, base)
+	}
+	for _, id := range allowedGroupIDs {
+		addChat(id)
+	}
+	for _, tp := range topics {
+		addChat(tp.chatID)
+	}
+	titles := make(map[string]string, len(chatIDs))
+	var out []platform.ChannelInfo
+	for _, id := range chatIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		resp, err := b.api.MakeRequest("getChat", tgbotapi.Params{"chat_id": id})
+		if err != nil {
+			continue
+		}
+		var chat struct {
+			Title string `json:"title"`
+			Type  string `json:"type"`
+		}
+		if json.Unmarshal(resp.Result, &chat) != nil {
+			continue
+		}
+		if chat.Type != "" && chat.Type != "group" && chat.Type != "supergroup" {
+			continue
+		}
+		title := strings.TrimSpace(chat.Title)
+		titles[id] = title
+		out = append(out, platform.ChannelInfo{
+			Platform:  platform.Telegram,
+			ChatID:    id,
+			ChatTitle: title,
+		})
+	}
+	for _, tp := range topics {
+		out = append(out, platform.ChannelInfo{
+			Platform:  platform.Telegram,
+			ChatID:    tp.chatID,
+			ThreadID:  tp.threadID,
+			ChatTitle: titles[tp.chatID],
+			TopicName: tp.topicName,
+		})
+	}
+	return out, nil
 }
 
 // messageReply keeps the triggering message with its queued reply.

@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -87,6 +88,50 @@ func (b *Bot) sendWithButtonsInThread(ctx context.Context, chatID, threadID, tex
 	return nil
 }
 
+type callbackReply struct {
+	messageReply
+}
+
+func (r *callbackReply) EditWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
+	if r == nil || r.Bot == nil || r.messageID <= 0 {
+		return errors.New("telegram callback message unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	chunks := platform.Split(text, chunkLimit)
+	if len(chunks) != 1 {
+		return errors.New("multi-chunk edit requires new message")
+	}
+	targetChat := strings.TrimSpace(chatID)
+	if targetChat == "" {
+		return errors.New("empty chat id")
+	}
+	baseChatID, _ := platform.SplitScopedChatID(targetChat)
+	markup := buildInlineMarkup(rows)
+	if markup == "" {
+		markup = `{"inline_keyboard":[]}`
+	}
+	params := tgbotapi.Params{
+		"chat_id":                  baseChatID,
+		"message_id":               strconv.Itoa(r.messageID),
+		"text":                     formatHTML(chunks[0]),
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": "true",
+		"reply_markup":             markup,
+	}
+	_, err := r.Bot.api.MakeRequest("editMessageText", params)
+	if err != nil && strings.Contains(err.Error(), "can't parse entities") {
+		delete(params, "parse_mode")
+		params["text"] = chunks[0]
+		_, err = r.Bot.api.MakeRequest("editMessageText", params)
+	}
+	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	return err
+}
+
 func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, handler func(context.Context, platform.Inbound, platform.Replier)) {
 	if cb == nil || cb.From == nil || cb.Message == nil || cb.Message.Chat == nil {
 		return
@@ -114,6 +159,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 		ChatID:            strconv.FormatInt(cb.Message.Chat.ID, 10),
 		ThreadID:          threadID,
 		TopicName:         topicName,
+		ChatTitle:         strings.TrimSpace(cb.Message.Chat.Title),
 		MessageID:         strconv.Itoa(cb.Message.MessageID),
 		UserID:            strconv.FormatInt(cb.From.ID, 10),
 		SenderName:        senderDisplayName(cb.From),
@@ -122,5 +168,5 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgbotapi.CallbackQuery, ha
 		Text:              data,
 		TextMessage:       true,
 	}
-	handler(ctx, in, &messageReply{Bot: b, messageID: cb.Message.MessageID, threadID: threadID})
+	handler(ctx, in, &callbackReply{messageReply: messageReply{Bot: b, messageID: cb.Message.MessageID, threadID: threadID}})
 }

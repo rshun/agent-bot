@@ -1456,6 +1456,59 @@ func (b *Bot) IsDMChannel(ctx context.Context, chatID string) (bool, error) {
 	return resp.Data.ChatMode == "p2p", nil
 }
 
+// ListChannels lists Feishu group chats that the bot belongs to, filtered by allowedGroupIDs when provided.
+func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]platform.ChannelInfo, error) {
+	if b == nil {
+		return nil, nil
+	}
+	allowAll := false
+	allowedSet := make(map[string]bool)
+	for _, raw := range allowedGroupIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if id == "*" {
+			allowAll = true
+			continue
+		}
+		base, _ := platform.SplitScopedChatID(id)
+		allowedSet[base] = true
+	}
+	var resp struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Items []struct {
+				ChatID string `json:"chat_id"`
+				Name   string `json:"name"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := b.apiJSON(ctx, http.MethodGet, "/open-apis/im/v1/chats?page_size=50", nil, &resp); err != nil {
+		return nil, b.sanitizeErr(err)
+	}
+	if resp.Code != 0 {
+		return nil, fmt.Errorf("feishu list chats code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	var out []platform.ChannelInfo
+	for _, item := range resp.Data.Items {
+		id := strings.TrimSpace(item.ChatID)
+		if id == "" {
+			continue
+		}
+		if !allowAll && len(allowedSet) > 0 && !allowedSet[id] {
+			continue
+		}
+		out = append(out, platform.ChannelInfo{
+			Platform:  platform.Feishu,
+			ChatID:    id,
+			ChatTitle: strings.TrimSpace(item.Name),
+		})
+	}
+	return out, nil
+}
+
 func (b *Bot) apiJSON(ctx context.Context, method, path string, payload any, out any) error {
 	tok, err := b.tenantToken(ctx)
 	if err != nil {

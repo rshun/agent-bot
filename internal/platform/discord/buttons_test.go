@@ -54,4 +54,29 @@ func TestBuildComponentsAndTaskSubcommands(t *testing.T) {
 			t.Fatalf("subcommand %s: got %q, want %q", subName, got, want)
 		}
 	}
+
+	goalPlain := commandText(discordgo.ApplicationCommandInteractionData{
+		Name: "task",
+		Options: []*discordgo.ApplicationCommandInteractionDataOption{
+			{Name: "goal", Type: discordgo.ApplicationCommandOptionSubCommand},
+		},
+	})
+	if goalPlain != "/task goal" {
+		t.Fatalf("expected /task goal, got %q", goalPlain)
+	}
+	goalArgs := commandText(discordgo.ApplicationCommandInteractionData{
+		Name: "task",
+		Options: []*discordgo.ApplicationCommandInteractionDataOption{
+			{
+				Name: "goal",
+				Type: discordgo.ApplicationCommandOptionSubCommand,
+				Options: []*discordgo.ApplicationCommandInteractionDataOption{
+					{Name: "args", Type: discordgo.ApplicationCommandOptionString, Value: "1 tg,dev"},
+				},
+			},
+		},
+	})
+	if goalArgs != "/task goal 1 tg,dev" {
+		t.Fatalf("expected /task goal 1 tg,dev, got %q", goalArgs)
+	}
 }

@@ -45,6 +45,8 @@ type Inbound struct {
 	ThreadID string
 	// TopicName is the human-readable forum topic or thread title when reported by the platform.
 	TopicName string
+	// ChatTitle is the human-readable group, guild, or channel title when reported by the platform.
+	ChatTitle string
 	// ParentChatID holds the parent guild channel or group ID when ChatID itself is a sub-channel/thread
 	// (e.g. Discord thread channels) or after ChatID has been scoped with TopicSeparator.
 	ParentChatID string
@@ -296,6 +298,28 @@ type Button struct {
 // ButtonReplier is an optional extension implemented by repliers that can attach interactive buttons.
 type ButtonReplier interface {
 	SendWithButtons(ctx context.Context, chatID, text string, rows [][]Button) error
+}
+
+// ButtonEditor is an optional extension implemented by callback repliers that can update an
+// existing bot message in place (e.g. toggling multi-select buttons without sending new messages).
+type ButtonEditor interface {
+	EditWithButtons(ctx context.Context, chatID, text string, rows [][]Button) error
+}
+
+// ChannelInfo describes a discovered group chat, guild channel, or forum topic.
+type ChannelInfo struct {
+	Platform     string
+	ChatID       string
+	ThreadID     string
+	ChatTitle    string
+	TopicName    string
+	ParentChatID string
+}
+
+// ChannelLister is an optional extension implemented by platforms that can enumerate or inspect
+// accessible group chats, channels, or forum topics for scheduled task delivery.
+type ChannelLister interface {
+	ListChannels(ctx context.Context, allowedGroupIDs []string) ([]ChannelInfo, error)
 }
 
 // AsyncReplierProvider is optionally implemented by short-lived interaction repliers

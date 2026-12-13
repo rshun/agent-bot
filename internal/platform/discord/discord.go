@@ -237,6 +237,14 @@ func (b *Bot) registerCommands() error {
 						},
 					},
 				},
+				{
+					Type:        discordgo.ApplicationCommandOptionSubCommand,
+					Name:        "goal",
+					Description: "多选设置定时任务或默认推送目标（私聊/群聊/频道）",
+					Options: []*discordgo.ApplicationCommandOption{
+						{Type: discordgo.ApplicationCommandOptionString, Name: "args", Description: "例如：1 或 default 或 1 tg,技术", Required: false},
+					},
+				},
 				{Type: discordgo.ApplicationCommandOptionSubCommand, Name: "list", Description: "查看定时任务"},
 				{
 					Type:        discordgo.ApplicationCommandOptionSubCommand,
@@ -461,9 +469,167 @@ func (b *Bot) enrichThreadMeta(in *platform.Inbound) {
 	if ch.IsThread() {
 		in.ParentChatID = strings.TrimSpace(ch.ParentID)
 		in.TopicName = strings.TrimSpace(ch.Name)
+		if ch.ParentID != "" {
+			if parent, ok := b.lookupDiscordChannel(ch.ParentID); ok && strings.TrimSpace(parent.Name) != "" {
+				in.ChatTitle = strings.TrimSpace(parent.Name)
+			}
+		}
 	} else if strings.TrimSpace(ch.Name) != "" {
 		in.TopicName = strings.TrimSpace(ch.Name)
 	}
+	if in.ChatTitle == "" && ch.GuildID != "" {
+		if g := b.lookupDiscordGuild(ch.GuildID); g != nil && strings.TrimSpace(g.Name) != "" {
+			in.ChatTitle = strings.TrimSpace(g.Name)
+		}
+	}
+}
+
+func (b *Bot) lookupDiscordChannel(channelID string) (*discordgo.Channel, bool) {
+	if b == nil || b.session == nil || channelID == "" {
+		return nil, false
+	}
+	if b.session.State != nil {
+		if ch, err := b.session.State.Channel(channelID); err == nil && ch != nil {
+			return ch, true
+		}
+	}
+	ch, err := b.session.Channel(channelID, discordgo.WithContext(b.context()))
+	if err != nil || ch == nil {
+		return nil, false
+	}
+	return ch, true
+}
+
+func (b *Bot) lookupDiscordGuild(guildID string) *discordgo.Guild {
+	if b == nil || b.session == nil || guildID == "" {
+		return nil
+	}
+	if b.session.State != nil {
+		if g, err := b.session.State.Guild(guildID); err == nil && g != nil {
+			return g
+		}
+	}
+	g, err := b.session.Guild(guildID, discordgo.WithContext(b.context()))
+	if err != nil {
+		return nil
+	}
+	return g
+}
+
+func isSendableDiscordChannelType(t discordgo.ChannelType) bool {
+	switch t {
+	case discordgo.ChannelTypeGuildText,
+		discordgo.ChannelTypeGuildNews,
+		discordgo.ChannelTypeGuildNewsThread,
+		discordgo.ChannelTypeGuildPublicThread,
+		discordgo.ChannelTypeGuildPrivateThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// ListChannels enumerates authorized Discord guild channels and active threads.
+func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]platform.ChannelInfo, error) {
+	if b == nil || b.session == nil {
+		return nil, nil
+	}
+	if !b.allowGroups && len(allowedGroupIDs) == 0 {
+		return nil, nil
+	}
+	allowAll := false
+	allowedSet := make(map[string]bool)
+	var explicitIDs []string
+	for _, raw := range allowedGroupIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if id == "*" {
+			allowAll = true
+			continue
+		}
+		base, _ := platform.SplitScopedChatID(id)
+		if !allowedSet[base] {
+			allowedSet[base] = true
+			explicitIDs = append(explicitIDs, base)
+		}
+	}
+	seen := make(map[string]bool)
+	var out []platform.ChannelInfo
+	guildTitles := make(map[string]string)
+	addChannel := func(ch *discordgo.Channel, guildName string) {
+		if ch == nil || ch.ID == "" || !isSendableDiscordChannelType(ch.Type) {
+			return
+		}
+		if !allowAll && len(allowedSet) > 0 && !allowedSet[ch.ID] && !allowedSet[ch.ParentID] && !allowedSet[ch.GuildID] {
+			return
+		}
+		if seen[ch.ID] {
+			return
+		}
+		seen[ch.ID] = true
+		chatTitle := strings.TrimSpace(guildName)
+		if chatTitle == "" && ch.GuildID != "" {
+			if cached, ok := guildTitles[ch.GuildID]; ok {
+				chatTitle = cached
+			} else if g := b.lookupDiscordGuild(ch.GuildID); g != nil {
+				chatTitle = strings.TrimSpace(g.Name)
+				guildTitles[ch.GuildID] = chatTitle
+			}
+		}
+		var parentID string
+		if ch.IsThread() {
+			parentID = strings.TrimSpace(ch.ParentID)
+			if parentID != "" {
+				if parent, ok := b.lookupDiscordChannel(parentID); ok && strings.TrimSpace(parent.Name) != "" {
+					if chatTitle != "" {
+						chatTitle = chatTitle + " / #" + strings.TrimSpace(parent.Name)
+					} else {
+						chatTitle = "#" + strings.TrimSpace(parent.Name)
+					}
+				}
+			}
+		}
+		out = append(out, platform.ChannelInfo{
+			Platform:     platform.Discord,
+			ChatID:       ch.ID,
+			ChatTitle:    chatTitle,
+			TopicName:    strings.TrimSpace(ch.Name),
+			ParentChatID: parentID,
+		})
+	}
+	for _, id := range explicitIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		if ch, err := b.session.Channel(id, discordgo.WithContext(ctx)); err == nil && ch != nil {
+			addChannel(ch, "")
+		}
+	}
+	guilds, err := b.session.UserGuilds(50, "", "", false, discordgo.WithContext(ctx))
+	if err == nil {
+		for _, ug := range guilds {
+			if ctx.Err() != nil {
+				break
+			}
+			if ug == nil || ug.ID == "" {
+				continue
+			}
+			guildTitles[ug.ID] = strings.TrimSpace(ug.Name)
+			if chs, cErr := b.session.GuildChannels(ug.ID, discordgo.WithContext(ctx)); cErr == nil {
+				for _, ch := range chs {
+					addChannel(ch, ug.Name)
+				}
+			}
+			if threads, tErr := b.session.GuildThreadsActive(ug.ID, discordgo.WithContext(ctx)); tErr == nil && threads != nil {
+				for _, th := range threads.Threads {
+					addChannel(th, ug.Name)
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (b *Bot) onInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -827,6 +993,11 @@ func subcommandText(data discordgo.ApplicationCommandInteractionData) string {
 			return base + " -p " + values["platform"] + " " + values["text"]
 		}
 		return base + " " + values["text"]
+	case data.Name == "task" && sub.Name == "goal":
+		if values["args"] != "" {
+			return base + " goal " + values["args"]
+		}
+		return base + " goal"
 	case data.Name == "task" && sub.Name == "platform":
 		return base + " platform " + values["id"] + " " + values["target"]
 	case data.Name == "task" && (sub.Name == "run" || sub.Name == "pause" || sub.Name == "resume" || sub.Name == "skip"):
