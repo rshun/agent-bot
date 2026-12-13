@@ -488,7 +488,9 @@ func (b *Bot) handleInteractivePayload(ctx context.Context, raw json.RawMessage,
 	}
 
 	var out platform.Replier = b
-	if threadTS != "" {
+	if msgTS != "" {
+		out = &callbackReplier{Bot: b, threadTS: threadTS, messageTS: msgTS}
+	} else if threadTS != "" {
 		out = &threadReplier{Bot: b, threadTS: threadTS}
 	}
 	for _, act := range payload.Actions {
@@ -701,12 +703,16 @@ func (b *Bot) postMessage(ctx context.Context, chatID, threadTS, text string, bl
 }
 
 func (b *Bot) updateMessage(ctx context.Context, chatID, ts, text string) error {
+	return b.updateMessageWithBlocks(ctx, chatID, ts, text, []any{})
+}
+
+func (b *Bot) updateMessageWithBlocks(ctx context.Context, chatID, ts, text string, blocks []any) error {
 	baseChatID, _ := platform.SplitScopedChatID(chatID)
 	body := map[string]any{
 		"channel": baseChatID,
 		"ts":      ts,
 		"text":    text,
-		"blocks":  []any{},
+		"blocks":  blocks,
 	}
 	var resp struct {
 		OK    bool   `json:"ok"`
@@ -719,6 +725,85 @@ func (b *Bot) updateMessage(ctx context.Context, chatID, ts, text string) error 
 		return fmt.Errorf("slack chat.update: %s", resp.Error)
 	}
 	return nil
+}
+
+func (b *Bot) updateMessageWithButtons(ctx context.Context, chatID, ts, text string, rows [][]platform.Button) error {
+	actionBlocks := buildActionBlocks(rows)
+	if len(actionBlocks) == 0 {
+		return b.updateMessage(ctx, chatID, ts, text)
+	}
+	chunks := platform.Split(text, blockTextLimit)
+	if len(chunks) != 1 {
+		return errors.New("multi-chunk edit requires new message")
+	}
+	blocks := make([]any, 0, 1+len(actionBlocks))
+	blocks = append(blocks, map[string]any{
+		"type": "section",
+		"text": map[string]any{
+			"type": "mrkdwn",
+			"text": chunks[0],
+		},
+	})
+	for _, blk := range actionBlocks {
+		blocks = append(blocks, blk)
+	}
+	return b.updateMessageWithBlocks(ctx, chatID, ts, chunks[0], blocks)
+}
+
+// ListChannels enumerates Slack channels where the bot is a member, filtered by allowedGroupIDs when provided.
+func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]platform.ChannelInfo, error) {
+	if b == nil {
+		return nil, nil
+	}
+	allowAll := false
+	allowedSet := make(map[string]bool)
+	for _, raw := range allowedGroupIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if id == "*" {
+			allowAll = true
+			continue
+		}
+		base, _ := platform.SplitScopedChatID(id)
+		allowedSet[base] = true
+	}
+	form := url.Values{}
+	form.Set("types", "public_channel,private_channel")
+	form.Set("exclude_archived", "true")
+	form.Set("limit", "100")
+	var resp struct {
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+		Channels []struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			IsMember bool   `json:"is_member"`
+		} `json:"channels"`
+	}
+	if err := b.apiForm(ctx, b.botToken, "conversations.list", form, &resp); err != nil {
+		return nil, b.sanitizeErr(err)
+	}
+	if !resp.OK {
+		return nil, fmt.Errorf("slack conversations.list: %s", resp.Error)
+	}
+	var out []platform.ChannelInfo
+	for _, ch := range resp.Channels {
+		id := strings.TrimSpace(ch.ID)
+		if id == "" || !ch.IsMember {
+			continue
+		}
+		if !allowAll && len(allowedSet) > 0 && !allowedSet[id] {
+			continue
+		}
+		out = append(out, platform.ChannelInfo{
+			Platform:  platform.Slack,
+			ChatID:    id,
+			ChatTitle: strings.TrimSpace(ch.Name),
+		})
+	}
+	return out, nil
 }
 
 func (b *Bot) deleteMessage(ctx context.Context, chatID, ts string) error {
@@ -1095,4 +1180,37 @@ func (r *threadReplier) SendFile(ctx context.Context, chatID, _ string, f platfo
 
 func (r *threadReplier) AsyncReplier() platform.Replier {
 	return r
+}
+
+type callbackReplier struct {
+	*Bot
+	threadTS  string
+	messageTS string
+}
+
+func (r *callbackReplier) Send(ctx context.Context, chatID, text string) error {
+	return r.Bot.sendInThread(ctx, chatID, r.threadTS, text)
+}
+
+func (r *callbackReplier) SendWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
+	return r.Bot.sendWithButtonsInThread(ctx, chatID, r.threadTS, text, rows)
+}
+
+func (r *callbackReplier) EditWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
+	return r.Bot.updateMessageWithButtons(ctx, chatID, r.messageTS, text, rows)
+}
+
+func (r *callbackReplier) StartProgress(ctx context.Context, in platform.Inbound, text string) (platform.ProgressHandle, error) {
+	return r.Bot.startProgressInThread(ctx, in.ChatID, r.threadTS, text)
+}
+
+func (r *callbackReplier) SendFile(ctx context.Context, chatID, _ string, f platform.OutFile) error {
+	return r.Bot.sendFileInThread(ctx, chatID, r.threadTS, f)
+}
+
+func (r *callbackReplier) AsyncReplier() platform.Replier {
+	if r.threadTS != "" {
+		return &threadReplier{Bot: r.Bot, threadTS: r.threadTS}
+	}
+	return r.Bot
 }

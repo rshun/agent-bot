@@ -2,6 +2,7 @@ package discord
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"unicode/utf8"
@@ -160,6 +161,41 @@ func (r *interactionReply) SendWithButtons(ctx context.Context, chatID, text str
 	return nil
 }
 
+type callbackReply struct {
+	messageReply
+}
+
+func (r *callbackReply) EditWithButtons(ctx context.Context, chatID, text string, rows [][]platform.Button) error {
+	if r == nil || r.Bot == nil || r.session == nil || r.messageID == "" {
+		return errors.New("discord callback message unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	chunks := platform.Split(text, chunkLimit)
+	if len(chunks) != 1 {
+		return errors.New("multi-chunk edit requires new message")
+	}
+	targetChat := strings.TrimSpace(chatID)
+	if targetChat == "" {
+		return errors.New("empty chat id")
+	}
+	components := buildComponents(rows)
+	if components == nil {
+		components = []discordgo.MessageComponent{}
+	}
+	content := chunks[0]
+	edit := &discordgo.MessageEdit{
+		Channel:         targetChat,
+		ID:              r.messageID,
+		Content:         &content,
+		Components:      &components,
+		AllowedMentions: nobody(),
+	}
+	_, err := r.session.ChannelMessageEditComplex(edit, discordgo.WithContext(ctx))
+	return err
+}
+
 func (b *Bot) onComponentInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	isGroup := i.GuildID != ""
 	if isGroup && !b.allowGroups {
@@ -200,5 +236,9 @@ func (b *Bot) onComponentInteraction(s *discordgo.Session, i *discordgo.Interact
 		TextMessage:       true,
 	}
 	b.enrichThreadMeta(&in)
-	b.handler(b.context(), in, &messageReply{Bot: b, messageID: msgID})
+	var out platform.Replier = &messageReply{Bot: b, messageID: msgID}
+	if msgID != "" {
+		out = &callbackReply{messageReply: messageReply{Bot: b, messageID: msgID}}
+	}
+	b.handler(b.context(), in, out)
 }

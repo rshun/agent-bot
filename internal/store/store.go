@@ -105,6 +105,129 @@ type Task struct {
 	TargetThreadID string
 	// TargetLabel stores a human-readable destination name (such as "技术" or "Amazon") for /task list.
 	TargetLabel string
+	// TargetGoals stores multi-select delivery goals (DM channels and/or group/topic channels).
+	// When empty, legacy TargetPlatform/TargetChatID/TargetThreadID/TargetLabel govern delivery.
+	TargetGoals []TaskGoal
+}
+
+// TaskGoal identifies one scheduled task delivery target: either a platform private DM
+// ("dm") or a specific group/channel/forum-topic ("channel").
+type TaskGoal struct {
+	Kind     string `json:"kind"` // "dm" or "channel"
+	Platform string `json:"platform"`
+	ChatID   string `json:"chat_id,omitempty"`
+	ThreadID string `json:"thread_id,omitempty"`
+	Label    string `json:"label,omitempty"`
+}
+
+// Key returns a canonical deduplication key for g.
+func (g TaskGoal) Key() string {
+	plat := strings.ToLower(strings.TrimSpace(g.Platform))
+	chatID := strings.TrimSpace(g.ChatID)
+	threadID := strings.TrimSpace(g.ThreadID)
+	kind := strings.ToLower(strings.TrimSpace(g.Kind))
+	if kind == "" {
+		if chatID == "" {
+			kind = "dm"
+		} else {
+			kind = "channel"
+		}
+	}
+	if kind == "dm" || chatID == "" {
+		return "dm:" + plat
+	}
+	return "ch:" + plat + ":" + chatID + ":" + threadID
+}
+
+// NormalizeTaskGoals canonicalizes, validates, and deduplicates goals while preserving order.
+func NormalizeTaskGoals(goals []TaskGoal) []TaskGoal {
+	if len(goals) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(goals))
+	out := make([]TaskGoal, 0, len(goals))
+	for _, raw := range goals {
+		plat := strings.ToLower(strings.TrimSpace(raw.Platform))
+		if plat == "" {
+			continue
+		}
+		chatID := strings.TrimSpace(raw.ChatID)
+		threadID := strings.TrimSpace(raw.ThreadID)
+		label := strings.TrimSpace(raw.Label)
+		kind := strings.ToLower(strings.TrimSpace(raw.Kind))
+		if kind == "" {
+			if chatID == "" {
+				kind = "dm"
+			} else {
+				kind = "channel"
+			}
+		}
+		switch kind {
+		case "dm":
+			chatID = ""
+			threadID = ""
+		case "channel":
+			if chatID == "" {
+				continue
+			}
+		default:
+			continue
+		}
+		g := TaskGoal{
+			Kind:     kind,
+			Platform: plat,
+			ChatID:   chatID,
+			ThreadID: threadID,
+			Label:    label,
+		}
+		key := g.Key()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, g)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MarshalTaskGoals serializes normalized goals as JSON, or returns "" when empty.
+func MarshalTaskGoals(goals []TaskGoal) string {
+	norm := NormalizeTaskGoals(goals)
+	if len(norm) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// UnmarshalTaskGoals parses persisted JSON goals into a normalized slice.
+func UnmarshalTaskGoals(raw string) []TaskGoal {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var parsed []TaskGoal
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil
+	}
+	return NormalizeTaskGoals(parsed)
+}
+
+// KnownChannel stores a discovered group chat, guild channel, or forum topic for /task goal.
+type KnownChannel struct {
+	Platform     string
+	ChatID       string
+	ThreadID     string
+	ChatTitle    string
+	TopicName    string
+	ParentChatID string
+	UpdatedAt    time.Time
 }
 
 // Destination maps a human-readable topic or group alias (such as "技术" or "Amazon")
@@ -389,6 +512,17 @@ func (s *Store) migrate() error {
 			PRIMARY KEY (platform, alias)
 		);
 		CREATE INDEX IF NOT EXISTS destinations_loc ON destinations (platform, chat_id, thread_id);
+		CREATE TABLE IF NOT EXISTS known_channels (
+			platform TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			thread_id TEXT NOT NULL DEFAULT '',
+			chat_title TEXT NOT NULL DEFAULT '',
+			topic_name TEXT NOT NULL DEFAULT '',
+			parent_chat_id TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (platform, chat_id, thread_id)
+		);
+		CREATE INDEX IF NOT EXISTS known_channels_plat ON known_channels (platform, updated_at DESC);
 		CREATE TABLE IF NOT EXISTS presets (
 			name TEXT PRIMARY KEY,
 			title TEXT NOT NULL,
@@ -471,7 +605,7 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	for _, col := range []string{"target_chat_id", "target_thread_id", "target_label"} {
+	for _, col := range []string{"target_chat_id", "target_thread_id", "target_label", "target_goals"} {
 		hasCol, colErr := s.hasColumn("tasks", col)
 		if colErr != nil {
 			return colErr
@@ -878,16 +1012,35 @@ func (s *Store) DeleteDir(ctx context.Context, path string) (bool, error) {
 
 // AddTask stores a scheduled task and returns its id.
 func (s *Store) AddTask(ctx context.Context, t Task) (int64, error) {
+	goals := NormalizeTaskGoals(t.TargetGoals)
+	targetPlat, targetChatID, targetThreadID, targetLabel := legacyColumnsFromTaskOrGoals(
+		t.TargetPlatform, t.TargetChatID, t.TargetThreadID, t.TargetLabel, goals,
+	)
+	goalsJSON := MarshalTaskGoals(goals)
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, target_platform, target_chat_id, target_thread_id, target_label)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, target_platform, target_chat_id, target_thread_id, target_label, target_goals)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, t.Platform, t.ChatID, t.UserID, t.Spec, t.Prompt, t.Summary,
 		t.NextRun.UTC().Format(runLayout), time.Now().UTC().Format(time.RFC3339Nano),
-		t.Script, t.TargetPlatform, strings.TrimSpace(t.TargetChatID), strings.TrimSpace(t.TargetThreadID), strings.TrimSpace(t.TargetLabel))
+		t.Script, targetPlat, targetChatID, targetThreadID, targetLabel, goalsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("save task: %w", err)
 	}
 	return res.LastInsertId()
+}
+
+func legacyColumnsFromTaskOrGoals(plat, chatID, threadID, label string, goals []TaskGoal) (string, string, string, string) {
+	if len(goals) == 0 {
+		return strings.TrimSpace(plat), strings.TrimSpace(chatID), strings.TrimSpace(threadID), strings.TrimSpace(label)
+	}
+	if len(goals) == 1 {
+		g := goals[0]
+		if g.Kind == "dm" {
+			return g.Platform, "", "", ""
+		}
+		return g.Platform, g.ChatID, g.ThreadID, g.Label
+	}
+	return "", "", "", ""
 }
 
 // Tasks lists one chat's tasks ordered by id.
@@ -999,9 +1152,14 @@ func (s *Store) SetTaskScript(ctx context.Context, id int64, script string) (boo
 // SetTaskTargetPlatform restricts a task's delivery to a single platform (or clears it when empty for all-platform push)
 // and clears any group/topic destination pin when switching platform-level private routing.
 func (s *Store) SetTaskTargetPlatform(ctx context.Context, id int64, targetPlatform string) (bool, error) {
+	plat := strings.ToLower(strings.TrimSpace(targetPlatform))
+	var goalsJSON string
+	if plat != "" {
+		goalsJSON = MarshalTaskGoals([]TaskGoal{{Kind: "dm", Platform: plat}})
+	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE tasks SET target_platform = ?, target_chat_id = '', target_thread_id = '', target_label = '' WHERE id = ?`,
-		targetPlatform, id)
+		`UPDATE tasks SET target_platform = ?, target_chat_id = '', target_thread_id = '', target_label = '', target_goals = ? WHERE id = ?`,
+		plat, goalsJSON, id)
 	if err != nil {
 		return false, err
 	}
@@ -1011,14 +1169,124 @@ func (s *Store) SetTaskTargetPlatform(ctx context.Context, id int64, targetPlatf
 
 // SetTaskDestination updates a task's full delivery destination (platform + optional specific group/topic and label).
 func (s *Store) SetTaskDestination(ctx context.Context, id int64, targetPlatform, targetChatID, targetThreadID, targetLabel string) (bool, error) {
+	plat := strings.ToLower(strings.TrimSpace(targetPlatform))
+	chatID := strings.TrimSpace(targetChatID)
+	threadID := strings.TrimSpace(targetThreadID)
+	label := strings.TrimSpace(targetLabel)
+	var goalsJSON string
+	if chatID != "" && plat != "" {
+		goalsJSON = MarshalTaskGoals([]TaskGoal{{
+			Kind:     "channel",
+			Platform: plat,
+			ChatID:   chatID,
+			ThreadID: threadID,
+			Label:    label,
+		}})
+	} else if plat != "" {
+		goalsJSON = MarshalTaskGoals([]TaskGoal{{Kind: "dm", Platform: plat}})
+	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE tasks SET target_platform = ?, target_chat_id = ?, target_thread_id = ?, target_label = ? WHERE id = ?`,
-		strings.TrimSpace(targetPlatform), strings.TrimSpace(targetChatID), strings.TrimSpace(targetThreadID), strings.TrimSpace(targetLabel), id)
+		`UPDATE tasks SET target_platform = ?, target_chat_id = ?, target_thread_id = ?, target_label = ?, target_goals = ? WHERE id = ?`,
+		plat, chatID, threadID, label, goalsJSON, id)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// SetTaskGoals updates a task's multi-select delivery targets and synchronizes legacy columns.
+func (s *Store) SetTaskGoals(ctx context.Context, id int64, goals []TaskGoal) (bool, error) {
+	norm := NormalizeTaskGoals(goals)
+	plat, chatID, threadID, label := legacyColumnsFromTaskOrGoals("", "", "", "", norm)
+	goalsJSON := MarshalTaskGoals(norm)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tasks SET target_platform = ?, target_chat_id = ?, target_thread_id = ?, target_label = ?, target_goals = ? WHERE id = ?`,
+		plat, chatID, threadID, label, goalsJSON, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+const taskDefaultGoalsSettingKey = "task_default_goals"
+
+// DefaultTaskGoals loads the global default multi-select task delivery goals, if configured.
+func (s *Store) DefaultTaskGoals(ctx context.Context) ([]TaskGoal, error) {
+	raw, ok, err := s.Setting(ctx, taskDefaultGoalsSettingKey)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return UnmarshalTaskGoals(raw), nil
+}
+
+// SetDefaultTaskGoals persists or clears the global default multi-select task delivery goals.
+func (s *Store) SetDefaultTaskGoals(ctx context.Context, goals []TaskGoal) error {
+	raw := MarshalTaskGoals(goals)
+	if raw == "" {
+		return s.DeleteSetting(ctx, taskDefaultGoalsSettingKey)
+	}
+	return s.PutSetting(ctx, taskDefaultGoalsSettingKey, raw)
+}
+
+// PutKnownChannel records or updates a discovered group chat, guild channel, or forum topic.
+func (s *Store) PutKnownChannel(ctx context.Context, ch KnownChannel) error {
+	plat := strings.ToLower(strings.TrimSpace(ch.Platform))
+	chatID := strings.TrimSpace(ch.ChatID)
+	threadID := strings.TrimSpace(ch.ThreadID)
+	if plat == "" || chatID == "" {
+		return nil
+	}
+	chatTitle := strings.TrimSpace(ch.ChatTitle)
+	topicName := strings.TrimSpace(ch.TopicName)
+	parentChatID := strings.TrimSpace(ch.ParentChatID)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO known_channels (platform, chat_id, thread_id, chat_title, topic_name, parent_chat_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (platform, chat_id, thread_id) DO UPDATE SET
+			chat_title = CASE WHEN excluded.chat_title != '' THEN excluded.chat_title ELSE known_channels.chat_title END,
+			topic_name = CASE WHEN excluded.topic_name != '' THEN excluded.topic_name ELSE known_channels.topic_name END,
+			parent_chat_id = CASE WHEN excluded.parent_chat_id != '' THEN excluded.parent_chat_id ELSE known_channels.parent_chat_id END,
+			updated_at = excluded.updated_at
+	`, plat, chatID, threadID, chatTitle, topicName, parentChatID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// KnownChannels lists discovered group/channel/topic entries, optionally filtered by platform.
+func (s *Store) KnownChannels(ctx context.Context, platformFilter string) ([]KnownChannel, error) {
+	plat := strings.ToLower(strings.TrimSpace(platformFilter))
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if plat != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT platform, chat_id, thread_id, chat_title, topic_name, parent_chat_id, updated_at FROM known_channels WHERE platform = ? ORDER BY updated_at DESC, chat_id, thread_id`,
+			plat,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT platform, chat_id, thread_id, chat_title, topic_name, parent_chat_id, updated_at FROM known_channels ORDER BY platform, updated_at DESC, chat_id, thread_id`,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []KnownChannel
+	for rows.Next() {
+		var ch KnownChannel
+		var rawTime string
+		if err := rows.Scan(&ch.Platform, &ch.ChatID, &ch.ThreadID, &ch.ChatTitle, &ch.TopicName, &ch.ParentChatID, &rawTime); err != nil {
+			return nil, err
+		}
+		if ts, parseErr := time.Parse(time.RFC3339Nano, rawTime); parseErr == nil {
+			ch.UpdatedAt = ts
+		}
+		out = append(out, ch)
+	}
+	return out, rows.Err()
 }
 
 // PutDestination saves or updates a named topic/group delivery destination.
@@ -1624,7 +1892,7 @@ func (s *Store) KnownChats(ctx context.Context, platform string) ([]string, erro
 
 func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, target_platform, target_chat_id, target_thread_id, target_label FROM tasks `+clause,
+		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, target_platform, target_chat_id, target_thread_id, target_label, target_goals FROM tasks `+clause,
 		args...,
 	)
 	if err != nil {
@@ -1636,13 +1904,15 @@ func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]T
 		var t Task
 		var next string
 		var paused int
+		var rawGoals string
 		if err := rows.Scan(
 			&t.ID, &t.Platform, &t.ChatID, &t.UserID, &t.Spec, &t.Prompt, &t.Summary,
-			&next, &paused, &t.Script, &t.TargetPlatform, &t.TargetChatID, &t.TargetThreadID, &t.TargetLabel,
+			&next, &paused, &t.Script, &t.TargetPlatform, &t.TargetChatID, &t.TargetThreadID, &t.TargetLabel, &rawGoals,
 		); err != nil {
 			return nil, err
 		}
 		t.Paused = paused != 0
+		t.TargetGoals = UnmarshalTaskGoals(rawGoals)
 		t.NextRun, err = time.Parse(runLayout, next)
 		if err != nil {
 			return nil, err

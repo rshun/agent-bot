@@ -291,7 +291,7 @@ func taskListButtons(tasks []store.Task) [][]platform.Button {
 	if len(tasks) == 0 {
 		return nil
 	}
-	const maxTaskRows = 5
+	const maxTaskRows = 4
 	var rows [][]platform.Button
 	for _, t := range tasks {
 		if len(rows) >= maxTaskRows {
@@ -311,10 +311,14 @@ func taskListButtons(tasks []store.Task) [][]platform.Button {
 		}
 		rows = append(rows, []platform.Button{
 			{Label: fmt.Sprintf("▶️ 试跑 #%d", t.ID), Command: fmt.Sprintf("/task run %d", t.ID), Style: platform.ButtonPrimary},
+			{Label: fmt.Sprintf("🎯 目标 #%d", t.ID), Command: fmt.Sprintf("/task goal %d", t.ID), Style: platform.ButtonSecondary},
 			toggleBtn,
 			{Label: fmt.Sprintf("🗑 删除 #%d", t.ID), Command: fmt.Sprintf("/task del %d", t.ID), Style: platform.ButtonDanger},
 		})
 	}
+	rows = append(rows, []platform.Button{
+		{Label: "⚙️ 设置默认推送目标", Command: "/task goal default", Style: platform.ButtonSecondary},
+	})
 	return rows
 }
 

@@ -565,3 +565,99 @@ func TestUsageLedgerRollingWindows(t *testing.T) {
 		t.Fatalf("unexpected Last30Days summary: %+v", sum.Last30Days)
 	}
 }
+
+func TestTaskGoalsDefaultGoalsAndKnownChannels(t *testing.T) {
+	s, err := Open(t.TempDir(), "gpt-5.4")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	// Normalization deduplicates and cleans entries.
+	goals := NormalizeTaskGoals([]TaskGoal{
+		{Kind: "dm", Platform: " TELEGRAM "},
+		{Kind: "dm", Platform: "telegram"},
+		{Kind: "channel", Platform: "Discord", ChatID: " 123 ", Label: " dev "},
+		{Kind: "channel", Platform: "discord", ChatID: ""},
+	})
+	if len(goals) != 2 || goals[0].Platform != "telegram" || goals[1].ChatID != "123" {
+		t.Fatalf("unexpected normalized goals: %#v", goals)
+	}
+
+	if err := s.SetDefaultTaskGoals(ctx, goals); err != nil {
+		t.Fatalf("SetDefaultTaskGoals: %v", err)
+	}
+	loadedDefaults, err := s.DefaultTaskGoals(ctx)
+	if err != nil || len(loadedDefaults) != 2 {
+		t.Fatalf("DefaultTaskGoals got (%#v, %v)", loadedDefaults, err)
+	}
+
+	taskID, err := s.AddTask(ctx, Task{
+		Platform: "telegram",
+		ChatID:   "1",
+		UserID:   "1",
+		Spec:     `{"kind":"daily","time":"09:00"}`,
+		Prompt:   "test",
+		Summary:  "test",
+		NextRun:  time.Now().Add(time.Hour).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+
+	// Set multi-select goals: legacy columns must clear, TargetGoals holds all entries.
+	if ok, err := s.SetTaskGoals(ctx, taskID, goals); err != nil || !ok {
+		t.Fatalf("SetTaskGoals(multi): ok=%v err=%v", ok, err)
+	}
+	got, ok, err := s.TaskByID(ctx, taskID)
+	if err != nil || !ok {
+		t.Fatalf("TaskByID: ok=%v err=%v", ok, err)
+	}
+	if len(got.TargetGoals) != 2 || got.TargetPlatform != "" || got.TargetChatID != "" {
+		t.Fatalf("expected multi goals without legacy single-target columns, got %#v", got)
+	}
+
+	// Legacy SetTaskTargetPlatform must overwrite TargetGoals so stale multi-goals do not linger.
+	if ok, err := s.SetTaskTargetPlatform(ctx, taskID, "feishu"); err != nil || !ok {
+		t.Fatalf("SetTaskTargetPlatform: ok=%v err=%v", ok, err)
+	}
+	got, _, _ = s.TaskByID(ctx, taskID)
+	if len(got.TargetGoals) != 1 || got.TargetGoals[0].Kind != "dm" || got.TargetGoals[0].Platform != "feishu" {
+		t.Fatalf("expected SetTaskTargetPlatform to sync TargetGoals, got %#v", got.TargetGoals)
+	}
+
+	// Clearing default goals removes setting cleanly.
+	if err := s.SetDefaultTaskGoals(ctx, nil); err != nil {
+		t.Fatalf("SetDefaultTaskGoals(nil): %v", err)
+	}
+	loadedDefaults, err = s.DefaultTaskGoals(ctx)
+	if err != nil || len(loadedDefaults) != 0 {
+		t.Fatalf("expected empty defaults after clear, got (%#v, %v)", loadedDefaults, err)
+	}
+
+	// KnownChannels upsert preserves existing non-empty titles when later updates have empty titles.
+	if err := s.PutKnownChannel(ctx, KnownChannel{
+		Platform:  "telegram",
+		ChatID:    "-1001",
+		ThreadID:  "42",
+		ChatTitle: "工作群",
+		TopicName: "技术",
+	}); err != nil {
+		t.Fatalf("PutKnownChannel #1: %v", err)
+	}
+	if err := s.PutKnownChannel(ctx, KnownChannel{
+		Platform: "telegram",
+		ChatID:   "-1001",
+		ThreadID: "42",
+	}); err != nil {
+		t.Fatalf("PutKnownChannel #2: %v", err)
+	}
+	chs, err := s.KnownChannels(ctx, "telegram")
+	if err != nil || len(chs) != 1 {
+		t.Fatalf("KnownChannels got (%#v, %v)", chs, err)
+	}
+	if chs[0].ChatTitle != "工作群" || chs[0].TopicName != "技术" {
+		t.Fatalf("expected preserved ChatTitle/TopicName, got %#v", chs[0])
+	}
+}

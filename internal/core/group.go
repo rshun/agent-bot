@@ -334,7 +334,7 @@ func (s *Service) handleGroup(ctx context.Context, in platform.Inbound, out plat
 				}
 				return
 			}
-			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && isTaskDestSubcommand(arg)) {
+			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && (isTaskDestSubcommand(arg) || isTaskGoalSubcommand(arg))) {
 				if !s.claimSharedGroupCommand(ctx, in, targetBot) {
 					return
 				}
@@ -437,7 +437,7 @@ func (s *Service) handleGroupWithoutBus(ctx context.Context, in platform.Inbound
 				}
 				return
 			}
-			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && isTaskDestSubcommand(arg)) {
+			if cmd == "/dest" || ((cmd == "/task" || cmd == "/tasks") && (isTaskDestSubcommand(arg) || isTaskGoalSubcommand(arg))) {
 				s.enqueuePrivateOrDirectCommand(ctx, in, out)
 				return
 			}

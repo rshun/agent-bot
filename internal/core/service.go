@@ -425,6 +425,16 @@ func (s *Service) dispatch(it item) {
 		}
 		reply = emptyReplyText
 	}
+	if it.in.DirectBotCallback && isInPlaceButtonCommand(it.in.Text) {
+		if editor, ok := it.out.(platform.ButtonEditor); ok {
+			if startedProgress {
+				_ = view.Delete(baseCtx)
+			}
+			if editErr := editor.EditWithButtons(baseCtx, it.in.ChatID, reply, buttons); editErr == nil {
+				return
+			}
+		}
+	}
 	if len(buttons) > 0 {
 		if br, ok := it.out.(platform.ButtonReplier); ok {
 			if startedProgress {
@@ -1317,12 +1327,14 @@ func helpText(version string) string {
     查看或管理长期记忆（多平台自动同步，执行 /reset 后仍会保留）
 /task 一句话
     创建或管理定时任务（默认全平台推送，可说「只推TG」「只推飞书」「只推钉钉」「只推Slack」「只推Discord」或加 -p tg|dc|slack|feishu|dingtalk 单平台推送）
+/task goal [编号|default]
+    打开推送目标多选面板：自动读取私聊与群聊/频道/话题，支持多选并设置新建任务默认目标
 /task list
-    查看定时任务（附一键试跑/暂停/恢复/删除按钮）
+    查看定时任务（附一键试跑/目标/暂停/恢复/删除按钮）
 /task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
-    设置定时任务仅推送单平台或恢复全平台推送
+    （兼容保留）设置定时任务仅推送单平台或恢复全平台推送
 /task dest [编号 <话题名|here|dm> | bind <话题名> | list]
-    按任务单独指定推送群/话题位置（如「技术」「Amazon」话题），或在当前话题登记目的地名称
+    （兼容保留）按任务单独指定推送群/话题位置或登记目的地名称
 /task run 编号
     立即试跑一次定时任务（不影响正常排期）
 /task pause 编号 / /task resume 编号

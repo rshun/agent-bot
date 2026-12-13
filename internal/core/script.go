@@ -314,8 +314,8 @@ func (s *Service) startScriptTrial(t store.Task) string {
 		s.deliverTask(ctx, t, "", "", nil, text, nil)
 	}()
 	targetNote := "执行完成后会推送结果（不占用当前会话）。"
-	if t.TargetPlatform != "" {
-		targetNote = fmt.Sprintf("执行完成后将仅推送至 %s（不占用当前会话）。", fullPlatformName(t.TargetPlatform))
+	if goals := effectiveTaskGoals(t); len(goals) > 0 {
+		targetNote = fmt.Sprintf("执行完成后将仅推送至 %s（不占用当前会话）。", describeTaskDestination(t))
 	}
 	return fmt.Sprintf("▶️ 已在后台启动脚本任务 #%d：%s。\n脚本：%s\n%s", t.ID, t.Summary, t.Script, targetNote)
 }

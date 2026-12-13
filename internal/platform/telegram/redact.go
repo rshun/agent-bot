@@ -125,6 +125,9 @@ type rawTGMessage struct {
 }
 
 func (t *topicTracker) ingestUpdatesJSON(raw []byte) {
+	if t == nil {
+		return
+	}
 	var env struct {
 		OK     bool `json:"ok"`
 		Result []struct {
@@ -190,6 +193,54 @@ func (t *topicTracker) recordLocked(m *rawTGMessage) {
 		t.msgOrder = append(t.msgOrder, msgKey)
 	}
 	t.byMsg[msgKey] = msgTopicMeta{threadID: threadStr, topicName: name}
+}
+
+type topicSnapshot struct {
+	chatID    string
+	threadID  string
+	topicName string
+}
+
+func (t *topicTracker) snapshot() []topicSnapshot {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	seen := make(map[string]int)
+	var out []topicSnapshot
+	add := func(chatID, threadID, name string) {
+		chatID = strings.TrimSpace(chatID)
+		threadID = strings.TrimSpace(threadID)
+		name = strings.TrimSpace(name)
+		if chatID == "" || threadID == "" {
+			return
+		}
+		key := chatID + ":" + threadID
+		if idx, exists := seen[key]; exists {
+			if out[idx].topicName == "" && name != "" {
+				out[idx].topicName = name
+			}
+			return
+		}
+		seen[key] = len(out)
+		out = append(out, topicSnapshot{
+			chatID:    chatID,
+			threadID:  threadID,
+			topicName: name,
+		})
+	}
+	for k, name := range t.topicNames {
+		if chatID, threadID, ok := strings.Cut(k, ":"); ok {
+			add(chatID, threadID, name)
+		}
+	}
+	for msgKey, meta := range t.byMsg {
+		if chatID, _, ok := strings.Cut(msgKey, ":"); ok {
+			add(chatID, meta.threadID, meta.topicName)
+		}
+	}
+	return out
 }
 
 func (t *topicTracker) lookup(chatID int64, messageID int) (threadID, topicName string) {
