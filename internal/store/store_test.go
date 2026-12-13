@@ -661,3 +661,87 @@ func TestTaskGoalsDefaultGoalsAndKnownChannels(t *testing.T) {
 		t.Fatalf("expected preserved ChatTitle/TopicName, got %#v", chs[0])
 	}
 }
+
+func TestTaskModeAndRecordUsageLedger(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(t.TempDir(), "gpt-5.4")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.SetSession(ctx, "telegram", "chat-1", "main-sess"); err != nil {
+		t.Fatalf("SetSession: %v", err)
+	}
+
+	aiID, err := s.AddTask(ctx, Task{
+		Platform: "telegram",
+		ChatID:   "chat-1",
+		UserID:   "1",
+		Spec:     `{"kind":"cron","cron":"0 7 * * *"}`,
+		Prompt:   "hi",
+		Summary:  "Cron (0 7 * * *)：hi",
+		NextRun:  time.Now().Add(time.Hour).UTC(),
+		Mode:     "AI",
+	})
+	if err != nil {
+		t.Fatalf("AddTask(ai): %v", err)
+	}
+	got, ok, err := s.TaskByID(ctx, aiID)
+	if err != nil || !ok {
+		t.Fatalf("TaskByID: ok=%v err=%v", ok, err)
+	}
+	if got.Mode != TaskModeAI {
+		t.Fatalf("expected normalized Mode=%q, got %q", TaskModeAI, got.Mode)
+	}
+
+	// Binding a script must clear AI mode so the task is not ambiguously both script and AI.
+	if ok, err := s.SetTaskScript(ctx, aiID, "/tmp/job.py"); err != nil || !ok {
+		t.Fatalf("SetTaskScript: ok=%v err=%v", ok, err)
+	}
+	got, _, _ = s.TaskByID(ctx, aiID)
+	if got.Mode != TaskModeRemind || got.Script != "/tmp/job.py" {
+		t.Fatalf("expected SetTaskScript to clear Mode, got %#v", got)
+	}
+
+	// Switching back to AI mode clears Script and updates prompt.
+	if ok, err := s.SetTaskMode(ctx, aiID, TaskModeAI, "ping"); err != nil || !ok {
+		t.Fatalf("SetTaskMode(ai): ok=%v err=%v", ok, err)
+	}
+	got, _, _ = s.TaskByID(ctx, aiID)
+	if got.Mode != TaskModeAI || got.Script != "" || got.Prompt != "ping" {
+		t.Fatalf("unexpected task after SetTaskMode(ai): %#v", got)
+	}
+
+	if ok, err := s.SetTaskMode(ctx, aiID, TaskModeRemind, ""); err != nil || !ok {
+		t.Fatalf("SetTaskMode(remind): ok=%v err=%v", ok, err)
+	}
+	got, _, _ = s.TaskByID(ctx, aiID)
+	if got.Mode != TaskModeRemind {
+		t.Fatalf("expected Mode cleared, got %#v", got)
+	}
+
+	// RecordUsageLedger writes ledger entries without mutating chats.session_id or last_usage.
+	inTok, outTok := int64(12), int64(4)
+	now := time.Now().UTC()
+	if err := s.RecordUsageLedger(ctx, "telegram", "chat-1", "gpt-5.4", &UsageTokens{
+		InputTokens:  &inTok,
+		OutputTokens: &outTok,
+	}, now); err != nil {
+		t.Fatalf("RecordUsageLedger: %v", err)
+	}
+	chat, err := s.Chat(ctx, "telegram", "chat-1")
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if chat.SessionID != "main-sess" || chat.LastUsage != nil {
+		t.Fatalf("RecordUsageLedger mutated chat state: %#v", chat)
+	}
+	ledger, err := s.SummarizeUsageLedger(ctx, now, time.UTC)
+	if err != nil {
+		t.Fatalf("SummarizeUsageLedger: %v", err)
+	}
+	if ledger.Today.Turns != 1 || ledger.Today.InputTokens != 12 || ledger.Today.OutputTokens != 4 {
+		t.Fatalf("unexpected ledger summary: %+v", ledger)
+	}
+}

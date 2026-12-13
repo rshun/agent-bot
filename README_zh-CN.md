@@ -22,7 +22,7 @@
   - 自动脱敏记录 Bot 执行过的写文件、Shell 命令、权限开关、项目切换、全局模型变更与高风险审批决策，随时通过 `/audit [today|shell|write|perm|project|approval|export]` 查询或导出审计报告。
 - **多模态与合规语音外教**：支持图片/文档上传理解、入站语音条识别（对接标准 OpenAI/Groq Whisper 兼容接口，Antigravity 引擎支持原生音频直读兜底）、基于标准 OpenAI 兼容 `/v1/audio/speech` 接口（`TTS_API_KEY`）的出站语音回复与 `/tutor` 口语外教模式、开源词典单词发音（`agentbot__pronounce`）、AI 生图与安全联网配图（`agentbot__send_web_image`）。
 - **人工点名多 Agent 群聊协作 (`/group`) 与异步后台任务 (`/bg`)**：严格锁定单人 Owner 账号绑定（`ALLOWED_USER_ID`），内置本地 SQLite WAL 共享群组总线（`GROUP_BUS_DIR`），支持多引擎在同一群/话题内由本人显式 `@指定Bot` 单次 1:1 点名发言（禁用自动轮询与 AI 互相唤醒，并提供 `GROUP_TRAINING_OPT_OUT` / 商业 API Key 跨引擎上下文隔离保护）；长耗时任务可通过 `/bg` 转入后台异步运行。
-- **纯系统驱动定时任务与按条独立话题推送 (`/task` / `/dest`)**：AI 仅在创建/修改阶段将自然语言转换为系统时间规则，到点完全由 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler` 本地驱动推送提醒或执行 `SCRIPT_DIRS` 受控脚本（到点 0 次 AI 调用），支持一日多时段、单平台定向推送（`-p`）、每条任务单独指定群/话题目的地（`/dest bind`、`-d`、`/task dest`）及 `agent-bot send` 管道推送。
+- **纯系统驱动定时任务与按条独立话题推送 (`/task` / `/dest`)**：AI 仅在创建/修改阶段将自然语言转换为系统时间规则，到点完全由 Linux `crontab`、macOS `launchd`、Windows `Task Scheduler` 本地驱动推送提醒或执行 `SCRIPT_DIRS` 受控脚本（到点 0 次 AI 调用；如确需极简触发模型，可在 `.env` 显式配置 `ALLOW_TASK_AI=true` 启用 `/task ai` 单轮只读无痕调用，默认关闭），支持一日多时段、单平台定向推送（`-p`）、每条任务单独指定群/话题目的地（`/dest bind`、`-d`、`/task dest`）及 `agent-bot send` 管道推送。
 - **零特权安全自升级 (`/upgrade`)**：
   - 每个服务用户在各自目录拥有独立的二进制副本（如 `/home/grok/bin/agent-bot`、`/home/codex/bin/agent-bot` 与 `/home/antigravity/bin/agent-bot`），全程无需 `sudo` 或 `root` 权限。
   - 默认 `/upgrade` 先展示版本与写权限检查面板，提供带版本锁的确认按钮（`/upgrade confirm <bot|cli|all> <tag>`）；同时支持 `/upgrade run [all|bot|cli]` 直跑与 `/upgrade auto [on|off]` 每日定时自动升级。
@@ -161,7 +161,7 @@ sudo journalctl -u agent-bot@antigravity -f
 | `/memory` | 管理跨平台共享长期记忆（`/reset` 后仍保留） |
 | `/voice [auto\|on\|tutor\|off]` | 切换双向语音对讲与随身口语外教模式（出站句子语音需配置标准 `TTS_API_KEY`） |
 | `/group` | 在群组/话题开启或管理多 Agent 人工 `@点名` 互通与跨引擎上下文隔离状态 |
-| `/task` / `/dest` | 自然语言或 Cron 管理纯系统驱动定时提醒与脚本任务，并支持按任务绑定推送群/话题位置 |
+| `/task` / `/dest` | 自然语言或 Cron 管理纯系统驱动定时提醒、脚本任务（及显式开启 `ALLOW_TASK_AI=true` 后的 `/task ai` 极简模型触发），并支持按任务绑定推送群/话题位置 |
 | `/mcp` | 查看、诊断（`doctor`）、添加、启停、删除 MCP 服务 |
 | `/usage` / `/quota` | 查看额度窗口、本地滚动窗口（今日/近 7 天/近 30 天）Token 消耗账本与最近一轮消耗明细 |
 | `/dir` / `/shell` | 管理沙箱可写目录白名单 / 开关服务器 Shell 执行权限（高风险操作自动弹出聊天内 `/approve` 确认按钮） |

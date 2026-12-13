@@ -87,6 +87,8 @@ type Service struct {
 	ScriptDirs []string
 	// ScriptTimeout bounds one script task run; 0 means 30 minutes.
 	ScriptTimeout time.Duration
+	// AllowTaskAI enables opt-in minimal single-turn AI model calls in scheduled tasks (/task ai).
+	AllowTaskAI bool
 	// ScriptLogDir keeps each script task's full output (<DATA_DIR>/task-logs).
 	ScriptLogDir string
 	// ScriptEnv are extra KEY=VALUE entries for script tasks (e.g. AGENT_BOT_BIN, CODEX_BOT_BIN, GROK_BOT_BIN, BOT_ENV_FILE).
@@ -1327,6 +1329,8 @@ func helpText(version string) string {
     查看或管理长期记忆（多平台自动同步，执行 /reset 后仍会保留）
 /task 一句话
     创建或管理定时任务（默认全平台推送，可说「只推TG」「只推飞书」「只推钉钉」「只推Slack」「只推Discord」或加 -p tg|dc|slack|feishu|dingtalk 单平台推送）
+/task ai [-p 平台] [-d 话题名|here] <分 时 日 月 周|一句话> [极简内容]
+    （需配置 ALLOW_TASK_AI=true）创建极简 AI 定时任务：到点仅发送极简单轮只读无痕模型调用（不填内容默认发送 hi）
 /task goal [编号|default]
     打开推送目标多选面板：自动读取私聊与群聊/频道/话题，支持多选并设置新建任务默认目标
 /task list

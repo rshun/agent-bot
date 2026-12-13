@@ -130,10 +130,10 @@ func TestScriptTaskCreateRunsWithoutCodexAndAlertsOnFailure(t *testing.T) {
 		t.Fatalf("alert=%#v", alert)
 	}
 
-	// Unbind turns it back into a Codex prompt task.
+	// Unbind turns it back into a static reminder task.
 	say(svc, rec, "/task unbind 1")
 	got = rec.wait(t, 4)
-	if !strings.Contains(got[3], "恢复为 Codex 指令任务") {
+	if !strings.Contains(got[3], "恢复为静态定时提醒") {
 		t.Fatalf("%#v", got)
 	}
 	task, _, _ := svc.Store.TaskByID(context.Background(), 1)

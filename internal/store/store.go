@@ -82,6 +82,21 @@ type DesktopEvent struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+const (
+	// TaskModeRemind delivers static reminder text without calling an AI model.
+	TaskModeRemind = ""
+	// TaskModeAI performs an opt-in minimal single-turn AI model call when triggered.
+	TaskModeAI = "ai"
+)
+
+// NormalizeTaskMode canonicalizes a scheduled task execution mode ("ai" or "").
+func NormalizeTaskMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), TaskModeAI) {
+		return TaskModeAI
+	}
+	return TaskModeRemind
+}
+
 // Task is a scheduled prompt for one chat.
 type Task struct {
 	ID       int64
@@ -93,8 +108,10 @@ type Task struct {
 	Summary  string
 	NextRun  time.Time
 	Paused   bool
-	// Script is the absolute path of a local script run instead of a Codex prompt; empty for prompt tasks.
+	// Script is the absolute path of a local script run instead of a static reminder or AI task.
 	Script string
+	// Mode selects the scheduled execution mode ("" for static reminder, "ai" for opt-in minimal AI call).
+	Mode string
 	// TargetPlatform restricts delivery to one platform ("telegram", "discord", "slack", "feishu", "dingtalk");
 	// empty means all configured platforms (when TargetChatID is also empty).
 	TargetPlatform string
@@ -605,7 +622,7 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	for _, col := range []string{"target_chat_id", "target_thread_id", "target_label", "target_goals"} {
+	for _, col := range []string{"target_chat_id", "target_thread_id", "target_label", "target_goals", "mode"} {
 		hasCol, colErr := s.hasColumn("tasks", col)
 		if colErr != nil {
 			return colErr
@@ -865,29 +882,39 @@ func (s *Store) SetLastUsage(ctx context.Context, platform, chatID string, rep *
 		return err
 	}
 	if rep != nil && rep.Tokens != nil && (rep.Status == "completed" || rep.Status == "succeeded") {
-		at := rep.At
-		if at.IsZero() {
-			at = time.Now()
-		}
-		deref := func(p *int64) int64 {
-			if p == nil || *p < 0 {
-				return 0
-			}
-			return *p
-		}
-		_, _ = s.db.ExecContext(ctx, `
-			INSERT INTO usage_ledger (created_ms, platform, chat_id, model, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, at.UnixMilli(), platform, chatID, chat.Model,
-			deref(rep.Tokens.InputTokens),
-			deref(rep.Tokens.CachedInputTokens),
-			deref(rep.Tokens.OutputTokens),
-			deref(rep.Tokens.ReasoningOutputTokens),
-		)
-		cutoffMS := at.Add(-95 * 24 * time.Hour).UnixMilli()
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM usage_ledger WHERE created_ms < ?`, cutoffMS)
+		_ = s.RecordUsageLedger(ctx, platform, chatID, chat.Model, rep.Tokens, rep.At)
 	}
 	return nil
+}
+
+// RecordUsageLedger appends one completed token usage record into usage_ledger without modifying chat session state.
+func (s *Store) RecordUsageLedger(ctx context.Context, platform, chatID, model string, tokens *UsageTokens, at time.Time) error {
+	if tokens == nil {
+		return nil
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	deref := func(p *int64) int64 {
+		if p == nil || *p < 0 {
+			return 0
+		}
+		return *p
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO usage_ledger (created_ms, platform, chat_id, model, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, at.UnixMilli(), platform, chatID, strings.TrimSpace(model),
+		deref(tokens.InputTokens),
+		deref(tokens.CachedInputTokens),
+		deref(tokens.OutputTokens),
+		deref(tokens.ReasoningOutputTokens),
+	); err != nil {
+		return err
+	}
+	cutoffMS := at.Add(-95 * 24 * time.Hour).UnixMilli()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM usage_ledger WHERE created_ms < ?`, cutoffMS)
+	return err
 }
 
 // SummarizeUsageLedger aggregates recorded local CLI token consumption for Today, Last 7 Days, and Last 30 Days.
@@ -1017,12 +1044,16 @@ func (s *Store) AddTask(ctx context.Context, t Task) (int64, error) {
 		t.TargetPlatform, t.TargetChatID, t.TargetThreadID, t.TargetLabel, goals,
 	)
 	goalsJSON := MarshalTaskGoals(goals)
+	mode := NormalizeTaskMode(t.Mode)
+	if strings.TrimSpace(t.Script) != "" {
+		mode = TaskModeRemind
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, target_platform, target_chat_id, target_thread_id, target_label, target_goals)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO tasks (platform, chat_id, user_id, spec, prompt, summary, next_run, created_at, script, mode, target_platform, target_chat_id, target_thread_id, target_label, target_goals)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, t.Platform, t.ChatID, t.UserID, t.Spec, t.Prompt, t.Summary,
 		t.NextRun.UTC().Format(runLayout), time.Now().UTC().Format(time.RFC3339Nano),
-		t.Script, targetPlat, targetChatID, targetThreadID, targetLabel, goalsJSON)
+		t.Script, mode, targetPlat, targetChatID, targetThreadID, targetLabel, goalsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("save task: %w", err)
 	}
@@ -1141,7 +1172,30 @@ func (s *Store) UpdateTask(ctx context.Context, id int64, spec, prompt, summary 
 
 // SetTaskScript binds (or with an empty path, unbinds) a local script to an existing task.
 func (s *Store) SetTaskScript(ctx context.Context, id int64, script string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET script = ? WHERE id = ?`, script, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE tasks SET script = ?, mode = CASE WHEN ? != '' THEN '' ELSE mode END WHERE id = ?`, script, script, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// SetTaskMode updates a task's execution mode ("ai" or "") and optionally its prompt when enabling AI mode.
+func (s *Store) SetTaskMode(ctx context.Context, id int64, mode, prompt string) (bool, error) {
+	norm := NormalizeTaskMode(mode)
+	var (
+		res sql.Result
+		err error
+	)
+	if norm == TaskModeAI {
+		if trimmed := strings.TrimSpace(prompt); trimmed != "" {
+			res, err = s.db.ExecContext(ctx, `UPDATE tasks SET mode = ?, script = '', prompt = ? WHERE id = ?`, norm, trimmed, id)
+		} else {
+			res, err = s.db.ExecContext(ctx, `UPDATE tasks SET mode = ?, script = '' WHERE id = ?`, norm, id)
+		}
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE tasks SET mode = '' WHERE id = ?`, id)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1892,7 +1946,7 @@ func (s *Store) KnownChats(ctx context.Context, platform string) ([]string, erro
 
 func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, target_platform, target_chat_id, target_thread_id, target_label, target_goals FROM tasks `+clause,
+		`SELECT id, platform, chat_id, user_id, spec, prompt, summary, next_run, paused, script, mode, target_platform, target_chat_id, target_thread_id, target_label, target_goals FROM tasks `+clause,
 		args...,
 	)
 	if err != nil {
@@ -1907,11 +1961,12 @@ func (s *Store) queryTasks(ctx context.Context, clause string, args ...any) ([]T
 		var rawGoals string
 		if err := rows.Scan(
 			&t.ID, &t.Platform, &t.ChatID, &t.UserID, &t.Spec, &t.Prompt, &t.Summary,
-			&next, &paused, &t.Script, &t.TargetPlatform, &t.TargetChatID, &t.TargetThreadID, &t.TargetLabel, &rawGoals,
+			&next, &paused, &t.Script, &t.Mode, &t.TargetPlatform, &t.TargetChatID, &t.TargetThreadID, &t.TargetLabel, &rawGoals,
 		); err != nil {
 			return nil, err
 		}
 		t.Paused = paused != 0
+		t.Mode = NormalizeTaskMode(t.Mode)
 		t.TargetGoals = UnmarshalTaskGoals(rawGoals)
 		t.NextRun, err = time.Parse(runLayout, next)
 		if err != nil {

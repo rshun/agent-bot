@@ -1329,3 +1329,230 @@ func TestNaturalTaskCreateAndModifyWithAntigravityEngine(t *testing.T) {
 		t.Fatalf("expected all-platform task created with target_platform=none, got %q", got[2])
 	}
 }
+
+func TestTaskAIModeOptInAndExecution(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("disabled by default rejects create and execution while allowing unbind", func(t *testing.T) {
+		svc, engine, sent := taskService(t, dailyNews)
+		svc.AllowTaskAI = false
+
+		rec := &recorder{}
+		say(svc, rec, "/task ai 0 7,12,17 * * *")
+		got := rec.wait(t, 1)
+		if !strings.Contains(got[0], "ALLOW_TASK_AI=false") {
+			t.Fatalf("expected disabled warning, got %q", got[0])
+		}
+		if tasks, _ := svc.Store.AllTasks(ctx); len(tasks) != 0 {
+			t.Fatalf("expected no task created when AllowTaskAI=false, got %#v", tasks)
+		}
+
+		// Even if an AI task already exists in DB, RunTaskByID and /task run must not call the model.
+		runAt := time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone)
+		id, err := svc.Store.AddTask(ctx, store.Task{
+			Platform: "telegram",
+			ChatID:   "9",
+			UserID:   "1",
+			Spec:     `{"kind":"cron","cron":"0 9 * * *"}`,
+			Prompt:   "hi",
+			Summary:  "Cron (0 9 * * *)：hi",
+			NextRun:  runAt,
+			Mode:     store.TaskModeAI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.Now = func() time.Time { return runAt }
+		if err := svc.RunTaskByID(ctx, id); err != nil {
+			t.Fatalf("RunTaskByID: %v", err)
+		}
+		pushed := sent.wait(t, 1)
+		if !strings.Contains(pushed[0], "未开启 ALLOW_TASK_AI=true") {
+			t.Fatalf("expected skipped notice, got %q", pushed[0])
+		}
+		say(svc, rec, fmt.Sprintf("/task run %d", id))
+		got = rec.wait(t, 2)
+		if !strings.Contains(got[1], "未开启 ALLOW_TASK_AI=true") {
+			t.Fatalf("expected /task run skipped notice, got %q", got[1])
+		}
+		engine.mu.Lock()
+		callCount := len(engine.calls)
+		engine.mu.Unlock()
+		if callCount != 0 {
+			t.Fatalf("expected 0 Engine.Reply calls when AllowTaskAI=false, got %d", callCount)
+		}
+
+		// Unbind remains available even when AllowTaskAI=false.
+		say(svc, rec, fmt.Sprintf("/task ai unbind %d", id))
+		got = rec.wait(t, 3)
+		if !strings.Contains(got[2], "恢复为静态定时提醒") {
+			t.Fatalf("expected unbind success, got %q", got[2])
+		}
+		updated, _, _ := svc.Store.TaskByID(ctx, id)
+		if updated.Mode != store.TaskModeRemind {
+			t.Fatalf("expected mode cleared after unbind, got %#v", updated)
+		}
+	})
+
+	t.Run("enabled supports cron, natural language, bind/unbind, list marker, and minimal ephemeral run", func(t *testing.T) {
+		svc, engine, sent := taskService(t, `{"action":"create","kind":"daily","time":"07:00","times":["07:00","12:00","17:00"],"prompt":"","summary":"每天 07:00/12:00/17:00：触发一次"}`)
+		svc.AllowTaskAI = true
+		if err := svc.Store.SetSession(ctx, "telegram", "9", "main-chat-session"); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Store.SetModel(ctx, "telegram", "9", "gpt-5.4"); err != nil {
+			t.Fatal(err)
+		}
+		inTok, outTok := int64(15), int64(3)
+		engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+			if opts.JSONSchema != "" {
+				return engpkg.HeadlessResult{
+					SessionID:  opts.SessionID,
+					Structured: json.RawMessage(`{"action":"create","kind":"daily","time":"07:00","times":["07:00","12:00","17:00"],"prompt":"","summary":"每天 07:00/12:00/17:00：触发一次"}`),
+				}, nil
+			}
+			return engpkg.HeadlessResult{
+				Text:      "OK",
+				SessionID: opts.SessionID,
+				Usage:     &store.UsageTokens{InputTokens: &inTok, OutputTokens: &outTok},
+			}, nil
+		}
+
+		rec := &recorder{}
+		// 1. Cron with omitted prompt defaults to "hi".
+		say(svc, rec, "/task ai -p tg 0 7,12,17 * * *")
+		got := rec.wait(t, 1)
+		if !strings.Contains(got[0], "已创建 #1") || !strings.Contains(got[0], "内容：hi") || !strings.Contains(got[0], "仅推送 Telegram") {
+			t.Fatalf("unexpected cron ai create reply: %q", got[0])
+		}
+		t1, ok, _ := svc.Store.TaskByID(ctx, 1)
+		if !ok || t1.Mode != store.TaskModeAI || t1.Prompt != "hi" || t1.TargetPlatform != platform.Telegram {
+			t.Fatalf("unexpected task #1: %#v", t1)
+		}
+
+		// 2. Reject over-long prompt (> 200 runes).
+		tooLong := strings.Repeat("a", 201)
+		say(svc, rec, "/task ai 0 8 * * * "+tooLong)
+		got = rec.wait(t, 2)
+		if !strings.Contains(got[1], "最多 200 字") {
+			t.Fatalf("expected length rejection, got %q", got[1])
+		}
+
+		// 3. Natural language /task ai with empty parsed prompt falls back to "hi".
+		say(svc, rec, "/task ai 每天7点、12点、17点触发一次")
+		got = rec.wait(t, 3)
+		if !strings.Contains(got[2], "已创建 #2") || !strings.Contains(got[2], "内容：hi") {
+			t.Fatalf("unexpected natural ai create reply: %q", got[2])
+		}
+
+		// 4. /task list displays 🤖 marker.
+		say(svc, rec, "/task list")
+		got = rec.wait(t, 4)
+		if !strings.Contains(got[3], "#1 🤖") || !strings.Contains(got[3], "#2 🤖") {
+			t.Fatalf("expected 🤖 markers in /task list, got %q", got[3])
+		}
+
+		// 5. RunTaskByID executes minimal ephemeral read-only single-turn call and records usage without touching main session.
+		svc.Now = func() time.Time { return t1.NextRun }
+		if err := svc.RunTaskByID(ctx, 1); err != nil {
+			t.Fatalf("RunTaskByID(1): %v", err)
+		}
+		pushed := sent.wait(t, 1)
+		if !strings.Contains(pushed[0], "⏰ 定时任务 #1") || !strings.Contains(pushed[0], "🤖 模型：gpt-5.4") || !strings.Contains(pushed[0], "OK") || !strings.Contains(pushed[0], "输入 15 / 输出 3") {
+			t.Fatalf("unexpected pushed AI task output: %q", pushed[0])
+		}
+
+		// 6. /task run 1 also runs AI mode.
+		say(svc, rec, "/task run 1")
+		got = rec.wait(t, 5)
+		if !strings.Contains(got[4], "🤖 模型：gpt-5.4") || !strings.Contains(got[4], "OK") {
+			t.Fatalf("unexpected /task run AI output: %q", got[4])
+		}
+
+		engine.mu.Lock()
+		calls := append([]engpkg.ReplyOptions(nil), engine.calls...)
+		engine.mu.Unlock()
+		// calls[0] was natural language parse; calls[1] (RunTaskByID) and calls[2] (/task run) are AI runs.
+		if len(calls) != 3 {
+			t.Fatalf("expected 3 engine calls total, got %d", len(calls))
+		}
+		for _, idx := range []int{1, 2} {
+			c := calls[idx]
+			if !c.NewSession || !c.Ephemeral || c.MaxTurns != 1 || c.Prompt != "hi" || c.Model != "gpt-5.4" {
+				t.Fatalf("call[%d] unexpected core opts: %#v", idx, c)
+			}
+			if c.WebSearch || c.FileTools || c.ShellTools || c.Actions || c.ScheduledTask {
+				t.Fatalf("call[%d] expected all tools/actions/ScheduledTask disabled: %#v", idx, c)
+			}
+		}
+
+		chat, _ := svc.Store.Chat(ctx, "telegram", "9")
+		if chat.SessionID != "main-chat-session" || chat.LastUsage != nil {
+			t.Fatalf("AI task execution mutated main chat session or last_usage: %#v", chat)
+		}
+		ledger, err := svc.Store.SummarizeUsageLedger(ctx, t1.NextRun, taskZone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ledger.Today.Turns != 2 || ledger.Today.InputTokens != 30 || ledger.Today.OutputTokens != 6 {
+			t.Fatalf("expected 2 AI task runs recorded in usage ledger, got %+v", ledger)
+		}
+
+		// 7. Bind a static reminder task to AI mode and back.
+		say(svc, rec, "/task cron 30 8 * * * 喝水提醒")
+		got = rec.wait(t, 6)
+		if !strings.Contains(got[5], "已创建 #3") {
+			t.Fatalf("expected #3 created, got %q", got[5])
+		}
+		say(svc, rec, "/task ai bind 3 hello")
+		got = rec.wait(t, 7)
+		if !strings.Contains(got[6], "切换为 AI 极简任务") || !strings.Contains(got[6], "内容：hello") {
+			t.Fatalf("expected bind confirmation, got %q", got[6])
+		}
+		t3, _, _ := svc.Store.TaskByID(ctx, 3)
+		if t3.Mode != store.TaskModeAI || t3.Prompt != "hello" {
+			t.Fatalf("unexpected bound task #3: %#v", t3)
+		}
+		say(svc, rec, "/task ai unbind 3")
+		got = rec.wait(t, 8)
+		if !strings.Contains(got[7], "恢复为静态定时提醒") {
+			t.Fatalf("expected unbind confirmation, got %q", got[7])
+		}
+	})
+
+	t.Run("429 rate limit error never retries or falls back", func(t *testing.T) {
+		svc, engine, sent := taskService(t, dailyNews)
+		svc.AllowTaskAI = true
+		engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+			return engpkg.HeadlessResult{}, errors.New("429 too many requests")
+		}
+		runAt := time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone)
+		id, err := svc.Store.AddTask(ctx, store.Task{
+			Platform: "telegram",
+			ChatID:   "9",
+			UserID:   "1",
+			Spec:     `{"kind":"cron","cron":"0 9 * * *"}`,
+			Prompt:   "hi",
+			Summary:  "Cron (0 9 * * *)：hi",
+			NextRun:  runAt,
+			Mode:     store.TaskModeAI,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.Now = func() time.Time { return runAt }
+		if err := svc.RunTaskByID(ctx, id); err != nil {
+			t.Fatalf("RunTaskByID: %v", err)
+		}
+		engine.mu.Lock()
+		callCount := len(engine.calls)
+		engine.mu.Unlock()
+		if callCount != 1 {
+			t.Fatalf("expected strictly 1 attempt on 429 error (no fallback retry), got %d", callCount)
+		}
+		pushed := sent.wait(t, 1)
+		if !strings.Contains(pushed[0], "模型调用失败") {
+			t.Fatalf("expected failure alert pushed, got %q", pushed[0])
+		}
+	})
+}
