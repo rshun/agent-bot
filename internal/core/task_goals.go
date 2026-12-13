@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	goalLiveDiscoverTimeout = 4 * time.Second
+	goalLiveDiscoverTimeout = 8 * time.Second
 	goalSinglePageMax       = 8
 	goalMultiPageSize       = 6
 )
@@ -87,8 +88,10 @@ func formatGoalShortButton(g store.TaskGoal) string {
 	}
 	plat := shortPlatformName(g.Platform)
 	label := strings.TrimLeft(strings.TrimSpace(g.Label), "#＃")
-	if _, topicPart, ok := strings.Cut(label, " / #"); ok && strings.TrimSpace(topicPart) != "" {
-		label = "#" + strings.TrimSpace(topicPart)
+	if idx := strings.LastIndex(label, " / #"); idx >= 0 {
+		if topicPart := strings.TrimSpace(label[idx+len(" / #"):]); topicPart != "" {
+			label = "#" + topicPart
+		}
 	}
 	if label == "" {
 		if g.ThreadID != "" {
@@ -98,6 +101,115 @@ func formatGoalShortButton(g store.TaskGoal) string {
 		}
 	}
 	return "📢 " + plat + "·" + label
+}
+
+func isFallbackChannelLabel(label, chatID, threadID string) bool {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" {
+		return true
+	}
+	cid := strings.TrimSpace(chatID)
+	tid := strings.TrimSpace(threadID)
+	if cid != "" && (trimmed == cid || trimmed == "群聊 "+cid || trimmed == "群聊"+cid) {
+		return true
+	}
+	if tid != "" && (trimmed == tid || trimmed == "话题#"+tid || trimmed == "话题"+tid || trimmed == "#"+tid) {
+		return true
+	}
+	return false
+}
+
+func shouldReplaceGoalLabel(existingLabel, incomingLabel, chatID, threadID string) bool {
+	incoming := strings.TrimSpace(incomingLabel)
+	if isFallbackChannelLabel(incoming, chatID, threadID) {
+		return false
+	}
+	existing := strings.TrimSpace(existingLabel)
+	if isFallbackChannelLabel(existing, chatID, threadID) {
+		return true
+	}
+	existingHasScope := strings.Contains(existing, " / #")
+	incomingHasScope := strings.Contains(incoming, " / #")
+	if incomingHasScope != existingHasScope {
+		return incomingHasScope
+	}
+	return len([]rune(incoming)) > len([]rune(existing))
+}
+
+func upgradeGoalLabelsFromOptions(goals []store.TaskGoal, opts []goalOption) ([]store.TaskGoal, bool) {
+	if len(goals) == 0 || len(opts) == 0 {
+		return goals, false
+	}
+	byKey := make(map[string]string, len(opts))
+	for _, opt := range opts {
+		if opt.Goal.Kind == "channel" && !isFallbackChannelLabel(opt.Goal.Label, opt.Goal.ChatID, opt.Goal.ThreadID) {
+			byKey[opt.Goal.Key()] = opt.Goal.Label
+		}
+	}
+	out := append([]store.TaskGoal(nil), goals...)
+	changed := false
+	for i := range out {
+		g := &out[i]
+		if g.Kind != "channel" {
+			continue
+		}
+		if realLabel, ok := byKey[g.Key()]; ok && shouldReplaceGoalLabel(g.Label, realLabel, g.ChatID, g.ThreadID) {
+			g.Label = realLabel
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+func (s *Service) enrichStoredTaskGoals(ctx context.Context, goals []store.TaskGoal) []store.TaskGoal {
+	if len(goals) == 0 || s.Store == nil {
+		return goals
+	}
+	needsEnrich := false
+	for _, g := range goals {
+		if g.Kind == "channel" && isFallbackChannelLabel(g.Label, g.ChatID, g.ThreadID) {
+			needsEnrich = true
+			break
+		}
+	}
+	if !needsEnrich {
+		return goals
+	}
+	byKey := make(map[string]string)
+	if known, err := s.Store.KnownChannels(ctx, ""); err == nil {
+		for _, ch := range known {
+			label := buildChannelLabel(ch.ChatTitle, ch.TopicName, ch.ChatID, ch.ThreadID)
+			if isFallbackChannelLabel(label, ch.ChatID, ch.ThreadID) {
+				continue
+			}
+			key := (store.TaskGoal{Kind: "channel", Platform: ch.Platform, ChatID: ch.ChatID, ThreadID: ch.ThreadID}).Key()
+			if shouldReplaceGoalLabel(byKey[key], label, ch.ChatID, ch.ThreadID) {
+				byKey[key] = label
+			}
+		}
+	}
+	if dests, err := s.Store.Destinations(ctx); err == nil {
+		for _, d := range dests {
+			if isFallbackChannelLabel(d.DisplayName, d.ChatID, d.ThreadID) {
+				continue
+			}
+			key := (store.TaskGoal{Kind: "channel", Platform: d.Platform, ChatID: d.ChatID, ThreadID: d.ThreadID}).Key()
+			if shouldReplaceGoalLabel(byKey[key], d.DisplayName, d.ChatID, d.ThreadID) {
+				byKey[key] = d.DisplayName
+			}
+		}
+	}
+	out := append([]store.TaskGoal(nil), goals...)
+	for i := range out {
+		g := &out[i]
+		if g.Kind != "channel" {
+			continue
+		}
+		if realLabel, ok := byKey[g.Key()]; ok && shouldReplaceGoalLabel(g.Label, realLabel, g.ChatID, g.ThreadID) {
+			g.Label = realLabel
+		}
+	}
+	return out
 }
 
 func describeGoalsList(goals []store.TaskGoal) string {
@@ -253,8 +365,8 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 			}
 			return
 		}
-		if g.Label != "" && (existing.Goal.Label == "" || len([]rune(g.Label)) > len([]rune(existing.Goal.Label))) {
-			existing.Goal.Label = g.Label
+		if shouldReplaceGoalLabel(existing.Goal.Label, g.Label, g.ChatID, g.ThreadID) {
+			existing.Goal.Label = strings.TrimSpace(g.Label)
 			existing.Label = formatGoalLabel(existing.Goal)
 			existing.Short = formatGoalShortButton(existing.Goal)
 		}
@@ -273,6 +385,7 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 	}
 
 	// 2. Optionally query live Platform ChannelLister APIs (Discord/Slack/Feishu/TG getChat+topics).
+	liveListed := make(map[string]bool)
 	if refreshLive {
 		for _, plat := range s.configuredPlatformsOrder() {
 			lister, ok := s.Senders[plat].(platform.ChannelLister)
@@ -284,7 +397,11 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 			items, err := lister.ListChannels(lCtx, allowed)
 			cancel()
 			if err != nil {
+				slog.Warn("list channels for /task goal failed", "platform", plat, "err", safeErr(err))
 				continue
+			}
+			if len(items) > 0 {
+				liveListed[plat] = true
 			}
 			for _, item := range items {
 				p := strings.ToLower(strings.TrimSpace(item.Platform))
@@ -349,6 +466,11 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 	// 5. Fallback entries from static AllowedGroups and GroupBus when not yet seen in known_channels.
 	for plat, groups := range s.AllowedGroups {
 		if len(s.Senders) > 0 && s.Senders[plat] == nil {
+			continue
+		}
+		// Discord DISCORD_ALLOWED_GROUP_IDS may hold Guild IDs or category IDs rather than sendable channels;
+		// when live ListChannels already returned Discord channels, skip unverified raw IDs here.
+		if plat == platform.Discord && liveListed[plat] {
 			continue
 		}
 		for rawID := range groups {
@@ -466,6 +588,12 @@ func (s *Service) taskGoalCommand(ctx context.Context, in platform.Inbound, arg 
 
 	if !hasRest {
 		opts := s.discoverTaskGoalOptions(ctx, current, true)
+		if upgraded, changed := upgradeGoalLabelsFromOptions(current, opts); changed {
+			current = upgraded
+			if !isDefaultScope || s.isAdminInbound(in) {
+				_ = s.saveTaskGoalsScope(ctx, isDefaultScope, taskID, current)
+			}
+		}
 		text, btns := s.renderTaskGoalPanel(in, isDefaultScope, task, scopeCmd, current, opts, 1, "")
 		return text, btns, nil
 	}
@@ -482,6 +610,12 @@ func (s *Service) taskGoalCommand(ctx context.Context, in platform.Inbound, arg 
 			}
 		}
 		opts := s.discoverTaskGoalOptions(ctx, current, false)
+		if upgraded, changed := upgradeGoalLabelsFromOptions(current, opts); changed {
+			current = upgraded
+			if !isDefaultScope || s.isAdminInbound(in) {
+				_ = s.saveTaskGoalsScope(ctx, isDefaultScope, taskID, current)
+			}
+		}
 		text, btns := s.renderTaskGoalPanel(in, isDefaultScope, task, scopeCmd, current, opts, page, "")
 		return text, btns, nil
 
@@ -493,10 +627,23 @@ func (s *Service) taskGoalCommand(ctx context.Context, in platform.Inbound, arg 
 			}
 		}
 		opts := s.discoverTaskGoalOptions(ctx, current, true)
+		if upgraded, changed := upgradeGoalLabelsFromOptions(current, opts); changed {
+			current = upgraded
+			if !isDefaultScope || s.isAdminInbound(in) {
+				_ = s.saveTaskGoalsScope(ctx, isDefaultScope, taskID, current)
+			}
+		}
 		text, btns := s.renderTaskGoalPanel(in, isDefaultScope, task, scopeCmd, current, opts, page, "已刷新可用私聊与群/频道列表。")
 		return text, btns, nil
 
 	case "done":
+		opts := s.discoverTaskGoalOptions(ctx, current, false)
+		if upgraded, changed := upgradeGoalLabelsFromOptions(current, opts); changed {
+			current = upgraded
+			if !isDefaultScope || s.isAdminInbound(in) {
+				_ = s.saveTaskGoalsScope(ctx, isDefaultScope, taskID, current)
+			}
+		}
 		return renderTaskGoalDone(isDefaultScope, task, current), nil, nil
 
 	case "all":
@@ -547,6 +694,7 @@ func (s *Service) taskGoalCommand(ctx context.Context, in platform.Inbound, arg 
 			return text, btns, nil
 		}
 		updated, added := toggleGoalInList(current, matched.Goal)
+		updated, _ = upgradeGoalLabelsFromOptions(updated, opts)
 		if err := s.saveTaskGoalsScope(ctx, isDefaultScope, taskID, updated); err != nil {
 			return "", nil, err
 		}
@@ -583,6 +731,7 @@ func (s *Service) renderTaskGoalOverview(ctx context.Context) (string, [][]platf
 	if err != nil {
 		return "", nil, err
 	}
+	defaults = s.enrichStoredTaskGoals(ctx, defaults)
 	tasks, err := s.Store.AllTasks(ctx)
 	if err != nil {
 		return "", nil, err
@@ -598,7 +747,11 @@ func (s *Service) renderTaskGoalOverview(ctx context.Context) (string, [][]platf
 	}
 	b.WriteString("\n请选择要设置目标的任务：\n")
 	for _, t := range tasks {
-		fmt.Fprintf(&b, "• #%d %s → %s\n", t.ID, t.Summary, describeTaskDestination(t))
+		tView := t
+		if goals := effectiveTaskGoals(t); len(goals) > 0 {
+			tView.TargetGoals = s.enrichStoredTaskGoals(ctx, goals)
+		}
+		fmt.Fprintf(&b, "• #%d %s → %s\n", t.ID, t.Summary, describeTaskDestination(tView))
 	}
 	rows := [][]platform.Button{{
 		{Label: "⚙️ 设置默认推送目标", Command: "/task goal default", Style: platform.ButtonPrimary},
@@ -739,7 +892,7 @@ func (s *Service) renderTaskGoalPanel(in platform.Inbound, isDefault bool, task 
 			style = platform.ButtonSuccess
 		}
 		btn := platform.Button{
-			Label:   prefix + shortButtonTitle(opt.Short, 22),
+			Label:   prefix + shortButtonTitle(opt.Short, 28),
 			Command: fmt.Sprintf("/task goal %s t %s %d", scopeCmd, opt.Token, curPage),
 			Style:   style,
 		}

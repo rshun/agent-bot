@@ -12,6 +12,7 @@ import (
 
 	engpkg "github.com/rshun/agent-bot/internal/engine"
 	"github.com/rshun/agent-bot/internal/platform"
+	"github.com/rshun/agent-bot/internal/store"
 )
 
 type goalRecorder struct {
@@ -377,5 +378,135 @@ func TestTaskGoalDefaultInheritanceAndTextModeAndPagination(t *testing.T) {
 	dcMirrored, _ := dcRec.waitSent(t, 2)
 	if len(dcMirrored) != 2 {
 		t.Fatalf("expected 2 Discord channel deliveries from /task run 1, got %#v", dcMirrored)
+	}
+}
+
+func TestDiscordSnowflakeIDDoesNotOverwriteChannelNameAndSelfHeals(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+
+	const (
+		opsSnowflake    = "1482910482910482910"
+		threadSnowflake = "1482910482910482999"
+		guildSnowflake  = "1482910482910482000"
+	)
+
+	dcRec := &goalRecorder{
+		channels: []platform.ChannelInfo{
+			{Platform: platform.Discord, ChatID: opsSnowflake, ChatTitle: "MyServer", TopicName: "ops"},
+			{Platform: platform.Discord, ChatID: threadSnowflake, ChatTitle: "MyServer / #general", TopicName: "release-thread"},
+		},
+	}
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Discord: {"dc_u1": {}},
+	}
+	// Configure both a 19-digit channel Snowflake ID and a raw 19-digit Guild ID in AllowedGroups.
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Discord: {opsSnowflake: {}, guildSnowflake: {}},
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Discord: dcRec,
+	}
+
+	// Pre-populate a task whose saved goal carries a stale 22-rune fallback label ("群聊 <19-digit-id>").
+	taskID, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Discord,
+		ChatID:   "dm-u1",
+		UserID:   "dc_u1",
+		Spec:     `{"kind":"daily","time":"09:00"}`,
+		Prompt:   "check discord",
+		Summary:  "每天 09:00：check discord",
+		NextRun:  taskNow.Add(time.Hour),
+		TargetGoals: []store.TaskGoal{{
+			Kind:     "channel",
+			Platform: platform.Discord,
+			ChatID:   opsSnowflake,
+			Label:    "群聊 " + opsSnowflake,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+
+	// 1. Check nested Discord thread button formatting.
+	nestedShort := formatGoalShortButton(store.TaskGoal{
+		Kind:     "channel",
+		Platform: platform.Discord,
+		ChatID:   threadSnowflake,
+		Label:    "MyServer / #general / #release-thread",
+	})
+	if nestedShort != "📢 Discord·#release-thread" {
+		t.Fatalf("expected nested thread button label 📢 Discord·#release-thread, got %q", nestedShort)
+	}
+
+	// 2. Open `/task goal 1`: real channel names must NOT be overwritten by "群聊 <19-digit-id>",
+	//    raw guild ID must NOT appear as a bogus channel, and saved task label must self-heal in SQLite!
+	dmOut := &goalRecorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "dm-u1", UserID: "dc_u1",
+		Text: fmt.Sprintf("/task goal %d", taskID), TextMessage: true,
+	}, dmOut)
+	msgs, btns := dmOut.waitSent(t, 1)
+	panel := msgs[0].text
+	if !strings.Contains(panel, "MyServer / #ops") {
+		t.Fatalf("expected real channel name MyServer / #ops in panel:\n%s", panel)
+	}
+	if strings.Contains(panel, "群聊 "+opsSnowflake) {
+		t.Fatalf("stale fallback label 群聊 %s must not overwrite real channel name:\n%s", opsSnowflake, panel)
+	}
+	if strings.Contains(panel, guildSnowflake) {
+		t.Fatalf("raw guild ID %s must not appear as a channel entry:\n%s", guildSnowflake, panel)
+	}
+	if _, ok := findButtonByLabelContains(btns[0], "#release-thread"); !ok {
+		t.Fatalf("expected #release-thread button in %#v", btns[0])
+	}
+
+	healed, ok, err := svc.Store.TaskByID(ctx, taskID)
+	if err != nil || !ok || len(healed.TargetGoals) != 1 || healed.TargetGoals[0].Label != "MyServer / #ops" {
+		t.Fatalf("expected pre-saved task label to self-heal in SQLite, got %#v (err=%v)", healed.TargetGoals, err)
+	}
+	dmOut.reset()
+
+	// 3. Even if a stale fallback task exists before `/task goal` is opened, `/task list` and `/task goal` overview
+	//    enrich from KnownChannels and show real channel names instead of raw IDs.
+	task2ID, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Discord,
+		ChatID:   "dm-u1",
+		UserID:   "dc_u1",
+		Spec:     `{"kind":"daily","time":"10:00"}`,
+		Prompt:   "second task",
+		Summary:  "每天 10:00：second task",
+		NextRun:  taskNow.Add(2 * time.Hour),
+		TargetGoals: []store.TaskGoal{{
+			Kind:     "channel",
+			Platform: platform.Discord,
+			ChatID:   threadSnowflake,
+			Label:    "群聊 " + threadSnowflake,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AddTask #2: %v", err)
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "dm-u1", UserID: "dc_u1",
+		Text: "/task list", TextMessage: true,
+	}, dmOut)
+	listMsgs, _ := dmOut.waitSent(t, 1)
+	if !strings.Contains(listMsgs[0].text, fmt.Sprintf("#%d [Discord · MyServer / #general / #release-thread]", task2ID)) {
+		t.Fatalf("expected /task list to enrich stale label from KnownChannels, got:\n%s", listMsgs[0].text)
+	}
+	dmOut.reset()
+
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Discord, ChatID: "dm-u1", UserID: "dc_u1",
+		Text: "/task goal", TextMessage: true,
+	}, dmOut)
+	ovMsgs, _ := dmOut.waitSent(t, 1)
+	if !strings.Contains(ovMsgs[0].text, "MyServer / #general / #release-thread") || strings.Contains(ovMsgs[0].text, "群聊 "+threadSnowflake) {
+		t.Fatalf("expected /task goal overview to enrich stale label, got:\n%s", ovMsgs[0].text)
 	}
 }

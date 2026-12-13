@@ -470,7 +470,7 @@ func (b *Bot) enrichThreadMeta(in *platform.Inbound) {
 		in.ParentChatID = strings.TrimSpace(ch.ParentID)
 		in.TopicName = strings.TrimSpace(ch.Name)
 		if ch.ParentID != "" {
-			if parent, ok := b.lookupDiscordChannel(ch.ParentID); ok && strings.TrimSpace(parent.Name) != "" {
+			if parent, ok := b.lookupDiscordChannel(b.context(), ch.ParentID); ok && strings.TrimSpace(parent.Name) != "" {
 				in.ChatTitle = strings.TrimSpace(parent.Name)
 			}
 		}
@@ -478,38 +478,44 @@ func (b *Bot) enrichThreadMeta(in *platform.Inbound) {
 		in.TopicName = strings.TrimSpace(ch.Name)
 	}
 	if in.ChatTitle == "" && ch.GuildID != "" {
-		if g := b.lookupDiscordGuild(ch.GuildID); g != nil && strings.TrimSpace(g.Name) != "" {
+		if g := b.lookupDiscordGuild(b.context(), ch.GuildID); g != nil && strings.TrimSpace(g.Name) != "" {
 			in.ChatTitle = strings.TrimSpace(g.Name)
 		}
 	}
 }
 
-func (b *Bot) lookupDiscordChannel(channelID string) (*discordgo.Channel, bool) {
+func (b *Bot) lookupDiscordChannel(ctx context.Context, channelID string) (*discordgo.Channel, bool) {
 	if b == nil || b.session == nil || channelID == "" {
 		return nil, false
+	}
+	if ctx == nil {
+		ctx = b.context()
 	}
 	if b.session.State != nil {
 		if ch, err := b.session.State.Channel(channelID); err == nil && ch != nil {
 			return ch, true
 		}
 	}
-	ch, err := b.session.Channel(channelID, discordgo.WithContext(b.context()))
+	ch, err := b.session.Channel(channelID, discordgo.WithContext(ctx))
 	if err != nil || ch == nil {
 		return nil, false
 	}
 	return ch, true
 }
 
-func (b *Bot) lookupDiscordGuild(guildID string) *discordgo.Guild {
+func (b *Bot) lookupDiscordGuild(ctx context.Context, guildID string) *discordgo.Guild {
 	if b == nil || b.session == nil || guildID == "" {
 		return nil
+	}
+	if ctx == nil {
+		ctx = b.context()
 	}
 	if b.session.State != nil {
 		if g, err := b.session.State.Guild(guildID); err == nil && g != nil {
 			return g
 		}
 	}
-	g, err := b.session.Guild(guildID, discordgo.WithContext(b.context()))
+	g, err := b.session.Guild(guildID, discordgo.WithContext(ctx))
 	if err != nil {
 		return nil
 	}
@@ -537,6 +543,9 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 	if !b.allowGroups && len(allowedGroupIDs) == 0 {
 		return nil, nil
 	}
+	if ctx == nil {
+		ctx = b.context()
+	}
 	allowAll := false
 	allowedSet := make(map[string]bool)
 	var explicitIDs []string
@@ -558,8 +567,16 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 	seen := make(map[string]bool)
 	var out []platform.ChannelInfo
 	guildTitles := make(map[string]string)
+	knownGuildIDs := make(map[string]bool)
+	channelNames := make(map[string]string)
 	addChannel := func(ch *discordgo.Channel, guildName string) {
-		if ch == nil || ch.ID == "" || !isSendableDiscordChannelType(ch.Type) {
+		if ch == nil || ch.ID == "" {
+			return
+		}
+		if name := strings.TrimSpace(ch.Name); name != "" {
+			channelNames[ch.ID] = name
+		}
+		if !isSendableDiscordChannelType(ch.Type) {
 			return
 		}
 		if !allowAll && len(allowedSet) > 0 && !allowedSet[ch.ID] && !allowedSet[ch.ParentID] && !allowedSet[ch.GuildID] {
@@ -573,7 +590,7 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 		if chatTitle == "" && ch.GuildID != "" {
 			if cached, ok := guildTitles[ch.GuildID]; ok {
 				chatTitle = cached
-			} else if g := b.lookupDiscordGuild(ch.GuildID); g != nil {
+			} else if g := b.lookupDiscordGuild(ctx, ch.GuildID); g != nil {
 				chatTitle = strings.TrimSpace(g.Name)
 				guildTitles[ch.GuildID] = chatTitle
 			}
@@ -582,11 +599,20 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 		if ch.IsThread() {
 			parentID = strings.TrimSpace(ch.ParentID)
 			if parentID != "" {
-				if parent, ok := b.lookupDiscordChannel(parentID); ok && strings.TrimSpace(parent.Name) != "" {
+				parentName := strings.TrimSpace(channelNames[parentID])
+				if parentName == "" {
+					if parent, ok := b.lookupDiscordChannel(ctx, parentID); ok {
+						parentName = strings.TrimSpace(parent.Name)
+						if parentName != "" {
+							channelNames[parentID] = parentName
+						}
+					}
+				}
+				if parentName != "" {
 					if chatTitle != "" {
-						chatTitle = chatTitle + " / #" + strings.TrimSpace(parent.Name)
+						chatTitle = chatTitle + " / #" + parentName
 					} else {
-						chatTitle = "#" + strings.TrimSpace(parent.Name)
+						chatTitle = "#" + parentName
 					}
 				}
 			}
@@ -599,14 +625,6 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 			ParentChatID: parentID,
 		})
 	}
-	for _, id := range explicitIDs {
-		if ctx.Err() != nil {
-			break
-		}
-		if ch, err := b.session.Channel(id, discordgo.WithContext(ctx)); err == nil && ch != nil {
-			addChannel(ch, "")
-		}
-	}
 	guilds, err := b.session.UserGuilds(50, "", "", false, discordgo.WithContext(ctx))
 	if err == nil {
 		for _, ug := range guilds {
@@ -616,8 +634,14 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 			if ug == nil || ug.ID == "" {
 				continue
 			}
+			knownGuildIDs[ug.ID] = true
 			guildTitles[ug.ID] = strings.TrimSpace(ug.Name)
 			if chs, cErr := b.session.GuildChannels(ug.ID, discordgo.WithContext(ctx)); cErr == nil {
+				for _, ch := range chs {
+					if ch != nil && ch.ID != "" && strings.TrimSpace(ch.Name) != "" {
+						channelNames[ch.ID] = strings.TrimSpace(ch.Name)
+					}
+				}
 				for _, ch := range chs {
 					addChannel(ch, ug.Name)
 				}
@@ -627,6 +651,17 @@ func (b *Bot) ListChannels(ctx context.Context, allowedGroupIDs []string) ([]pla
 					addChannel(th, ug.Name)
 				}
 			}
+		}
+	}
+	for _, id := range explicitIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		if seen[id] || knownGuildIDs[id] {
+			continue
+		}
+		if ch, cErr := b.session.Channel(id, discordgo.WithContext(ctx)); cErr == nil && ch != nil {
+			addChannel(ch, "")
 		}
 	}
 	return out, nil
