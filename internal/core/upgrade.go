@@ -271,7 +271,7 @@ func (s *Service) upgradePanel(ctx context.Context, focus string) (string, [][]p
 				fmt.Fprintf(&b, "`%s` → 发现新版本 `%s` ⚠️（安装目录无写权限）\n", cliSt.Current, cliSt.Latest)
 			}
 		case cliSt.DirectUpdateReady:
-			fmt.Fprintf(&b, "当前 `%s`（内置自更新就绪：`%s`）\n", cliSt.Current, cliSt.Path)
+			fmt.Fprintf(&b, "当前 `%s`（未确认有新版本，可用 /upgrade cli 按需检查）\n", cliSt.Current)
 		default:
 			if !cliSt.Writable && cliSt.WriteHint != "" {
 				fmt.Fprintf(&b, "当前 `%s` ⚠️（安装目录无写权限）\n", cliSt.Current)
