@@ -363,7 +363,7 @@ func memoryListButtons(list []store.Memory) [][]platform.Button {
 func upgradeButtons(botSt upgrade.BotStatus, cliSt engine.CLIStatus, hasCLI bool, focus string, autoEnabled bool) [][]platform.Button {
 	var rows [][]platform.Button
 	botReady := (focus == "" || focus == "bot") && botSt.UpdateAvailable && botSt.Writable && botSt.Latest != ""
-	cliReady := (focus == "" || focus == "cli") && hasCLI && (cliSt.UpdateAvailable || cliSt.DirectUpdateReady) && cliSt.Writable
+	cliReady := (focus == "" || focus == "cli") && hasCLI && (cliSt.UpdateAvailable || (focus == "cli" && cliSt.DirectUpdateReady)) && cliSt.Writable
 
 	var actionRow []platform.Button
 	if botReady {
@@ -378,7 +378,7 @@ func upgradeButtons(botSt upgrade.BotStatus, cliSt engine.CLIStatus, hasCLI bool
 		})
 	}
 	if cliReady {
-		cliLabel := "🔄 更新 CLI"
+		cliLabel := "按需检查并安装（如有更新）"
 		if cliSt.Latest != "" {
 			cliLabel = fmt.Sprintf("⬆️ 升级 CLI (%s)", cliSt.Latest)
 		}

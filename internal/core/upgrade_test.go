@@ -105,6 +105,20 @@ func (f *fakeCLIUpgraderEngine) Models(context.Context) (engine.ModelList, error
 	return engine.ModelList{Names: []string{"gpt-5.4"}}, nil
 }
 
+func TestDirectUpdateCapabilityIsNotAnUpgrade(t *testing.T) {
+	st := engine.CLIStatus{Current: "1.5.30", DirectUpdateReady: true, Writable: true}
+	bot := upgrade.BotStatus{Latest: "v1.2.0", UpdateAvailable: true, Writable: true}
+	for _, auto := range []bool{false, true} {
+		panel := upgradeButtons(bot, st, true, "", auto)
+		if hasButtonCommand(panel, "/upgrade confirm cli") || hasButtonCommand(panel, "/upgrade confirm all v1.2.0") {
+			t.Fatal("unverified CLI upgrade advertised")
+		}
+		if !hasButtonCommand(upgradeButtons(bot, st, true, "cli", auto), "/upgrade confirm cli") {
+			t.Fatal("missing explicit manual check")
+		}
+	}
+}
+
 func TestUpgradeAdminAuthorization(t *testing.T) {
 	eng := &fakeCLIUpgraderEngine{
 		displayName: "Grok CLI",
