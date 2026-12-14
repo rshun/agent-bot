@@ -1124,6 +1124,13 @@ func (s *Store) SetNextRun(ctx context.Context, id int64, next time.Time) error 
 	return err
 }
 
+// SetTaskSpecAndNextRun updates a task's serialized schedule spec and next run time
+// without altering paused state, prompt, summary, or delivery targets.
+func (s *Store) SetTaskSpecAndNextRun(ctx context.Context, id int64, spec string, next time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET spec = ?, next_run = ? WHERE id = ?`, spec, next.UTC().Format(runLayout), id)
+	return err
+}
+
 // ClaimTaskRun atomically claims a due task run whose persisted row is still unpaused
 // and has next_run equal to expectedNextRun. When hasNext is true, next_run is advanced
 // to nextRun; otherwise the one-shot task row is deleted. It returns claimed = false if

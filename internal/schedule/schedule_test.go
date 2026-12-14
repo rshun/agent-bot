@@ -472,3 +472,79 @@ func TestNextMonthlyAndCron(t *testing.T) {
 		t.Fatal("expected minInterval rejection for */15 cron")
 	}
 }
+
+func TestSkipDatesNextAndMatchesRun(t *testing.T) {
+	// Monday 2026-12-14 21:00; skip Tuesday 2026-12-15 and Thursday 2026-12-17.
+	mon := time.Date(2026, 12, 14, 21, 0, 0, 0, loc)
+	s := Spec{
+		Kind:      "daily",
+		Times:     []string{"08:00", "20:00"},
+		SkipDates: []string{"20261217", "2026-12-15", "2026-12-15"},
+	}
+	norm, err := NormalizeSkipDates(s.SkipDates, loc)
+	if err != nil {
+		t.Fatalf("NormalizeSkipDates: %v", err)
+	}
+	if strings.Join(norm, ",") != "2026-12-15,2026-12-17" {
+		t.Fatalf("unexpected normalized dates: %#v", norm)
+	}
+	s.SkipDates = norm
+	if err := s.Validate(mon, loc, time.Hour); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// From Monday night, skips all Tuesday runs -> lands on Wednesday 08:00.
+	wedMorning := time.Date(2026, 12, 16, 8, 0, 0, 0, loc)
+	if got, ok := s.Next(mon, loc); !ok || !got.Equal(wedMorning) {
+		t.Fatalf("next after Monday = %v %v, want %v", got, ok, wedMorning)
+	}
+	// Wednesday 20:00 -> skips Thursday -> Friday 08:00.
+	wedNight := time.Date(2026, 12, 16, 20, 0, 0, 0, loc)
+	friMorning := time.Date(2026, 12, 18, 8, 0, 0, 0, loc)
+	if got, ok := s.Next(wedNight, loc); !ok || !got.Equal(friMorning) {
+		t.Fatalf("next after Wed night = %v %v, want %v", got, ok, friMorning)
+	}
+
+	// MatchesRun rejects skipped days even if nextRun is empty or aligned.
+	tueMorning := time.Date(2026, 12, 15, 8, 0, 0, 0, loc)
+	thuNight := time.Date(2026, 12, 17, 20, 0, 0, 0, loc)
+	if s.MatchesRun(tueMorning, time.Time{}, loc) {
+		t.Fatal("expected Tuesday to be rejected by MatchesRun")
+	}
+	if s.MatchesRun(thuNight, time.Time{}, loc) {
+		t.Fatal("expected Thursday to be rejected by MatchesRun")
+	}
+	if !s.MatchesRun(wedMorning, wedMorning, loc) {
+		t.Fatal("expected Wednesday to match MatchesRun")
+	}
+
+	// Cron and interval also skip configured dates.
+	c := Spec{Kind: "cron", Cron: "0 9 * * *", SkipDates: []string{"2026-12-15"}}
+	if got, ok := c.Next(mon, loc); !ok || !got.Equal(time.Date(2026, 12, 16, 9, 0, 0, 0, loc)) {
+		t.Fatalf("cron skip got %v %v", got, ok)
+	}
+	iv := Spec{Kind: "interval", EveryMinutes: 120, SkipDates: []string{"2026-12-15"}}
+	if got, ok := iv.Next(time.Date(2026, 12, 15, 22, 30, 0, 0, loc), loc); !ok || !got.Equal(time.Date(2026, 12, 16, 0, 30, 0, 0, loc)) {
+		t.Fatalf("interval skip got %v %v", got, ok)
+	}
+
+	// PruneSkipDates cleans past dates relative to today.
+	if !s.PruneSkipDates(wedMorning, loc) {
+		t.Fatal("expected PruneSkipDates on Wed to remove 2026-12-15")
+	}
+	if strings.Join(s.SkipDates, ",") != "2026-12-17" {
+		t.Fatalf("after prune on Wed got %#v", s.SkipDates)
+	}
+	if s.PruneSkipDates(wedMorning, loc) {
+		t.Fatal("second PruneSkipDates on same day should report false")
+	}
+	if !s.PruneSkipDates(friMorning, loc) || len(s.SkipDates) != 0 {
+		t.Fatalf("expected PruneSkipDates on Fri to clear all expired dates, got %#v", s.SkipDates)
+	}
+
+	// Decode accepts skip_dates and unskip action.
+	decoded, err := Decode(json.RawMessage(`{"action":"skip","task_id":2,"kind":"none","at":"","time":"","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","skip_dates":["20261215","2026-12-17"],"target_platform":"none","target_destination":"","prompt":"","summary":"","error":""}`), "")
+	if err != nil || decoded.Action != "skip" || strings.Join(decoded.SkipDates, ",") != "2026-12-15,2026-12-17" {
+		t.Fatalf("Decode skip_dates got %#v err=%v", decoded, err)
+	}
+}

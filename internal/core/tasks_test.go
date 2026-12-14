@@ -1666,3 +1666,121 @@ func TestTaskDestAndNaturalUpdateResolveKnownChannels(t *testing.T) {
 		t.Fatalf("expected delivery to topic -100778899#topic:42, got %#v", msgs)
 	}
 }
+
+func TestTaskSkipDatesNaturalCommandRunAndAutoPrune(t *testing.T) {
+	ctx := context.Background()
+	svc, engine, sent := taskService(t, dailyNews)
+	// Monday 2026-12-14 21:00 CST.
+	monNight := time.Date(2026, 12, 14, 21, 0, 0, 0, taskZone)
+	svc.Now = func() time.Time { return monNight }
+
+	id, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "9",
+		UserID:   "1",
+		Spec:     `{"kind":"daily","time":"03:00"}`,
+		Prompt:   "巡检通知",
+		Summary:  "每天 03:00：巡检通知",
+		NextRun:  time.Date(2026, 12, 15, 3, 0, 0, 0, taskZone),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Natural language: skip Tuesday (2026-12-15) and Thursday (2026-12-17).
+	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		return engpkg.HeadlessResult{
+			SessionID:  opts.SessionID,
+			Structured: json.RawMessage(`{"action":"skip","task_id":1,"kind":"none","at":"","time":"","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","skip_dates":["2026-12-15","2026-12-17"],"target_platform":"none","target_destination":"","prompt":"","summary":"","error":""}`),
+		}, nil
+	}
+	rec := &recorder{}
+	say(svc, rec, "任务1 本周二和周四暂停执行")
+	got1 := rec.wait(t, 1)[0]
+	if !strings.Contains(got1, "12-15、12-17") || !strings.Contains(got1, "12-16 03:00") {
+		t.Fatalf("unexpected natural skip_dates reply: %q", got1)
+	}
+
+	// `/task list` shows both skip dates and next run on Wednesday.
+	say(svc, rec, "/task list")
+	listMsg := rec.wait(t, 2)[1]
+	if !strings.Contains(listMsg, "下次 12-16 03:00；跳过 12-15、12-17") {
+		t.Fatalf("unexpected /task list skip display: %q", listMsg)
+	}
+
+	// 2. Tuesday 03:00 -> skipped (0 pushes).
+	svc.Now = func() time.Time { return time.Date(2026, 12, 15, 3, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	sent.mu.Lock()
+	if len(sent.msgs) != 0 {
+		t.Fatalf("expected 0 messages on skipped Tuesday, got %#v", sent.msgs)
+	}
+	sent.mu.Unlock()
+
+	// 3. Wednesday 03:00 -> executes, NextRun jumps over Thursday to Friday 12-18, and 2026-12-15 is auto-pruned.
+	svc.Now = func() time.Time { return time.Date(2026, 12, 16, 3, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	pushedWed := sent.wait(t, 1)
+	if len(pushedWed) != 1 || !strings.Contains(pushedWed[0], "巡检通知") {
+		t.Fatalf("expected Wednesday execution, got %#v", pushedWed)
+	}
+	tAfterWed, _, _ := svc.Store.TaskByID(ctx, id)
+	if !tAfterWed.NextRun.Equal(time.Date(2026, 12, 18, 3, 0, 0, 0, taskZone)) {
+		t.Fatalf("expected NextRun on Friday 12-18 03:00, got %v", tAfterWed.NextRun.In(taskZone))
+	}
+	var specAfterWed schedule.Spec
+	if err := json.Unmarshal([]byte(tAfterWed.Spec), &specAfterWed); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(specAfterWed.SkipDates, ",") != "2026-12-17" {
+		t.Fatalf("expected 2026-12-15 pruned leaving only 2026-12-17, got %#v", specAfterWed.SkipDates)
+	}
+
+	// 4. Thursday 03:00 -> skipped (still 1 message total).
+	svc.Now = func() time.Time { return time.Date(2026, 12, 17, 3, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	sent.mu.Lock()
+	if len(sent.msgs) != 1 {
+		t.Fatalf("expected Thursday skipped, got %#v", sent.msgs)
+	}
+	sent.mu.Unlock()
+
+	// 5. Friday 03:00 -> executes, 2026-12-17 pruned, SkipDates becomes empty.
+	svc.Now = func() time.Time { return time.Date(2026, 12, 18, 3, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	pushedFri := sent.wait(t, 2)
+	if len(pushedFri) != 2 {
+		t.Fatalf("expected Friday execution, got %#v", pushedFri)
+	}
+	tAfterFri, _, _ := svc.Store.TaskByID(ctx, id)
+	var specAfterFri schedule.Spec
+	_ = json.Unmarshal([]byte(tAfterFri.Spec), &specAfterFri)
+	if len(specAfterFri.SkipDates) != 0 {
+		t.Fatalf("expected all expired skip dates pruned on Friday, got %#v", specAfterFri.SkipDates)
+	}
+
+	// 6. Explicit `/task skip 1 <dates>` and `/task unskip 1 [date]`.
+	say(svc, rec, "/task skip 1 2026-12-22,2026-12-24")
+	gotCmdSkip := rec.wait(t, 3)[2]
+	if !strings.Contains(gotCmdSkip, "12-22、12-24") {
+		t.Fatalf("unexpected /task skip dates reply: %q", gotCmdSkip)
+	}
+	say(svc, rec, "/task unskip 1 2026-12-22")
+	gotUnskipOne := rec.wait(t, 4)[3]
+	if !strings.Contains(gotUnskipOne, "剩余跳过：12-24") {
+		t.Fatalf("unexpected /task unskip single date reply: %q", gotUnskipOne)
+	}
+	say(svc, rec, "/task unskip 1")
+	gotUnskipAll := rec.wait(t, 5)[4]
+	if !strings.Contains(gotUnskipAll, "已清空 #1") {
+		t.Fatalf("unexpected /task unskip all reply: %q", gotUnskipAll)
+	}
+}

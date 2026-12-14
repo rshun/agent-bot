@@ -41,8 +41,8 @@ const taskUsage = `用法：
     查看已登记的全部群/话题推送目的地
 /task platform 编号 <tg|dc|slack|feishu|dingtalk|all>
     （兼容保留）设置任务仅推送单平台私聊或恢复全平台私聊推送（all）
-/task pause 编号 / /task resume 编号 / /task skip 编号
-    暂停、恢复或跳过下次定时任务
+/task pause 编号 / /task resume 编号 / /task skip 编号 [日期1,日期2] / /task unskip 编号 [日期]
+    暂停、恢复、跳过下次或按日期临时跳过（如 /task skip 1 2026-12-15,2026-12-17），支持 /task unskip 取消跳过
 /task del 编号
     删除定时任务
 /task script [-p 平台] [-d 话题名|here] 59 7 * * 1-5 /home/user/bin/job.py 工作日巡检脚本
@@ -150,6 +150,43 @@ func (s *Service) taskCommand(ctx context.Context, in platform.Inbound, out plat
 		}
 		reply, files, manageErr := s.taskManage(ctx, in, out, existing, schedule.Parsed{Action: action, TaskID: id}, s.now(), onTool)
 		return reply, files, nil, manageErr
+	case !hasExplicitFlag && fields[0] == "skip" && len(fields) >= 3:
+		id, err := strconv.ParseInt(strings.TrimPrefix(fields[1], "#"), 10, 64)
+		if err != nil {
+			reply, files, createErr := s.taskCreateWithFlags(ctx, in, out, cleanArg, taskFlags{}, onTool)
+			return reply, files, nil, createErr
+		}
+		rawDates := extractAfterFields(cleanArg, 2)
+		action := "skip"
+		var skipDates []string
+		if isClearSkipToken(rawDates) {
+			action = "unskip"
+		} else {
+			skipDates = splitSkipDateTokens(rawDates)
+		}
+		existing, err := s.Store.AllTasks(ctx)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		reply, files, manageErr := s.taskManage(ctx, in, out, existing, schedule.Parsed{Action: action, TaskID: id, Spec: schedule.Spec{SkipDates: skipDates}}, s.now(), onTool)
+		return reply, files, nil, manageErr
+	case !hasExplicitFlag && fields[0] == "unskip" && len(fields) >= 2:
+		id, err := strconv.ParseInt(strings.TrimPrefix(fields[1], "#"), 10, 64)
+		if err != nil {
+			reply, files, createErr := s.taskCreateWithFlags(ctx, in, out, cleanArg, taskFlags{}, onTool)
+			return reply, files, nil, createErr
+		}
+		rawDates := extractAfterFields(cleanArg, 2)
+		var skipDates []string
+		if rawDates != "" && !isClearSkipToken(rawDates) {
+			skipDates = splitSkipDateTokens(rawDates)
+		}
+		existing, err := s.Store.AllTasks(ctx)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		reply, files, manageErr := s.taskManage(ctx, in, out, existing, schedule.Parsed{Action: "unskip", TaskID: id, Spec: schedule.Spec{SkipDates: skipDates}}, s.now(), onTool)
+		return reply, files, nil, manageErr
 	case !hasExplicitFlag && fields[0] == "del" && len(fields) == 2:
 		id, err := strconv.ParseInt(strings.TrimPrefix(fields[1], "#"), 10, 64)
 		if err != nil {
@@ -165,7 +202,7 @@ func (s *Service) taskCommand(ctx context.Context, in platform.Inbound, out plat
 		}
 		warn := s.syncScheduler(ctx)
 		return fmt.Sprintf("已删除 #%d。", id) + warn, nil, nil, nil
-	case !hasExplicitFlag && (fields[0] == "del" || fields[0] == "pause" || fields[0] == "resume" || fields[0] == "skip") && len(fields) == 1:
+	case !hasExplicitFlag && (fields[0] == "del" || fields[0] == "pause" || fields[0] == "resume" || fields[0] == "skip" || fields[0] == "unskip") && len(fields) == 1:
 		return taskUsage, nil, nil, nil
 	case !hasExplicitFlag && (fields[0] == "platform" || fields[0] == "target") && (len(fields) == 2 || len(fields) == 3):
 		rawTarget := ""
@@ -226,17 +263,28 @@ func (s *Service) taskList(ctx context.Context, _ platform.Inbound) (string, [][
 	if len(defaults) > 0 {
 		fmt.Fprintf(&b, "默认推送目标：%s\n", describeGoalsList(defaults))
 	}
+	loc := s.location()
+	now := s.now()
+	curYear := now.In(loc).Year()
 	for _, t := range tasks {
 		tView := t
 		if goals := effectiveTaskGoals(t); len(goals) > 0 {
 			tView.TargetGoals = s.enrichStoredTaskGoals(ctx, goals)
 		}
 		mark, tail := formatTaskListDestination(tView)
+		skipNote := ""
+		var spec schedule.Spec
+		if json.Unmarshal([]byte(t.Spec), &spec) == nil {
+			spec.PruneSkipDates(now, loc)
+			if len(spec.SkipDates) > 0 {
+				skipNote = "；跳过 " + formatSkipDatesShort(spec.SkipDates, curYear)
+			}
+		}
 		if t.Paused {
-			fmt.Fprintf(&b, "#%d%s %s（已暂停）%s\n", t.ID, mark, t.Summary, tail)
+			fmt.Fprintf(&b, "#%d%s %s（已暂停%s）%s\n", t.ID, mark, t.Summary, skipNote, tail)
 			continue
 		}
-		fmt.Fprintf(&b, "#%d%s %s（下次 %s）%s\n", t.ID, mark, t.Summary, t.NextRun.In(s.location()).Format("01-02 15:04"), tail)
+		fmt.Fprintf(&b, "#%d%s %s（下次 %s%s）%s\n", t.ID, mark, t.Summary, t.NextRun.In(loc).Format("01-02 15:04"), skipNote, tail)
 	}
 	return strings.TrimSpace(b.String()), taskListButtons(tasks), nil
 }
@@ -268,8 +316,15 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		return "", nil, err
 	}
 	now := s.now()
+	loc := s.location()
 	existingSpecs := make([]schedule.ExistingTask, len(existing))
 	for i, t := range existing {
+		var activeSkips []string
+		var spec schedule.Spec
+		if json.Unmarshal([]byte(t.Spec), &spec) == nil {
+			spec.PruneSkipDates(now, loc)
+			activeSkips = spec.SkipDates
+		}
 		existingSpecs[i] = schedule.ExistingTask{
 			ID:             t.ID,
 			Summary:        t.Summary,
@@ -278,6 +333,7 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 			TargetLabel:    t.TargetLabel,
 			NextRun:        t.NextRun,
 			Paused:         t.Paused,
+			SkipDates:      activeSkips,
 		}
 	}
 	var knownDestLabels []string
@@ -352,7 +408,7 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 		parsed.TargetDestination = flags.targetDest
 	}
 	switch parsed.Action {
-	case "skip", "pause", "resume", "delete", "run", "update":
+	case "skip", "unskip", "pause", "resume", "delete", "run", "update":
 		return s.taskManage(ctx, in, out, existing, parsed, now, onTool)
 	}
 	if len(existing) >= s.taskLimit() {
@@ -592,6 +648,13 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		specStr := target.Spec
 		next := target.NextRun
 		if parsed.Kind != "" {
+			if len(parsed.Spec.SkipDates) == 0 {
+				var oldSpec schedule.Spec
+				if json.Unmarshal([]byte(target.Spec), &oldSpec) == nil {
+					oldSpec.PruneSkipDates(now, s.location())
+					parsed.Spec.SkipDates = oldSpec.SkipDates
+				}
+			}
 			if err := parsed.Validate(now, s.location(), s.minInterval()); err != nil {
 				return notUnderstood + "（" + err.Error() + "）", nil, nil
 			}
@@ -652,12 +715,60 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		warn := s.syncScheduler(ctx)
 		return fmt.Sprintf("已恢复 #%d：%s。下次执行：%s。", target.ID, target.Summary, next.In(s.location()).Format("01-02 15:04")) + warn, nil, nil
 	case "skip":
+		loc := s.location()
+		if len(parsed.SkipDates) > 0 {
+			var spec schedule.Spec
+			if err := json.Unmarshal([]byte(target.Spec), &spec); err != nil {
+				return "", nil, err
+			}
+			norm, err := schedule.NormalizeSkipDates(parsed.SkipDates, loc)
+			if err != nil {
+				return "⚠️ " + err.Error() + "（或直接发自然语言，如「任务" + strconv.FormatInt(target.ID, 10) + " 本周二和周四暂停执行」）。", nil, nil
+			}
+			today := now.In(loc).Format("2006-01-02")
+			var futureDates []string
+			for _, d := range norm {
+				if d >= today {
+					futureDates = append(futureDates, d)
+				}
+			}
+			if len(futureDates) == 0 {
+				return fmt.Sprintf("⚠️ 指定的跳过日期均已过去（%s），未修改 #%d。", strings.Join(norm, "、"), target.ID), nil, nil
+			}
+			spec.PruneSkipDates(now, loc)
+			merged, err := schedule.NormalizeSkipDates(append(spec.SkipDates, futureDates...), loc)
+			if err != nil {
+				return "", nil, err
+			}
+			spec.SkipDates = merged
+			next := target.NextRun
+			if !next.After(now) || spec.IsSkippedDate(next, loc) {
+				cand, ok := spec.Next(now, loc)
+				if !ok {
+					return fmt.Sprintf("⚠️ 若跳过 %s，#%d（%s）将没有后续执行时间，未修改。", formatSkipDatesShort(futureDates, now.In(loc).Year()), target.ID, target.Summary), nil, nil
+				}
+				next = cand
+			}
+			specBytes, err := json.Marshal(spec)
+			if err != nil {
+				return "", nil, err
+			}
+			if err := s.Store.SetTaskSpecAndNextRun(ctx, target.ID, string(specBytes), next); err != nil {
+				return "", nil, err
+			}
+			warn := s.syncScheduler(ctx)
+			skipLabel := formatSkipDatesShort(spec.SkipDates, now.In(loc).Year())
+			if target.Paused {
+				return fmt.Sprintf("已为 #%d（%s）设置临时跳过日期：%s（任务当前仍处于暂停状态，恢复后生效）。", target.ID, target.Summary, skipLabel) + warn, nil, nil
+			}
+			return fmt.Sprintf("已设置 #%d（%s）临时跳过 %s，下次执行：%s。", target.ID, target.Summary, skipLabel, next.In(loc).Format("01-02 15:04")) + warn, nil, nil
+		}
 		base := target.NextRun
 		if base.Before(now) {
 			base = now
 		}
-		oldNext := target.NextRun.In(s.location()).Format("01-02 15:04")
-		next, ok := taskNext(*target, base, s.location())
+		oldNext := target.NextRun.In(loc).Format("01-02 15:04")
+		next, ok := taskNext(*target, base, loc)
 		if !ok {
 			if _, err := s.Store.DeleteTaskByID(ctx, target.ID); err != nil {
 				return "", nil, err
@@ -669,22 +780,119 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 			return "", nil, err
 		}
 		warn := s.syncScheduler(ctx)
-		return fmt.Sprintf("已跳过 #%d（%s）原定 %s 的执行，下次执行顺延至：%s。", target.ID, target.Summary, oldNext, next.In(s.location()).Format("01-02 15:04")) + warn, nil, nil
+		return fmt.Sprintf("已跳过 #%d（%s）原定 %s 的执行，下次执行顺延至：%s。", target.ID, target.Summary, oldNext, next.In(loc).Format("01-02 15:04")) + warn, nil, nil
+	case "unskip":
+		loc := s.location()
+		var spec schedule.Spec
+		if err := json.Unmarshal([]byte(target.Spec), &spec); err != nil {
+			return "", nil, err
+		}
+		pruned := spec.PruneSkipDates(now, loc)
+		if len(spec.SkipDates) == 0 {
+			if pruned {
+				if specBytes, err := json.Marshal(spec); err == nil {
+					_ = s.Store.SetTaskSpecAndNextRun(ctx, target.ID, string(specBytes), target.NextRun)
+					_ = s.syncScheduler(ctx)
+				}
+			}
+			return fmt.Sprintf("#%d（%s）当前没有生效的跳过日期。", target.ID, target.Summary), nil, nil
+		}
+		if len(parsed.SkipDates) == 0 {
+			spec.SkipDates = nil
+		} else {
+			normRemove, err := schedule.NormalizeSkipDates(parsed.SkipDates, loc)
+			if err != nil {
+				return "⚠️ " + err.Error(), nil, nil
+			}
+			removeSet := make(map[string]bool, len(normRemove))
+			for _, d := range normRemove {
+				removeSet[d] = true
+			}
+			var kept []string
+			removedCount := 0
+			for _, d := range spec.SkipDates {
+				if removeSet[d] {
+					removedCount++
+					continue
+				}
+				kept = append(kept, d)
+			}
+			if removedCount == 0 {
+				return fmt.Sprintf("#%d（%s）当前跳过日期（%s）中没有包含 %s。", target.ID, target.Summary, formatSkipDatesShort(spec.SkipDates, now.In(loc).Year()), strings.Join(normRemove, "、")), nil, nil
+			}
+			spec.SkipDates = kept
+		}
+		next := target.NextRun
+		if !target.Paused {
+			if cand, ok := spec.Next(now, loc); ok {
+				next = cand
+			}
+		}
+		specBytes, err := json.Marshal(spec)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := s.Store.SetTaskSpecAndNextRun(ctx, target.ID, string(specBytes), next); err != nil {
+			return "", nil, err
+		}
+		warn := s.syncScheduler(ctx)
+		if len(spec.SkipDates) == 0 {
+			if target.Paused {
+				return fmt.Sprintf("已清空 #%d（%s）的全部跳过日期（任务当前仍处于暂停状态）。", target.ID, target.Summary) + warn, nil, nil
+			}
+			return fmt.Sprintf("已清空 #%d（%s）的全部跳过日期，下次执行：%s。", target.ID, target.Summary, next.In(loc).Format("01-02 15:04")) + warn, nil, nil
+		}
+		curSkip := formatSkipDatesShort(spec.SkipDates, now.In(loc).Year())
+		if target.Paused {
+			return fmt.Sprintf("已更新 #%d（%s）跳过日期，剩余跳过：%s（任务当前仍处于暂停状态）。", target.ID, target.Summary, curSkip) + warn, nil, nil
+		}
+		return fmt.Sprintf("已更新 #%d（%s）跳过日期，剩余跳过：%s；下次执行：%s。", target.ID, target.Summary, curSkip, next.In(loc).Format("01-02 15:04")) + warn, nil, nil
 	}
 	return notUnderstood, nil, nil
+}
+
+func splitSkipDateTokens(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || unicode.IsSpace(r)
+	})
+}
+
+func isClearSkipToken(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "clear", "none", "all", "reset", "清空", "全部", "取消":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatSkipDatesShort(dates []string, currentYear int) string {
+	if len(dates) == 0 {
+		return ""
+	}
+	yearPrefix := fmt.Sprintf("%04d-", currentYear)
+	parts := make([]string, 0, len(dates))
+	for _, d := range dates {
+		if strings.HasPrefix(d, yearPrefix) && len(d) == 10 {
+			parts = append(parts, d[5:])
+		} else {
+			parts = append(parts, d)
+		}
+	}
+	return strings.Join(parts, "、")
 }
 
 func looksLikeTaskManage(text string) bool {
 	lower := strings.ToLower(text)
 	for _, kw := range []string{
-		"暂停", "恢复", "继续", "跳过", "取消", "删", "停", "不执行", "不用",
+		"暂停", "恢复", "继续", "跳过", "取消跳过", "取消", "删", "停", "不执行", "不用",
 		"试跑", "试运行", "测试运行",
 		"马上执行", "立即执行", "立刻执行", "现在执行",
 		"马上运行", "立即运行", "立刻运行", "现在运行",
 		"执行", "运行", "跑一下", "跑一次", "测试",
 		"改到", "改成", "改为", "修改", "调整", "推迟", "提前",
 		"只推", "仅推", "只发", "仅发", "改发", "推到", "发到", "话题", "全平台", "双端", "双平台",
-		"pause", "resume", "skip", "cancel", "del", "run",
+		"pause", "resume", "skip", "unskip", "cancel", "del", "run",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -921,6 +1129,11 @@ func (s *Service) RunTaskByID(ctx context.Context, id int64) error {
 	}
 	if !claimed {
 		return nil
+	}
+	if hasNext && spec.PruneSkipDates(now, s.location()) {
+		if specBytes, mErr := json.Marshal(spec); mErr == nil {
+			_ = s.Store.SetTaskSpecAndNextRun(ctx, t.ID, string(specBytes), next)
+		}
 	}
 	if t.Script != "" {
 		// Script tasks report themselves on success (e.g. via `codex-bot send`); only failures are pushed.
