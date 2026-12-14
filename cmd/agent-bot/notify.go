@@ -55,15 +55,16 @@ const cliUsage = `用法：
   agent-bot                         启动机器人常驻服务（Windows 下首次未配置 .env 时自动打开可视化安装向导）
   agent-bot setup                   打开可视化多 AI 检测与安装配置向导
   agent-bot autostart [on|off]      查看、开启或关闭当前实例的 Windows 开机无窗口自启动
-  agent-bot send [选项] "消息内容"   主动推送文字或文件到私聊（支持管道输入）
+  agent-bot send [选项] "消息内容"   主动推送文字或文件（在脚本任务内默认按任务群/话题/私聊目标推送，支持管道输入）
   agent-bot run-task <任务编号>      单次执行指定编号的定时任务（供系统调度器调用）
   agent-bot --version               查看版本号
   agent-bot --help                  查看帮助说明
 
 推送示例：
-  agent-bot send "服务升级成功"                # 默认同时推送所有已配置平台
+  agent-bot send "服务升级成功"                # 默认推送所有已配置平台私聊（在定时脚本内则按该任务绑定目标推送）
   agent-bot send -p tg "仅发 Telegram"        # 仅推 Telegram（-p 写在 send 前后均可）
   agent-bot send -p feishu "仅发飞书"         # 仅推飞书（支持 tg / dc / slack / feishu / dingtalk）
+  agent-bot send -t 1 "按任务 #1 目标推送"    # 显式复用定时任务 #1 的群/频道/话题/私聊推送目标
   agent-bot send "日报" -f /srv/report.csv    # 推送文字并附带本机文件
   df -h | agent-bot send                      # 从标准输入管道读取内容推送`
 
@@ -72,8 +73,9 @@ const pushUsage = `用法：
   echo "消息内容" | agent-bot send [选项]
 
 选项：
-  -p, --platform <tg|dc|slack|feishu|dingtalk>  指定推送平台（默认推送所有已配置平台）
-  -c, --chat <CHAT_ID>                          指定接收私聊 ID（默认发给最近活跃会话或首个白名单用户）
+  -p, --platform <tg|dc|slack|feishu|dingtalk>  指定推送平台（默认推送所有已配置平台；在定时脚本内默认按任务目标推送）
+  -c, --chat <CHAT_ID>                          指定接收会话/群聊/频道 ID（默认自动解析私聊或继承任务绑定目标）
+  -t, --task <任务编号>                         按指定定时任务的推送目标发送（在定时脚本任务内默认读取 AGENT_BOT_TASK_ID）
   -f, --file <路径>                             附带发送本机文件（可重复指定，自动执行安全路径校验）
   -h, --help                                    查看推送帮助`
 
@@ -138,9 +140,9 @@ func parseCLI(args []string) (cliInvocation, error) {
 			break
 		}
 		switch {
-		case tok == "-p" || tok == "--platform" || tok == "-c" || tok == "--chat" || tok == "-f" || tok == "--file":
+		case tok == "-p" || tok == "--platform" || tok == "-c" || tok == "--chat" || tok == "-f" || tok == "--file" || tok == "-t" || tok == "--task":
 			i++
-		case strings.HasPrefix(tok, "--platform=") || strings.HasPrefix(tok, "--chat=") || strings.HasPrefix(tok, "--file=") || tok == "-h" || tok == "--help":
+		case strings.HasPrefix(tok, "--platform=") || strings.HasPrefix(tok, "--chat=") || strings.HasPrefix(tok, "--file=") || strings.HasPrefix(tok, "--task=") || strings.HasPrefix(tok, "-t=") || tok == "-h" || tok == "--help":
 		case tok == "send" || tok == "notify" || tok == "push":
 			rest := make([]string, 0, len(args)-1)
 			rest = append(rest, args[:i]...)
@@ -256,9 +258,15 @@ func isPushHelp(args []string) bool {
 type pushRequest struct {
 	Platform string
 	ChatID   string
+	TaskID   int64
 	Files    []string
 	Text     string
 	Help     bool
+}
+
+type pushTarget struct {
+	Platform string
+	ChatID   string
 }
 
 func parsePushArgs(args []string, stdin io.Reader, stdinPiped bool) (pushRequest, error) {
@@ -303,6 +311,23 @@ func parsePushArgs(args []string, stdin io.Reader, stdinPiped bool) (pushRequest
 			req.ChatID = strings.TrimSpace(args[i])
 		case strings.HasPrefix(tok, "--chat="):
 			req.ChatID = strings.TrimSpace(strings.TrimPrefix(tok, "--chat="))
+		case tok == "-t" || tok == "--task":
+			if i+1 >= len(args) {
+				return req, errors.New("参数 --task 缺少任务编号")
+			}
+			i++
+			id, parseErr := parsePositiveTaskID(args[i])
+			if parseErr != nil {
+				return req, parseErr
+			}
+			req.TaskID = id
+		case strings.HasPrefix(tok, "--task=") || strings.HasPrefix(tok, "-t="):
+			_, rawID, _ := strings.Cut(tok, "=")
+			id, parseErr := parsePositiveTaskID(rawID)
+			if parseErr != nil {
+				return req, parseErr
+			}
+			req.TaskID = id
 		case tok == "-f" || tok == "--file":
 			if i+1 >= len(args) {
 				return req, errors.New("参数 --file 缺少文件路径")
@@ -397,6 +422,26 @@ func runPushCommand(ctx context.Context, cfg config.Config, db *store.Store, pol
 		}
 	}
 
+	targets, usedTask, err := resolveTaskPushTargets(ctx, cfg, db, req)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return err
+	}
+	if usedTask {
+		var errs []error
+		for _, tgt := range targets {
+			tReq := req
+			tReq.Platform = tgt.Platform
+			tReq.ChatID = tgt.ChatID
+			if sendErr := sendToPlatform(ctx, tgt.Platform, cfg, db, policy, tReq); sendErr != nil {
+				wrapped := fmt.Errorf("%s 推送失败：%w", tgt.Platform, sendErr)
+				fmt.Fprintln(os.Stderr, wrapped)
+				errs = append(errs, wrapped)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
 	platforms, err := targetPlatforms(ctx, cfg, db, req)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -412,6 +457,140 @@ func runPushCommand(ctx context.Context, cfg config.Config, db *store.Store, pol
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func parsePositiveTaskID(raw string) (int64, error) {
+	cleaned := strings.TrimPrefix(strings.TrimSpace(raw), "#")
+	id, err := strconv.ParseInt(cleaned, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("无效的任务编号 %q（需为正整数）", raw)
+	}
+	return id, nil
+}
+
+func firstTaskIDEnv() int64 {
+	for _, key := range []string{"AGENT_BOT_TASK_ID", "CODEX_BOT_TASK_ID", "GROK_BOT_TASK_ID"} {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		if id, err := parsePositiveTaskID(raw); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+func isPlatformConfigured(cfg config.Config, plat string) bool {
+	switch plat {
+	case platform.Telegram:
+		return cfg.TelegramToken != ""
+	case platform.Discord:
+		return cfg.DiscordToken != ""
+	case platform.Slack:
+		return cfg.SlackBotToken != "" && cfg.SlackAppToken != ""
+	case platform.Feishu:
+		return cfg.FeishuAppID != "" && cfg.FeishuAppSecret != ""
+	case platform.DingTalk:
+		return cfg.DingTalkClientID != "" && cfg.DingTalkClientSecret != ""
+	default:
+		return false
+	}
+}
+
+func effectiveTaskGoalsFromTask(t store.Task) []store.TaskGoal {
+	if goals := store.NormalizeTaskGoals(t.TargetGoals); len(goals) > 0 {
+		return goals
+	}
+	if chatID := strings.TrimSpace(t.TargetChatID); chatID != "" {
+		plat := strings.ToLower(strings.TrimSpace(t.TargetPlatform))
+		if plat == "" {
+			plat = strings.ToLower(strings.TrimSpace(t.Platform))
+		}
+		if plat == "" {
+			return nil
+		}
+		return []store.TaskGoal{{
+			Kind:     "channel",
+			Platform: plat,
+			ChatID:   chatID,
+			ThreadID: strings.TrimSpace(t.TargetThreadID),
+			Label:    strings.TrimSpace(t.TargetLabel),
+		}}
+	}
+	if plat := strings.ToLower(strings.TrimSpace(t.TargetPlatform)); plat != "" {
+		return []store.TaskGoal{{Kind: "dm", Platform: plat}}
+	}
+	return nil
+}
+
+func resolveTaskPushTargets(ctx context.Context, cfg config.Config, db *store.Store, req pushRequest) ([]pushTarget, bool, error) {
+	explicitTask := req.TaskID > 0
+	taskID := req.TaskID
+	if !explicitTask {
+		if req.Platform != "" || req.ChatID != "" {
+			return nil, false, nil
+		}
+		taskID = firstTaskIDEnv()
+		if taskID <= 0 {
+			return nil, false, nil
+		}
+	}
+	if db == nil {
+		if explicitTask {
+			return nil, false, errors.New("未找到任务数据库（bot.db），无法按 --task 解析推送目标")
+		}
+		return nil, false, nil
+	}
+	task, ok, err := db.TaskByID(ctx, taskID)
+	if err != nil {
+		if explicitTask {
+			return nil, false, fmt.Errorf("读取定时任务 #%d 失败：%w", taskID, err)
+		}
+		return nil, false, nil
+	}
+	if !ok {
+		if explicitTask {
+			return nil, false, fmt.Errorf("未找到定时任务 #%d", taskID)
+		}
+		return nil, false, nil
+	}
+	goals := effectiveTaskGoalsFromTask(task)
+	if len(goals) == 0 {
+		return nil, false, nil
+	}
+	seen := make(map[string]bool, len(goals))
+	var targets []pushTarget
+	var unconfigured []string
+	for _, g := range goals {
+		if req.Platform != "" && g.Platform != req.Platform {
+			continue
+		}
+		if !isPlatformConfigured(cfg, g.Platform) {
+			unconfigured = append(unconfigured, g.Platform)
+			continue
+		}
+		chatID := strings.TrimSpace(req.ChatID)
+		if chatID == "" && g.Kind == "channel" && strings.TrimSpace(g.ChatID) != "" {
+			chatID = platform.FormatScopedChatID(g.ChatID, g.ThreadID)
+		}
+		key := g.Platform + "\x00" + chatID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		targets = append(targets, pushTarget{Platform: g.Platform, ChatID: chatID})
+	}
+	if len(targets) == 0 {
+		if req.Platform != "" {
+			return nil, false, fmt.Errorf("定时任务 #%d 未配置平台 %s 的推送目标或该平台未启用", taskID, req.Platform)
+		}
+		if len(unconfigured) > 0 {
+			return nil, false, fmt.Errorf("定时任务 #%d 的目标平台（%s）均未配置机器人凭证", taskID, strings.Join(unconfigured, "、"))
+		}
+		return nil, false, fmt.Errorf("定时任务 #%d 没有可用的推送目标", taskID)
+	}
+	return targets, true, nil
 }
 
 func firstTaskPlatformEnv() string {

@@ -113,7 +113,7 @@ func isFallbackChannelLabel(label, chatID, threadID string) bool {
 	if cid != "" && (trimmed == cid || trimmed == "群聊 "+cid || trimmed == "群聊"+cid) {
 		return true
 	}
-	if tid != "" && (trimmed == tid || trimmed == "话题#"+tid || trimmed == "话题"+tid || trimmed == "#"+tid) {
+	if tid != "" && (trimmed == tid || trimmed == "话题#"+tid || trimmed == "话题"+tid || trimmed == "#"+tid || strings.HasSuffix(trimmed, "/ #话题"+tid)) {
 		return true
 	}
 	return false
@@ -284,6 +284,8 @@ func buildChannelLabel(chatTitle, topicName, chatID, threadID string) string {
 		return chatTitle + " / #" + topicName
 	case topicName != "":
 		return topicName
+	case chatTitle != "" && threadID != "":
+		return chatTitle + " / #话题" + threadID
 	case chatTitle != "":
 		return chatTitle
 	case threadID != "":
@@ -333,6 +335,7 @@ func (s *Service) allowedGroupIDsForPlatform(ctx context.Context, plat string) [
 
 func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.TaskGoal, refreshLive bool) []goalOption {
 	optionsByKey := make(map[string]goalOption)
+	hasNamedChannel := make(map[string]bool)
 	var dmOrder []string
 	var chOrder []string
 
@@ -342,6 +345,9 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 			return
 		}
 		g = norm[0]
+		if g.Kind == "channel" && !isFallbackChannelLabel(g.Label, g.ChatID, g.ThreadID) {
+			hasNamedChannel[g.Platform] = true
+		}
 		key := g.Key()
 		existing, exists := optionsByKey[key]
 		if !exists {
@@ -369,6 +375,9 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 			existing.Goal.Label = strings.TrimSpace(g.Label)
 			existing.Label = formatGoalLabel(existing.Goal)
 			existing.Short = formatGoalShortButton(existing.Goal)
+			if existing.Goal.Kind == "channel" && !isFallbackChannelLabel(existing.Goal.Label, existing.Goal.ChatID, existing.Goal.ThreadID) {
+				hasNamedChannel[existing.Goal.Platform] = true
+			}
 		}
 		for _, kw := range extraKeywords {
 			kw = strings.TrimSpace(kw)
@@ -438,7 +447,19 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 	// 3. Load persisted discovered channels from SQLite known_channels.
 	if s.Store != nil {
 		if known, err := s.Store.KnownChannels(ctx, ""); err == nil {
+			discordHasNamedKnown := liveListed[platform.Discord] || hasNamedChannel[platform.Discord]
+			if !discordHasNamedKnown {
+				for _, ch := range known {
+					if ch.Platform == platform.Discord && (strings.TrimSpace(ch.ChatTitle) != "" || strings.TrimSpace(ch.TopicName) != "") {
+						discordHasNamedKnown = true
+						break
+					}
+				}
+			}
 			for _, ch := range known {
+				if ch.Platform == platform.Discord && strings.TrimSpace(ch.ChatTitle) == "" && strings.TrimSpace(ch.TopicName) == "" && discordHasNamedKnown {
+					continue
+				}
 				label := buildChannelLabel(ch.ChatTitle, ch.TopicName, ch.ChatID, ch.ThreadID)
 				addOption(store.TaskGoal{
 					Kind:     "channel",
@@ -469,8 +490,9 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 			continue
 		}
 		// Discord DISCORD_ALLOWED_GROUP_IDS may hold Guild IDs or category IDs rather than sendable channels;
-		// when live ListChannels already returned Discord channels, skip unverified raw IDs here.
-		if plat == platform.Discord && liveListed[plat] {
+		// when live ListChannels or named channels are already known for Discord, skip unverified raw IDs across
+		// both initial discovery and non-live pagination/toggle callbacks.
+		if plat == platform.Discord && (liveListed[plat] || hasNamedChannel[plat]) {
 			continue
 		}
 		for rawID := range groups {
@@ -492,6 +514,9 @@ func (s *Service) discoverTaskGoalOptions(ctx context.Context, current []store.T
 		if known, err := s.GroupBus.KnownChatIDs(ctx); err == nil {
 			for plat, ids := range known {
 				if len(s.Senders) > 0 && s.Senders[plat] == nil {
+					continue
+				}
+				if plat == platform.Discord && (liveListed[plat] || hasNamedChannel[plat]) {
 					continue
 				}
 				for _, rawID := range ids {

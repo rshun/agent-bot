@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	engpkg "github.com/rshun/agent-bot/internal/engine"
+	"github.com/rshun/agent-bot/internal/group"
 	"github.com/rshun/agent-bot/internal/platform"
 	"github.com/rshun/agent-bot/internal/store"
 )
@@ -508,5 +510,136 @@ func TestDiscordSnowflakeIDDoesNotOverwriteChannelNameAndSelfHeals(t *testing.T)
 	ovMsgs, _ := dmOut.waitSent(t, 1)
 	if !strings.Contains(ovMsgs[0].text, "MyServer / #general / #release-thread") || strings.Contains(ovMsgs[0].text, "群聊 "+threadSnowflake) {
 		t.Fatalf("expected /task goal overview to enrich stale label, got:\n%s", ovMsgs[0].text)
+	}
+}
+
+func TestTaskGoalDiscordSuppressesNumericIDsAcrossPaginationAndGroupBus(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+
+	const (
+		guildSnowflake    = "1578763090244276306"
+		categorySnowflake = "1580019220849098912"
+		staleKnownID      = "1580019220849098999"
+		busRoomID         = "1580019220849098888"
+	)
+
+	var dcChans []platform.ChannelInfo
+	for i := 1; i <= 7; i++ {
+		dcChans = append(dcChans, platform.ChannelInfo{
+			Platform:  platform.Discord,
+			ChatID:    fmt.Sprintf("15900000000000000%02d", i),
+			ChatTitle: "QuantGuild",
+			TopicName: fmt.Sprintf("chan-%02d", i),
+		})
+	}
+	dcRec := &goalRecorder{channels: dcChans}
+	tgRec := &goalRecorder{}
+
+	bus, err := group.Open(filepath.Join(t.TempDir(), "group-bus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+	if _, err := bus.SetRoomEnabled(ctx, platform.Discord, busRoomID, true, group.ModeMention, 1); err != nil {
+		t.Fatal(err)
+	}
+	svc.GroupBus = bus
+
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Telegram: {"1": {}},
+		platform.Discord:  {"dc_u1": {}},
+	}
+	svc.AllowedGroups = map[string]map[string]struct{}{
+		platform.Discord: {guildSnowflake: {}, categorySnowflake: {}},
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Telegram: tgRec,
+		platform.Discord:  dcRec,
+	}
+
+	// Seed a stale unnamed Discord row in known_channels and an unnamed Telegram forum topic row.
+	if err := svc.Store.PutKnownChannel(ctx, store.KnownChannel{
+		Platform: platform.Discord,
+		ChatID:   staleKnownID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.PutKnownChannel(ctx, store.KnownChannel{
+		Platform:  platform.Telegram,
+		ChatID:    "-100778899",
+		ThreadID:  "42",
+		ChatTitle: "运维群",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "1",
+		UserID:   "1",
+		Spec:     `{"kind":"daily","time":"09:00"}`,
+		Prompt:   "check",
+		Summary:  "每天 09:00：check",
+		NextRun:  taskNow.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Open `/task goal 1` (live discovery): 2 DMs + 7 named Discord channels + 1 TG unnamed topic = 10 options.
+	dmOut := &goalRecorder{}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1",
+		Text: "/task goal 1", TextMessage: true,
+	}, dmOut)
+	msgs1, btns1 := dmOut.waitSent(t, 1)
+	for _, forbidden := range []string{guildSnowflake, categorySnowflake, staleKnownID, busRoomID} {
+		if strings.Contains(msgs1[0].text, forbidden) {
+			t.Fatalf("initial panel leaked numeric Discord ID %s:\n%s", forbidden, msgs1[0].text)
+		}
+	}
+	if !strings.Contains(msgs1[0].text, "共 10 个可选频道") {
+		t.Fatalf("expected 10 options total (2 DM + 7 named Discord + 1 TG topic), got:\n%s", msgs1[0].text)
+	}
+
+	// 2. Paginate to page 2 (non-live `refreshLive=false`): numeric Discord IDs must STILL be suppressed, count stays 10!
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: "/task goal 1 p 2", TextMessage: true,
+	}, dmOut)
+	edMsgs, _ := dmOut.waitEdited(t, 1)
+	for _, forbidden := range []string{guildSnowflake, categorySnowflake, staleKnownID, busRoomID} {
+		if strings.Contains(edMsgs[0].text, forbidden) {
+			t.Fatalf("page 2 leaked numeric Discord ID %s:\n%s", forbidden, edMsgs[0].text)
+		}
+	}
+	if !strings.Contains(edMsgs[0].text, "共 10 个可选频道") {
+		t.Fatalf("page 2 total count changed unexpectedly:\n%s", edMsgs[0].text)
+	}
+	if !strings.Contains(edMsgs[0].text, "运维群 / #话题42") {
+		t.Fatalf("expected unnamed TG topic to render with #话题42 suffix on page 2, got:\n%s", edMsgs[0].text)
+	}
+
+	// 3. Toggle an option (non-live `refreshLive=false`): numeric Discord IDs remain suppressed.
+	chanBtn, ok := findButtonByLabelContains(btns1[0], "chan-01")
+	if !ok {
+		t.Fatalf("missing chan-01 button on page 1: %#v", btns1[0])
+	}
+	svc.Handle(ctx, platform.Inbound{
+		Platform: platform.Telegram, ChatID: "1", UserID: "1", DirectBotCallback: true,
+		Text: chanBtn.Command, TextMessage: true,
+	}, dmOut)
+	edMsgs2, _ := dmOut.waitEdited(t, 2)
+	for _, forbidden := range []string{guildSnowflake, categorySnowflake, staleKnownID, busRoomID} {
+		if strings.Contains(edMsgs2[1].text, forbidden) {
+			t.Fatalf("toggle callback leaked numeric Discord ID %s:\n%s", forbidden, edMsgs2[1].text)
+		}
+	}
+	if !strings.Contains(edMsgs2[1].text, "共 10 个可选频道") {
+		t.Fatalf("toggle total count changed unexpectedly:\n%s", edMsgs2[1].text)
 	}
 }

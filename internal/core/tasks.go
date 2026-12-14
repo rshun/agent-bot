@@ -282,9 +282,32 @@ func (s *Service) taskCreateWithFlags(ctx context.Context, in platform.Inbound, 
 	}
 	var knownDestLabels []string
 	if s.Store != nil {
+		seenDest := make(map[string]bool)
+		addDestLabel := func(plat, label string) {
+			plat = strings.TrimSpace(plat)
+			label = strings.TrimSpace(label)
+			if plat == "" || label == "" {
+				return
+			}
+			key := plat + "\x00" + strings.ToLower(label)
+			if seenDest[key] {
+				return
+			}
+			seenDest[key] = true
+			knownDestLabels = append(knownDestLabels, fmt.Sprintf("%s (%s)", label, plat))
+		}
 		if dests, dErr := s.Store.Destinations(ctx); dErr == nil {
 			for _, d := range dests {
-				knownDestLabels = append(knownDestLabels, fmt.Sprintf("%s (%s)", d.DisplayName, d.Platform))
+				addDestLabel(d.Platform, d.DisplayName)
+			}
+		}
+		if chs, cErr := s.Store.KnownChannels(ctx, ""); cErr == nil {
+			for _, ch := range chs {
+				label := buildChannelLabel(ch.ChatTitle, ch.TopicName, ch.ChatID, ch.ThreadID)
+				if isFallbackChannelLabel(label, ch.ChatID, ch.ThreadID) {
+					continue
+				}
+				addDestLabel(ch.Platform, label)
 			}
 		}
 	}
@@ -487,6 +510,9 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 			}
 			reply, files, silent := s.runTaskWithProgress(ctx, runIn, primary.Sender, *target, onTool)
 			if silent {
+				if looksLikeLegacyAIPromptWithNoReply(target.Prompt) {
+					return legacyAIPromptNotice(target.ID), nil, nil
+				}
 				return taskHeader(*target) + "\n\n本次试跑执行正常，无结果产出（正式定时触发时将静默跳过推送）。", nil, nil
 			}
 			s.deliverTask(ctx, *target, primary.Platform, primary.ChatID, primary.Sender, reply, files)
@@ -502,6 +528,9 @@ func (s *Service) taskManage(ctx context.Context, in platform.Inbound, out platf
 		}
 		reply, files, silent := s.runTaskWithProgress(ctx, runIn, out, *target, onTool)
 		if silent {
+			if looksLikeLegacyAIPromptWithNoReply(target.Prompt) {
+				return legacyAIPromptNotice(target.ID), nil, nil
+			}
 			return taskHeader(*target) + "\n\n本次试跑执行正常，无结果产出（正式定时触发时将静默跳过推送）。", nil, nil
 		}
 		s.mirrorTaskToPeers(ctx, *target, in.Platform, in.ChatID, reply, files)
@@ -1005,6 +1034,14 @@ func isTaskSilentReply(text string) bool {
 	return trimmed == noReply
 }
 
+func looksLikeLegacyAIPromptWithNoReply(text string) bool {
+	return strings.Contains(text, noReply) && !isTaskSilentReply(text)
+}
+
+func legacyAIPromptNotice(taskID int64) string {
+	return fmt.Sprintf("⚠️ 任务 #%d 正文包含旧版 AI 静默指令（%s），但当前为静态定时提醒模式，已拦截原文推送。请用 `/task bind %d <脚本绝对路径>` 绑定本地检查脚本。", taskID, noReply, taskID)
+}
+
 func (s *Service) runTaskWithProgress(ctx context.Context, _ platform.Inbound, _ platform.Replier, t store.Task, _ func(engine.ToolUse)) (string, []actions.File, bool) {
 	if t.Script != "" {
 		text, ok := s.runScriptTask(ctx, t)
@@ -1017,6 +1054,10 @@ func (s *Service) runTaskWithProgress(ctx context.Context, _ platform.Inbound, _
 		return s.runAITask(ctx, t)
 	}
 	if isTaskSilentReply(t.Prompt) {
+		return "", nil, true
+	}
+	if looksLikeLegacyAIPromptWithNoReply(t.Prompt) {
+		slog.Warn("scheduled task suppressed: legacy AI prompt contains [[NO_REPLY]]; bind a local script with /task bind", "task", t.ID)
 		return "", nil, true
 	}
 	return taskHeader(t) + "\n\n" + strings.TrimSpace(t.Prompt), nil, false
@@ -1732,6 +1773,11 @@ func (s *Service) resolveTaskDestinationSpec(ctx context.Context, in platform.In
 			break
 		}
 	}
+	if len(matches) == 0 {
+		if knownMatches := s.findKnownChannelDests(ctx, platFilter, candidates); len(knownMatches) > 0 {
+			return pickPreferredTaskDest(knownMatches, in.Platform), ""
+		}
+	}
 	if len(matches) == 0 && platFilter != "" {
 		// Retry across all platforms to give a clear hint if registered on a different platform.
 		for _, cand := range candidates {
@@ -1739,6 +1785,9 @@ func (s *Service) resolveTaskDestinationSpec(ctx context.Context, in platform.In
 			if err == nil && len(found) > 0 {
 				return resolvedTaskDest{}, fmt.Sprintf("⚠️ 话题 %q 登记在 %s，与指定的平台 %s 不一致。", lookupName, fullPlatformName(found[0].Platform), fullPlatformName(platFilter))
 			}
+		}
+		if knownMatches := s.findKnownChannelDests(ctx, "", candidates); len(knownMatches) > 0 {
+			return resolvedTaskDest{}, fmt.Sprintf("⚠️ 话题 %q 登记在 %s，与指定的平台 %s 不一致。", lookupName, fullPlatformName(knownMatches[0].platform), fullPlatformName(platFilter))
 		}
 	}
 	if len(matches) == 0 {
@@ -1759,6 +1808,80 @@ func (s *Service) resolveTaskDestinationSpec(ctx context.Context, in platform.In
 		threadID: chosen.ThreadID,
 		label:    chosen.DisplayName,
 	}, ""
+}
+
+func (s *Service) findKnownChannelDests(ctx context.Context, platFilter string, candidates []string) []resolvedTaskDest {
+	if s.Store == nil {
+		return nil
+	}
+	channels, err := s.Store.KnownChannels(ctx, platFilter)
+	if err != nil || len(channels) == 0 {
+		return nil
+	}
+	var exactMatches []resolvedTaskDest
+	for _, cand := range candidates {
+		q := strings.ToLower(strings.TrimLeft(strings.TrimSpace(cand), "#＃"))
+		if q == "" {
+			continue
+		}
+		for _, ch := range channels {
+			label := buildChannelLabel(ch.ChatTitle, ch.TopicName, ch.ChatID, ch.ThreadID)
+			topicClean := strings.ToLower(strings.TrimLeft(strings.TrimSpace(ch.TopicName), "#＃"))
+			titleClean := strings.ToLower(strings.TrimSpace(ch.ChatTitle))
+			labelClean := strings.ToLower(strings.TrimLeft(strings.TrimSpace(label), "#＃"))
+			chatClean := strings.ToLower(strings.TrimSpace(ch.ChatID))
+			if topicClean == q || titleClean == q || labelClean == q || chatClean == q {
+				exactMatches = append(exactMatches, resolvedTaskDest{
+					platform: ch.Platform,
+					chatID:   ch.ChatID,
+					threadID: ch.ThreadID,
+					label:    label,
+				})
+			}
+		}
+		if len(exactMatches) > 0 {
+			return exactMatches
+		}
+	}
+	var subMatches []resolvedTaskDest
+	for _, cand := range candidates {
+		q := strings.ToLower(strings.TrimLeft(strings.TrimSpace(cand), "#＃"))
+		if q == "" {
+			continue
+		}
+		for _, ch := range channels {
+			label := buildChannelLabel(ch.ChatTitle, ch.TopicName, ch.ChatID, ch.ThreadID)
+			if isFallbackChannelLabel(label, ch.ChatID, ch.ThreadID) {
+				continue
+			}
+			if strings.Contains(strings.ToLower(ch.TopicName), q) ||
+				strings.Contains(strings.ToLower(ch.ChatTitle), q) ||
+				strings.Contains(strings.ToLower(label), q) {
+				subMatches = append(subMatches, resolvedTaskDest{
+					platform: ch.Platform,
+					chatID:   ch.ChatID,
+					threadID: ch.ThreadID,
+					label:    label,
+				})
+			}
+		}
+		if len(subMatches) > 0 {
+			return subMatches
+		}
+	}
+	return nil
+}
+
+func pickPreferredTaskDest(matches []resolvedTaskDest, preferredPlatform string) resolvedTaskDest {
+	if len(matches) == 0 {
+		return resolvedTaskDest{}
+	}
+	for _, m := range matches {
+		if m.platform == preferredPlatform {
+			return m
+		}
+	}
+	return matches[0]
 }
 
 func (s *Service) destCommand(ctx context.Context, in platform.Inbound, arg string) (string, error) {

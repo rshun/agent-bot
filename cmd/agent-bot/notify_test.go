@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rshun/agent-bot/internal/config"
 	"github.com/rshun/agent-bot/internal/group"
@@ -31,6 +32,18 @@ func TestParsePushArgs(t *testing.T) {
 
 	if _, err := parsePushArgs(nil, nil, false); err == nil {
 		t.Fatal("expected error when both text and file are empty")
+	}
+
+	taskReq, err := parsePushArgs([]string{"-t", "7", "按任务发送"}, nil, false)
+	if err != nil || taskReq.TaskID != 7 || taskReq.Text != "按任务发送" {
+		t.Fatalf("unexpected -t req: %#v, err=%v", taskReq, err)
+	}
+	taskEqReq, err := parsePushArgs([]string{"--task=12", "按等号任务发送"}, nil, false)
+	if err != nil || taskEqReq.TaskID != 12 || taskEqReq.Text != "按等号任务发送" {
+		t.Fatalf("unexpected --task= req: %#v, err=%v", taskEqReq, err)
+	}
+	if _, err := parsePushArgs([]string{"--task", "0", "bad"}, nil, false); err == nil {
+		t.Fatal("expected error for non-positive --task id")
 	}
 }
 
@@ -66,6 +79,14 @@ func TestParseCLI(t *testing.T) {
 	inv, err = parseCLI([]string{"push", "部署完成"})
 	if err != nil || inv.Mode != modePush || !reflect.DeepEqual(inv.PushArgs, []string{"部署完成"}) {
 		t.Fatalf("push alias: %#v, err=%v", inv, err)
+	}
+	inv, err = parseCLI([]string{"-t", "3", "send", "任务推送"})
+	if err != nil || inv.Mode != modePush || !reflect.DeepEqual(inv.PushArgs, []string{"-t", "3", "任务推送"}) {
+		t.Fatalf("-t before send: %#v, err=%v", inv, err)
+	}
+	inv, err = parseCLI([]string{"--task=5", "notify", "任务推送"})
+	if err != nil || inv.Mode != modePush || !reflect.DeepEqual(inv.PushArgs, []string{"--task=5", "任务推送"}) {
+		t.Fatalf("--task= before notify: %#v, err=%v", inv, err)
 	}
 
 	inv, err = parseCLI([]string{"run-task", "42"})
@@ -393,5 +414,93 @@ func TestFivePlatformNormalizationAndTargetRouting(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, []string{wantPlat}) {
 			t.Fatalf("--chat %s inferred %v err=%v, want [%s]", chatID, got, err, wantPlat)
 		}
+	}
+}
+
+func TestResolveTaskPushTargetsFromEnvAndFlag(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "data"), "grok-4.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cfg := config.Config{
+		TelegramToken: "tg-placeholder",
+		DiscordToken:  "dc-placeholder",
+		TelegramUsers: map[string]struct{}{"10001": {}},
+		DiscordUsers:  map[string]struct{}{"20002": {}},
+	}
+
+	taskWithGoalsID, err := db.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "10001",
+		UserID:   "10001",
+		Spec:     `{"kind":"daily","time":"03:00"}`,
+		Prompt:   "巡检",
+		Summary:  "每日巡检",
+		NextRun:  time.Now().Add(time.Hour),
+		TargetGoals: []store.TaskGoal{
+			{Kind: "channel", Platform: platform.Telegram, ChatID: "-100778899", ThreadID: "42", Label: "工作群 / #fills"},
+			{Kind: "channel", Platform: platform.Discord, ChatID: "987654321", Label: "TechGuild / #alerts"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskDefaultID, err := db.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "10001",
+		UserID:   "10001",
+		Spec:     `{"kind":"daily","time":"04:00"}`,
+		Prompt:   "默认私聊",
+		Summary:  "默认私聊",
+		NextRun:  time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Env var AGENT_BOT_TASK_ID resolves multi-select group/topic targets automatically.
+	t.Setenv("AGENT_BOT_TASK_ID", "1")
+	targets, usedTask, err := resolveTaskPushTargets(ctx, cfg, db, pushRequest{Text: "fills ok"})
+	wantTargets := []pushTarget{
+		{Platform: platform.Telegram, ChatID: "-100778899#topic:42"},
+		{Platform: platform.Discord, ChatID: "987654321"},
+	}
+	if err != nil || !usedTask || !reflect.DeepEqual(targets, wantTargets) {
+		t.Fatalf("env resolve got (%#v, %v, %v), want (%#v, true, nil)", targets, usedTask, err, wantTargets)
+	}
+	if taskWithGoalsID != 1 {
+		t.Fatalf("unexpected taskWithGoalsID %d", taskWithGoalsID)
+	}
+
+	// 2. Explicit -p or --chat without --task does NOT get silently overridden by env var.
+	targets, usedTask, err = resolveTaskPushTargets(ctx, cfg, db, pushRequest{Platform: platform.Discord, Text: "manual"})
+	if err != nil || usedTask || len(targets) != 0 {
+		t.Fatalf("explicit -p without --task should bypass task targets, got (%#v, %v, %v)", targets, usedTask, err)
+	}
+	targets, usedTask, err = resolveTaskPushTargets(ctx, cfg, db, pushRequest{ChatID: "10001", Text: "manual"})
+	if err != nil || usedTask || len(targets) != 0 {
+		t.Fatalf("explicit --chat without --task should bypass task targets, got (%#v, %v, %v)", targets, usedTask, err)
+	}
+
+	// 3. Explicit --task works even without env var, and -p filters among the task's targets.
+	t.Setenv("AGENT_BOT_TASK_ID", "")
+	targets, usedTask, err = resolveTaskPushTargets(ctx, cfg, db, pushRequest{TaskID: taskWithGoalsID, Platform: platform.Telegram, Text: "only tg"})
+	wantTG := []pushTarget{{Platform: platform.Telegram, ChatID: "-100778899#topic:42"}}
+	if err != nil || !usedTask || !reflect.DeepEqual(targets, wantTG) {
+		t.Fatalf("explicit --task + -p tg got (%#v, %v, %v), want %#v", targets, usedTask, err, wantTG)
+	}
+
+	// 4. Task with no TargetGoals falls back to standard all-platform DM push (usedTask=false).
+	targets, usedTask, err = resolveTaskPushTargets(ctx, cfg, db, pushRequest{TaskID: taskDefaultID, Text: "dm"})
+	if err != nil || usedTask || len(targets) != 0 {
+		t.Fatalf("default-goal task should fall back (usedTask=false), got (%#v, %v, %v)", targets, usedTask, err)
+	}
+
+	// 5. Explicit --task with nonexistent ID fails clearly.
+	if _, _, err := resolveTaskPushTargets(ctx, cfg, db, pushRequest{TaskID: 999, Text: "missing"}); err == nil {
+		t.Fatal("expected error for missing --task id")
 	}
 }

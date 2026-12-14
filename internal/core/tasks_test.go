@@ -1556,3 +1556,113 @@ func TestTaskAIModeOptInAndExecution(t *testing.T) {
 		}
 	})
 }
+
+func TestLegacyAIPromptWithNoReplySuppressedOnScheduledRun(t *testing.T) {
+	ctx := context.Background()
+	svc, _, sent := taskService(t, dailyNews)
+	runAt := time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone)
+	id, err := svc.Store.AddTask(ctx, store.Task{
+		Platform: platform.Telegram,
+		ChatID:   "9",
+		UserID:   "1",
+		Spec:     `{"kind":"daily","time":"09:00"}`,
+		Prompt:   "先读 /srv/tradecal/trade_cal.txt，没有 fills_ 文件只回 [[NO_REPLY]]",
+		Summary:  "每天 03:00：交易日检查T-1 fills",
+		NextRun:  runAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc.Now = func() time.Time { return runAt }
+	if err := svc.RunTaskByID(ctx, id); err != nil {
+		t.Fatalf("RunTaskByID: %v", err)
+	}
+	sent.mu.Lock()
+	pushedCount := len(sent.msgs)
+	sent.mu.Unlock()
+	if pushedCount != 0 {
+		t.Fatalf("expected legacy AI prompt containing [[NO_REPLY]] to be suppressed, got %d messages", pushedCount)
+	}
+
+	cmdReply := &recorder{}
+	say(svc, cmdReply, "/task run 1")
+	gotTrial := cmdReply.wait(t, 1)[0]
+	if !strings.Contains(gotTrial, "/task bind 1") || !strings.Contains(gotTrial, "静态定时提醒模式") {
+		t.Fatalf("expected migration guidance on /task run 1, got %q", gotTrial)
+	}
+}
+
+func TestTaskDestAndNaturalUpdateResolveKnownChannels(t *testing.T) {
+	ctx := context.Background()
+	svc, engine := testService(t)
+	svc.Location = taskZone
+	svc.TaskLimit = 20
+	svc.TaskMinInterval = time.Hour
+	svc.Now = func() time.Time { return taskNow }
+
+	tgRec := &goalRecorder{}
+	dcRec := &goalRecorder{}
+	svc.AllowedUsers = map[string]map[string]struct{}{
+		platform.Telegram: {"1": {}},
+		platform.Discord:  {"dc_u1": {}},
+	}
+	svc.Senders = map[string]platform.Replier{
+		platform.Telegram: tgRec,
+		platform.Discord:  dcRec,
+	}
+
+	if err := svc.Store.PutKnownChannel(ctx, store.KnownChannel{
+		Platform:  platform.Discord,
+		ChatID:    "158111222333444555",
+		ChatTitle: "TradingServer",
+		TopicName: "fills-alerts",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Store.PutKnownChannel(ctx, store.KnownChannel{
+		Platform:  platform.Telegram,
+		ChatID:    "-100778899",
+		ThreadID:  "42",
+		ChatTitle: "运维群",
+		TopicName: "报警",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify natural-language prompt creation passes KnownChannels into knownDestLabels.
+	var capturedParsePrompt string
+	engine.replyFor = func(opts engpkg.ReplyOptions) (engpkg.HeadlessResult, error) {
+		capturedParsePrompt = opts.Prompt
+		return engpkg.HeadlessResult{
+			SessionID:  opts.SessionID,
+			Structured: json.RawMessage(`{"action":"create","task_id":0,"kind":"daily","at":"","time":"09:00","times":[],"weekdays":[],"month_days":[],"every_minutes":0,"date_file":"","cron":"","target_platform":"discord","target_destination":"fills-alerts","prompt":"巡检告警","summary":"每天 09:00：巡检告警","error":""}`),
+		}, nil
+	}
+	dmRec := &recorder{}
+	say(svc, dmRec, "/task 每天九点把巡检告警发到 fills-alerts 频道")
+	createdMsg := dmRec.wait(t, 1)[0]
+	if !strings.Contains(capturedParsePrompt, "TradingServer / #fills-alerts (discord)") {
+		t.Fatalf("expected KnownChannels label in schedule prompt, got:\n%s", capturedParsePrompt)
+	}
+	if !strings.Contains(createdMsg, "fills-alerts") {
+		t.Fatalf("expected created reply to show fills-alerts destination, got %q", createdMsg)
+	}
+
+	// Verify `/task dest` resolves a Telegram forum topic stored only in known_channels (no /dest bind).
+	say(svc, dmRec, "/task dest 1 报警")
+	destReply := dmRec.wait(t, 2)[1]
+	if !strings.Contains(destReply, "报警") {
+		t.Fatalf("expected /task dest 1 报警 to resolve known topic, got %q", destReply)
+	}
+
+	// Verify RunTaskByID delivers to the Telegram topic "-100778899#topic:42", NOT private DM "9".
+	svc.Now = func() time.Time { return time.Date(2026, 10, 19, 9, 0, 0, 0, taskZone) }
+	if err := svc.RunTaskByID(ctx, 1); err != nil {
+		t.Fatalf("RunTaskByID: %v", err)
+	}
+	msgs, _ := tgRec.waitSent(t, 1)
+	if len(msgs) != 1 || msgs[0].chatID != "-100778899#topic:42" {
+		t.Fatalf("expected delivery to topic -100778899#topic:42, got %#v", msgs)
+	}
+}
