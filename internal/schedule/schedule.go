@@ -37,12 +37,14 @@ type Spec struct {
 	DateFile     string `json:"date_file,omitempty"`
 	// Cron holds a standard 5-field cron expression ("min hour dom month dow") when Kind == "cron".
 	Cron string `json:"cron,omitempty"`
+	// SkipDates holds temporary local dates (YYYY-MM-DD) on which this task should not run.
+	SkipDates []string `json:"skip_dates,omitempty"`
 }
 
 // Parsed is Codex's structured answer to a scheduling request.
 type Parsed struct {
 	Spec
-	// Action is create (default), skip, pause, resume, delete, run, update or none.
+	// Action is create (default), skip, unskip, pause, resume, delete, run, update or none.
 	Action            string `json:"action,omitempty"`
 	TaskID            int64  `json:"task_id,omitempty"`
 	TargetPlatform    string `json:"target_platform,omitempty"`
@@ -62,14 +64,15 @@ type ExistingTask struct {
 	TargetLabel    string
 	NextRun        time.Time
 	Paused         bool
+	SkipDates      []string
 }
 
 // Schema is passed to codex with --output-schema (OpenAI strict JSON Schema compatible).
 const Schema = `{"type":"object","additionalProperties":false,` +
-	`"required":["action","task_id","kind","at","time","times","weekdays","month_days","every_minutes","date_file","cron","target_platform","target_destination","prompt","summary","error"],` +
+	`"required":["action","task_id","kind","at","time","times","weekdays","month_days","every_minutes","date_file","cron","skip_dates","target_platform","target_destination","prompt","summary","error"],` +
 	`"properties":{` +
-	`"action":{"type":"string","enum":["create","skip","pause","resume","delete","run","update","none"]},` +
-	`"task_id":{"type":"integer","description":"ID of the existing task when action is skip, pause, resume, delete, run or update; 0 otherwise"},` +
+	`"action":{"type":"string","enum":["create","skip","unskip","pause","resume","delete","run","update","none"]},` +
+	`"task_id":{"type":"integer","description":"ID of the existing task when action is skip, unskip, pause, resume, delete, run or update; 0 otherwise"},` +
 	`"kind":{"type":"string","enum":["none","once","daily","weekly","monthly","interval","dates","cron"],"description":"schedule type when creating or updating a schedule; \"none\" when not setting or changing the schedule"},` +
 	`"at":{"type":"string","description":"once: local time YYYY-MM-DD HH:MM; empty string otherwise"},` +
 	`"time":{"type":"string","description":"daily, weekly, monthly or dates: primary local HH:MM; empty string otherwise"},` +
@@ -79,6 +82,7 @@ const Schema = `{"type":"object","additionalProperties":false,` +
 	`"every_minutes":{"type":"integer","description":"interval: repeat interval in minutes (>= 1); 0 otherwise"},` +
 	`"date_file":{"type":"string","description":"dates: absolute path to a file of YYYY-MM-DD or YYYYMMDD dates; empty string otherwise"},` +
 	`"cron":{"type":"string","description":"cron: standard 5-field cron expression (min hour dom month dow); empty string otherwise"},` +
+	`"skip_dates":{"type":"array","items":{"type":"string"},"description":"skip/unskip: specific local dates in YYYY-MM-DD to temporarily skip or unskip (e.g. [\"2026-12-15\",\"2026-12-17\"]); empty array when skipping only the single next run or not applicable"},` +
 	`"target_platform":{"type":"string","enum":["none","all","telegram","discord","slack","feishu","dingtalk"],"description":"target delivery platform: \"telegram\", \"discord\", \"slack\", \"feishu\", or \"dingtalk\" when user asks to push only to one platform, \"all\" when explicitly requesting all platforms, or \"none\" when not mentioned"},` +
 	`"target_destination":{"type":"string","description":"specific topic or group destination name (e.g. \"技术\", \"Amazon\") when user asks to push to a named topic/group, \"here\" when pushing to current topic/group, \"dm\" when restoring private-chat push, or \"\" when not mentioned"},` +
 	`"prompt":{"type":"string","description":"static reminder message text to deliver verbatim to the user when the OS scheduler triggers the task (no AI is called at trigger time); empty string if not applicable"},` +
@@ -120,6 +124,9 @@ func PromptWithDestinations(currentPlatform, currentTopic string, knownDestinati
 			if t.Paused {
 				status = "paused"
 			}
+			if len(t.SkipDates) > 0 {
+				status += "; skip " + strings.Join(t.SkipDates, ",")
+			}
 			switch {
 			case t.TargetLabel != "" && t.TargetPlatform != "":
 				fmt.Fprintf(&taskBlock, "- #%d: %s (prompt: %s; push: %s #%s; %s)\n", t.ID, t.Summary, t.Prompt, t.TargetPlatform, t.TargetLabel, status)
@@ -149,8 +156,11 @@ Turn the scheduling request below into JSON (set unused "kind" or "target_platfo
 - To manage an existing task in natural language:
   - "action" = "run": immediately run/test an existing task once right now without changing its schedule (e.g. "现在试跑一下定时任务", "请试运行一下任务2", "运行一下#2", "马上执行一次任务1", "跑一下抽单词那个任务").
   - "action" = "update": change an existing task's schedule/time, prompt, target platform, and/or target topic destination (e.g. "把定时任务改到每天 10:00", "把任务2改成每个工作日 09:30", "把任务1改成只推送TG", "把任务1改发到技术话题", "把任务2发到Amazon话题", "把任务1改成发私聊", "把任务1改成全平台推送"); fill the new schedule fields ("kind", "at"/"time"/"times"/"weekdays"/"month_days"/"every_minutes"/"date_file"/"cron") and set "summary" when changing the schedule, or set "kind" to "none" when ONLY changing "target_platform", "target_destination", or "prompt" ("target_platform" = "telegram" / "discord" / "slack" / "feishu" / "dingtalk" / "all", or "none" if unchanged; "target_destination" = "<topic name>" / "here" / "dm", or "" if unchanged).
-  - "action" = "skip": cancel/skip only the next run (e.g. "取消明天的定时任务", "明天不用执行了", "跳过下次"), keeping future runs.
-  - "action" = "pause": pause an active task until resumed (e.g. "暂停定时任务", "先停一下任务2").
+  - "action" = "skip": cancel/skip the next run OR specific temporary date(s) while keeping the underlying schedule intact:
+    - To skip only the single next upcoming run (e.g. "取消明天的定时任务", "明天不用执行了", "跳过下次"), leave "skip_dates" as [].
+    - To temporarily skip/pause one or more specific dates (e.g. "本周二和周四暂停执行", "12月15日和17日不执行", "下周一到周三跳过", "今天和周五停跑"), resolve each requested day relative to Current local time into YYYY-MM-DD strings in "skip_dates" (e.g. ["2026-12-15","2026-12-17"]); do NOT use "pause" (which pauses indefinitely) or "update" (which permanently alters the recurring weekdays).
+  - "action" = "unskip": remove temporary skip dates from a task (e.g. "取消任务2的跳过日期", "本周四恢复正常执行"); put specific YYYY-MM-DD dates in "skip_dates" to restore only those days, or leave "skip_dates" as [] to clear all skip dates.
+  - "action" = "pause": pause an active task indefinitely until resumed (e.g. "暂停定时任务", "先停一下任务2").
   - "action" = "resume": resume a paused task (e.g. "恢复定时任务", "恢复任务2").
   - "action" = "delete": permanently cancel/remove a task (e.g. "删除定时任务", "删掉任务2", "取消#2").
   - Set "task_id" to the matching task's ID from the existing tasks list ("任务2" / "#2" -> task_id 2; if there is only one existing task and no ID is given, use its ID; if multiple tasks exist and the target is ambiguous, set "error" to "请说明要操作哪个定时任务").
@@ -183,6 +193,11 @@ func Decode(structured json.RawMessage, text string) (Parsed, error) {
 	}
 	if p.Kind == "dates" && strings.TrimSpace(p.Time) == "" && len(p.Times) == 0 {
 		p.Time = "09:00"
+	}
+	if len(p.SkipDates) > 0 {
+		if norm, err := NormalizeSkipDates(p.SkipDates, time.Local); err == nil {
+			p.SkipDates = norm
+		}
 	}
 	return p, nil
 }
@@ -424,7 +439,111 @@ func (s Spec) Validate(now time.Time, loc *time.Location, minInterval time.Durat
 	default:
 		return errors.New("不支持这种时间规则")
 	}
+	if len(s.SkipDates) > 0 {
+		if _, err := NormalizeSkipDates(s.SkipDates, loc); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// NormalizeSkipDates validates, normalizes (to YYYY-MM-DD), deduplicates, and sorts skip dates.
+func NormalizeSkipDates(raw []string, loc *time.Location) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		d, err := parseDateLine(trimmed, loc)
+		if err != nil {
+			return nil, fmt.Errorf("跳过日期 %q 格式不对（需为 YYYY-MM-DD 或 YYYYMMDD）", trimmed)
+		}
+		iso := d.Format(isoDateLayout)
+		if !seen[iso] {
+			seen[iso] = true
+			out = append(out, iso)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// IsSkippedDate reports whether t falls on any local date in s.SkipDates.
+func (s Spec) IsSkippedDate(t time.Time, loc *time.Location) bool {
+	if len(s.SkipDates) == 0 {
+		return false
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	day := t.In(loc).Format(isoDateLayout)
+	for _, d := range s.SkipDates {
+		if strings.TrimSpace(d) == day {
+			return true
+		}
+	}
+	return false
+}
+
+// PruneSkipDates drops skip dates strictly before today in loc, normalizes the rest,
+// and reports whether s.SkipDates changed.
+func (s *Spec) PruneSkipDates(now time.Time, loc *time.Location) bool {
+	if s == nil || len(s.SkipDates) == 0 {
+		return false
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	today := now.In(loc).Format(isoDateLayout)
+	norm, err := NormalizeSkipDates(s.SkipDates, loc)
+	if err != nil {
+		// Fall back to exact string comparison so partially corrupt lists still drop expired ISO dates.
+		var kept []string
+		for _, raw := range s.SkipDates {
+			d := strings.TrimSpace(raw)
+			if d != "" && d >= today {
+				kept = append(kept, d)
+			}
+		}
+		changed := !equalStringSlices(s.SkipDates, kept)
+		s.SkipDates = kept
+		return changed
+	}
+	var kept []string
+	for _, d := range norm {
+		if d >= today {
+			kept = append(kept, d)
+		}
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	changed := !equalStringSlices(s.SkipDates, kept)
+	s.SkipDates = kept
+	return changed
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func validateClocksInterval(clocks [][2]int, minInterval time.Duration) error {
@@ -449,8 +568,36 @@ func clock(text string) (hour, minute int, err error) {
 	return t.Hour(), t.Minute(), nil
 }
 
-// Next returns the first run strictly after after. ok is false when a once task has passed.
+// Next returns the first run strictly after after, honouring any temporary SkipDates.
+// ok is false when a once/dates task has no future runs left.
 func (s Spec) Next(after time.Time, loc *time.Location) (time.Time, bool) {
+	if loc == nil {
+		loc = time.Local
+	}
+	if len(s.SkipDates) == 0 {
+		return s.nextRaw(after, loc)
+	}
+	maxIters := len(s.SkipDates)*48 + 512
+	cur := after
+	for i := 0; i < maxIters; i++ {
+		cand, ok := s.nextRaw(cur, loc)
+		if !ok {
+			return time.Time{}, false
+		}
+		if !s.IsSkippedDate(cand, loc) {
+			return cand, true
+		}
+		if s.Kind == "interval" {
+			cur = cand
+			continue
+		}
+		cLoc := cand.In(loc)
+		cur = time.Date(cLoc.Year(), cLoc.Month(), cLoc.Day(), 23, 59, 59, int(time.Second-1), loc)
+	}
+	return time.Time{}, false
+}
+
+func (s Spec) nextRaw(after time.Time, loc *time.Location) (time.Time, bool) {
 	switch s.Kind {
 	case "once":
 		at, err := time.ParseInLocation(atLayout, s.At, loc)
@@ -595,6 +742,9 @@ func (s Spec) MatchesRun(now, nextRun time.Time, loc *time.Location) bool {
 		loc = time.Local
 	}
 	if !nextRun.IsZero() && nextRun.After(now.Add(45*time.Second)) {
+		return false
+	}
+	if s.IsSkippedDate(now, loc) {
 		return false
 	}
 	if s.Kind == "monthly" {
