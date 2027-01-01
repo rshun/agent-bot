@@ -19,6 +19,7 @@ import (
 
 const (
 	settingAutoUpgrade          = "auto_upgrade"
+	settingAutoUpgradeTarget    = "auto_upgrade_target"
 	settingPendingUpgradeNotice = "pending_upgrade_notice"
 	defaultAutoUpgradeClock     = "04:30"
 )
@@ -32,6 +33,11 @@ const upgradeUsage = `用法：
     直接执行一键升级（自动在线备份数据库、常量时间校验 SHA-256 并在失败时自动回滚）
 /upgrade auto [on|off]
     查看、开启或关闭每日定时自动升级`
+
+type autoUpgradeTarget struct {
+	Platform string `json:"platform,omitempty"`
+	ChatID   string `json:"chat_id,omitempty"`
+}
 
 type pendingUpgradeNotice struct {
 	Platform      string `json:"platform,omitempty"`
@@ -101,6 +107,7 @@ func (s *Service) autoUpgradeClock() string {
 }
 
 func (s *Service) upgradeCommand(ctx context.Context, in platform.Inbound, arg string) (string, [][]platform.Button, string, error) {
+	in = normalizeScopedInbound(in)
 	if ok, denyMsg := s.checkUpgradeAdmin(in); !ok {
 		return denyMsg, nil, "", nil
 	}
@@ -128,7 +135,7 @@ func (s *Service) upgradeCommand(ctx context.Context, in platform.Inbound, arg s
 		return "已取消升级操作。", nil, "", nil
 
 	case "auto":
-		return s.upgradeAutoCommand(ctx, fields[1:])
+		return s.upgradeAutoCommand(ctx, in, fields[1:])
 
 	case "confirm":
 		if len(fields) < 2 {
@@ -162,7 +169,7 @@ func (s *Service) upgradeCommand(ctx context.Context, in platform.Inbound, arg s
 	}
 }
 
-func (s *Service) upgradeAutoCommand(ctx context.Context, args []string) (string, [][]platform.Button, string, error) {
+func (s *Service) upgradeAutoCommand(ctx context.Context, in platform.Inbound, args []string) (string, [][]platform.Button, string, error) {
 	clock := s.autoUpgradeClock()
 	cliName := s.cliDisplayName()
 	if len(args) == 0 {
@@ -182,6 +189,7 @@ func (s *Service) upgradeAutoCommand(ctx context.Context, args []string) (string
 			if err := s.Store.PutSetting(ctx, settingAutoUpgrade, "true"); err != nil {
 				return "", nil, "", err
 			}
+			s.saveAutoUpgradeTarget(ctx, in.Platform, in.ChatID)
 		}
 		return fmt.Sprintf("已开启每日自动升级（每天 %s 自动检查并平滑升级 %s 与 agent-bot）。", clock, cliName), autoUpgradeToggleButtons(true), "", nil
 	case "off", "false", "0", "disable":
@@ -189,6 +197,7 @@ func (s *Service) upgradeAutoCommand(ctx context.Context, args []string) (string
 			if err := s.Store.PutSetting(ctx, settingAutoUpgrade, "false"); err != nil {
 				return "", nil, "", err
 			}
+			s.clearAutoUpgradeTarget(ctx)
 		}
 		return "已关闭每日自动升级（仍可随时发送 `/upgrade` 手动检查并一键升级）。", autoUpgradeToggleButtons(false), "", nil
 	default:
@@ -509,7 +518,10 @@ func (s *Service) runScheduledAutoUpgrade(ctx context.Context) bool {
 			} else if _, commitErr := upgrade.CommitBinary(staged.TargetPath, staged.StagedPath); commitErr != nil {
 				msgs = append(msgs, "⚠️ 替换 agent-bot 二进制失败："+engine.RedactSensitive(commitErr.Error()))
 			} else {
+				targetPlat, targetChatID := s.loadAutoUpgradeTarget(ctx)
 				s.savePendingNotice(ctx, pendingUpgradeNotice{
+					Platform:      targetPlat,
+					ChatID:        targetChatID,
 					OldBotVersion: staged.OldVersion,
 					TargetBotVer:  staged.NewVersion,
 					CLIOldVersion: cliRes.OldVersion,
@@ -531,7 +543,7 @@ func (s *Service) runScheduledAutoUpgrade(ctx context.Context) bool {
 	}
 
 	if len(msgs) > 0 {
-		s.broadcastUpgradeNotice(ctx, "🔄 自动升级报告\n\n"+strings.Join(msgs, "\n"))
+		s.deliverAutoUpgradeNotice(ctx, "🔄 自动升级报告\n\n"+strings.Join(msgs, "\n"))
 	}
 	return false
 }
@@ -587,11 +599,15 @@ func (s *Service) SendPendingUpgradeNotice(ctx context.Context) {
 	}
 	msg := strings.TrimSpace(b.String())
 
-	if !notice.Auto && notice.Platform != "" && notice.ChatID != "" {
+	if notice.Platform != "" && notice.ChatID != "" {
 		if sender := s.Senders[notice.Platform]; sender != nil {
 			s.send(ctx, sender, notice.ChatID, msg)
 			return
 		}
+	}
+	if notice.Auto {
+		s.deliverAutoUpgradeNotice(ctx, msg)
+		return
 	}
 	s.broadcastUpgradeNotice(ctx, msg)
 }
@@ -599,6 +615,61 @@ func (s *Service) SendPendingUpgradeNotice(ctx context.Context) {
 // DeliverPendingUpgradeNotice is an alias for SendPendingUpgradeNotice kept for caller symmetry.
 func (s *Service) DeliverPendingUpgradeNotice(ctx context.Context) {
 	s.SendPendingUpgradeNotice(ctx)
+}
+
+func (s *Service) saveAutoUpgradeTarget(ctx context.Context, plat, chatID string) {
+	if s.Store == nil {
+		return
+	}
+	plat = strings.TrimSpace(plat)
+	chatID = strings.TrimSpace(chatID)
+	if plat == "" || chatID == "" {
+		return
+	}
+	data, err := json.Marshal(autoUpgradeTarget{Platform: plat, ChatID: chatID})
+	if err != nil {
+		return
+	}
+	if putErr := s.Store.PutSetting(ctx, settingAutoUpgradeTarget, string(data)); putErr != nil {
+		slog.Warn("save auto upgrade target failed", "err", putErr)
+	}
+}
+
+func (s *Service) clearAutoUpgradeTarget(ctx context.Context) {
+	if s.Store == nil {
+		return
+	}
+	_ = s.Store.DeleteSetting(ctx, settingAutoUpgradeTarget)
+}
+
+func (s *Service) loadAutoUpgradeTarget(ctx context.Context) (string, string) {
+	if s.Store == nil {
+		return "", ""
+	}
+	raw, ok, err := s.Store.Setting(ctx, settingAutoUpgradeTarget)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return "", ""
+	}
+	var target autoUpgradeTarget
+	if err := json.Unmarshal([]byte(raw), &target); err != nil {
+		return "", ""
+	}
+	plat := strings.TrimSpace(target.Platform)
+	chatID := strings.TrimSpace(target.ChatID)
+	if plat == "" || chatID == "" {
+		return "", ""
+	}
+	return plat, chatID
+}
+
+func (s *Service) deliverAutoUpgradeNotice(ctx context.Context, text string) {
+	if plat, chatID := s.loadAutoUpgradeTarget(ctx); plat != "" && chatID != "" {
+		if sender := s.Senders[plat]; sender != nil {
+			s.send(ctx, sender, chatID, text)
+			return
+		}
+	}
+	s.broadcastUpgradeNotice(ctx, text)
 }
 
 func (s *Service) savePendingNotice(ctx context.Context, notice pendingUpgradeNotice) {
