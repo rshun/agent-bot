@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -640,5 +641,191 @@ func TestDesktopUpgradeCheckAndRun(t *testing.T) {
 	gotNotice, _ := desktopOut.last()
 	if !strings.Contains(gotNotice, "✅ 升级已完成") || !strings.Contains(gotNotice, "v0.9.2") {
 		t.Fatalf("expected post-restart upgrade notice on desktop chat, got: %q", gotNotice)
+	}
+}
+
+type routedCaptureMsg struct {
+	chatID string
+	text   string
+}
+
+type routedCaptureOut struct {
+	mu    sync.Mutex
+	items []routedCaptureMsg
+}
+
+func (o *routedCaptureOut) Send(_ context.Context, chatID, text string) error {
+	o.mu.Lock()
+	o.items = append(o.items, routedCaptureMsg{chatID: chatID, text: text})
+	o.mu.Unlock()
+	return nil
+}
+
+func (o *routedCaptureOut) SendWithButtons(_ context.Context, chatID, text string, _ [][]platform.Button) error {
+	o.mu.Lock()
+	o.items = append(o.items, routedCaptureMsg{chatID: chatID, text: text})
+	o.mu.Unlock()
+	return nil
+}
+
+func (o *routedCaptureOut) last() routedCaptureMsg {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.items) == 0 {
+		return routedCaptureMsg{}
+	}
+	return o.items[len(o.items)-1]
+}
+
+func TestScheduledAutoUpgradeDeliversToEnablingGroupTopic(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st, err := store.Open(dataDir, "gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "agent-bot")
+	if err := os.WriteFile(binPath, []byte("old-v1.1.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("-agent-bot-v1.2.0")...)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	botTag := "v1.1.0"
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/rshun/agent-bot/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": botTag,
+			"html_url": srv.URL + "/releases/tag/" + botTag,
+			"assets": []map[string]string{
+				{"name": "agent-bot-linux-amd64", "browser_download_url": srv.URL + "/dl/agent-bot-linux-amd64"},
+				{"name": "SHA256SUMS", "browser_download_url": srv.URL + "/dl/SHA256SUMS"},
+			},
+		})
+	})
+	mux.HandleFunc("/dl/agent-bot-linux-amd64", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	})
+	mux.HandleFunc("/dl/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s  agent-bot-linux-amd64\n", sumHex)
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	eng := &fakeCLIUpgraderEngine{
+		displayName: "Codex CLI",
+		cliVer:      "0.118.0",
+		latestVer:   "0.120.0",
+		writable:    true,
+	}
+	tgOut := &routedCaptureOut{}
+	var restartCalled bool
+
+	svc := &Service{
+		Store:         st,
+		Engine:        eng,
+		AllowedUsers:  map[string]map[string]struct{}{platform.Telegram: {"10001": {}}},
+		AllowedGroups: map[string]map[string]struct{}{platform.Telegram: {"-100998877": {}}},
+		Senders:       map[string]platform.Replier{platform.Telegram: tgOut},
+		Version:       "v1.1.0",
+		BackupDir:     filepath.Join(dataDir, "backups"),
+		Upgrader: &upgrade.Upgrader{
+			CurrentVersion:    "v1.1.0",
+			Paths:             upgrade.ExePaths{LaunchPath: binPath, TargetPath: binPath},
+			GOOS:              "linux",
+			GOARCH:            "amd64",
+			APIBase:           srv.URL,
+			HTTP:              srv.Client(),
+			AllowInsecureHTTP: true,
+			SkipSmokeExec:     true,
+		},
+		RequestRestart: func(string) {
+			restartCalled = true
+		},
+	}
+
+	// Seed a known private DM chat so DM broadcast would otherwise route to "10001".
+	svc.rememberChat(platform.Telegram, "10001")
+	_ = st.SetModel(ctx, platform.Telegram, "10001", "gpt-5.4")
+
+	// Enable auto-upgrade by clicking the inline button inside a group forum topic.
+	scopedGroupTopic := platform.FormatScopedChatID("-100998877", "42")
+	svc.Handle(ctx, platform.Inbound{
+		Platform:          platform.Telegram,
+		ChatID:            "-100998877",
+		ThreadID:          "42",
+		UserID:            "10001",
+		IsGroup:           true,
+		DirectBotCallback: true,
+		TextMessage:       true,
+		Text:              "/upgrade auto on",
+	}, tgOut)
+	waitIdle(t, svc, platform.Telegram, scopedGroupTopic)
+	if got := tgOut.last(); got.chatID != scopedGroupTopic || !strings.Contains(got.text, "已开启每日自动升级") {
+		t.Fatalf("expected auto-upgrade toggle confirmation in group topic %q, got %+v", scopedGroupTopic, got)
+	}
+
+	// 1. CLI-only scheduled auto-upgrade (no bot restart) must push report to the group topic, not DM.
+	if restarted := svc.runScheduledAutoUpgrade(ctx); restarted {
+		t.Fatal("expected CLI-only auto-upgrade not to restart bot")
+	}
+	cliNotice := tgOut.last()
+	if cliNotice.chatID != scopedGroupTopic || !strings.Contains(cliNotice.text, "自动升级报告") || !strings.Contains(cliNotice.text, "0.120.0") {
+		t.Fatalf("expected CLI auto-upgrade notice in group topic %q, got %+v", scopedGroupTopic, cliNotice)
+	}
+
+	// 2. Bot binary scheduled auto-upgrade + restart must deliver post-restart notice to the group topic.
+	botTag = "v1.2.0"
+	if restarted := svc.runScheduledAutoUpgrade(ctx); !restarted || !restartCalled {
+		t.Fatalf("expected bot auto-upgrade to request restart (restarted=%v restartCalled=%v)", restarted, restartCalled)
+	}
+
+	restartedOut := &routedCaptureOut{}
+	svcNew := &Service{
+		Store:        st,
+		Engine:       eng,
+		AllowedUsers: map[string]map[string]struct{}{platform.Telegram: {"10001": {}}},
+		Senders:      map[string]platform.Replier{platform.Telegram: restartedOut},
+		Version:      "v1.2.0",
+	}
+	svcNew.SendPendingUpgradeNotice(ctx)
+	if len(restartedOut.items) != 1 {
+		t.Fatalf("expected exactly 1 post-restart notice, got %d: %+v", len(restartedOut.items), restartedOut.items)
+	}
+	postNotice := restartedOut.last()
+	if postNotice.chatID != scopedGroupTopic || !strings.Contains(postNotice.text, "✅ 自动升级已完成") || !strings.Contains(postNotice.text, "v1.2.0") {
+		t.Fatalf("expected post-restart auto-upgrade notice in group topic %q, got %+v", scopedGroupTopic, postNotice)
+	}
+
+	// 3. Turning auto-upgrade off clears the stored group target so env-only auto-upgrade falls back to DM.
+	svc.upgrading.Store(false)
+	svc.Handle(ctx, platform.Inbound{
+		Platform:          platform.Telegram,
+		ChatID:            "-100998877",
+		ThreadID:          "42",
+		UserID:            "10001",
+		IsGroup:           true,
+		DirectBotCallback: true,
+		TextMessage:       true,
+		Text:              "/upgrade auto off",
+	}, tgOut)
+	waitIdle(t, svc, platform.Telegram, scopedGroupTopic)
+
+	eng.latestVer = "0.121.0"
+	botTag = "v1.2.0"
+	svc.Version = "v1.2.0"
+	svc.Upgrader.CurrentVersion = "v1.2.0"
+	if restarted := svc.runScheduledAutoUpgrade(ctx); restarted {
+		t.Fatal("expected CLI-only fallback upgrade not to restart")
+	}
+	fallbackNotice := tgOut.last()
+	if fallbackNotice.chatID != "10001" || !strings.Contains(fallbackNotice.text, "0.121.0") {
+		t.Fatalf("expected fallback auto-upgrade notice in DM \"10001\", got %+v", fallbackNotice)
 	}
 }
